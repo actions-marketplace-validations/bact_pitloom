@@ -6,10 +6,9 @@
 """The main package's ``builtTime`` is an SPDX 3 DateTime: UTC, whole
 seconds, written with ``Z`` -- whatever form the pinned datetime took.
 
-It used to be parsed with a bare ``datetime.fromisoformat()``: a ``Z`` value
-(the form the docs show) failed the whole Hatchling build on Python 3.10,
-and an offset such as ``+07:00`` or fractional seconds reached the output
-unconverted.
+A bare ``datetime.fromisoformat()`` would fail a ``Z`` value (the form the
+docs show) on Python 3.10 and pass an offset such as ``+07:00`` or
+fractional seconds through unconverted.
 
 See also: :mod:`tests.test_wall_clock_sources` (raw parsing is confined to
 :func:`pitloom.assemble.spdx3.creation_info.parse_iso_datetime`).
@@ -25,7 +24,8 @@ import pytest
 from pitloom.assemble import generate_project_sbom
 from pitloom.core.config import PitloomConfig
 from pitloom.core.creation import CreationMetadata
-from pitloom.plugins.hatch import _build_creation_metadata
+from pitloom.messages import code_of
+from pitloom.plugins._hatch_document import build_creation_metadata
 from tests.assemble.embed_surfaces_shared import demo_project
 
 _EXPECTED = "2026-01-01T00:00:00Z"
@@ -60,7 +60,7 @@ def test_built_time_is_utc_whole_seconds_with_z(pinned: str, tmp_path: Path) -> 
 def test_hook_pinned_datetime_reaches_built_time_as_z(tmp_path: Path) -> None:
     """The Hatchling hook passes the config's ``creation-datetime`` through
     as given; the one shared parse normalises it."""
-    creation = _build_creation_metadata(
+    creation = build_creation_metadata(
         PitloomConfig(creation_datetime="2026-01-01T07:00:00+07:00")
     )
     sbom = generate_project_sbom(
@@ -70,9 +70,13 @@ def test_hook_pinned_datetime_reaches_built_time_as_z(tmp_path: Path) -> None:
 
 
 def test_invalid_built_time_names_the_value(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="Invalid ISO 8601 datetime: yesterday"):
+    with pytest.raises(
+        ValueError,
+        match="^build_datetime: must be an ISO 8601 date and time, got a string 'yest",
+    ) as exc:
         generate_project_sbom(
             demo_project(tmp_path),
             creation_metadata=CreationMetadata(build_datetime="yesterday"),
             offline=True,
         )
+    assert code_of(exc.value) == "option-invalid"

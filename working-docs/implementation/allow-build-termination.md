@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-19
-Last-Modified: 2026-09-20
+Last-Modified: 2026-12-03
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -54,7 +54,7 @@ result's whole lifetime.
   until it returns), `generate_project_sbom()` (from discovery to its
   `cleanup_discovery()`), and `EmbedFileCache`, a context manager held
   around the whole `embed-wheel` batch, or entered privately by
-  `_build_sbom_from_project_and_wheel()` when no `file_cache` is given.
+  `build_sbom_from_project_and_wheel()` when no `file_cache` is given.
   The outermost one sets the protected lifetime;
   `build_and_read_wheel()`'s own guard is always nested in practice.
   The owner's exit resets the guard (handlers, pending signal,
@@ -90,7 +90,11 @@ result's whole lifetime.
   restore `SIG_DFL`, log `WARNING: Build: received SIGTERM during the
   build -- exiting after cleanup` (signal recorded in a hold) or `...
   after the build -- ...` (outside one: extraction, scanning, a later
-  wheel of a batch), then `signal.raise_signal()`.
+  wheel of a batch), then `signal.raise_signal()`. The prefix and "the
+  build" come from the `GuardedActivity` that `hold()` requires
+  (`BUILD_ACTIVITY` here), so another guarded activity -- the wheel
+  AI-model scan -- names itself: the innermost hold running, else the
+  latest one left.
   The process dies *by that signal* -- 143 in a shell, `-15` from
   `Popen.returncode`, what a supervisor checking `WIFSIGNALED` expects.
   Callers' `finally` blocks up the stack do not run, as for the
@@ -110,11 +114,11 @@ result's whole lifetime.
   purpose and stays. Should that code later put the guard's handler back,
   the handler, finding the guard inactive, behaves as `SIG_DFL`.
 - **Cleanup callbacks are idempotent and may run twice.** The build
-  registers each temp dir's removal (`_one_shot()`) with `add_cleanup()`
-  right after creating it, inside the hold; it runs on termination, or
-  when the owner's block ends
-  by an exception with no signal pending -- which also covers Ctrl-C
-  between `get_wheel_files()` returning and the caller's `try` taking the
+  registers each temp dir's removal (`one_shot()`, `core/temp_dirs.py`)
+  with `add_cleanup()` right after creating it, inside the hold; it runs
+  on termination, or when the owner's block ends by an exception with
+  no signal pending -- which also covers Ctrl-C between
+  `get_wheel_files()` returning and the caller's `try` taking the
   callback. On a normal exit they are dropped: the owner released the
   dir itself, or handed it on (`get_wheel_files()` called on its own).
   Its callback is marked done only after the removal returns, and the
@@ -195,6 +199,13 @@ can be entered again afterwards, with a fresh guard and resolution.
 - **Handler scoped to `run_build_subprocess()` only.** The kill would
   run, but the re-raise would happen inside the `plb-*` work dir's
   `with` and before the extract dir's `finally` -- both left behind.
+- **The activity's wording on the guard's constructor.** `__enter__`
+  returns the thread's owner, an entry point (`loom project`, `loom
+  wheel`, an `embed-wheel` batch) that does not know whether a build or
+  a scan runs inside it; under `loom wheel` a signal during the scan
+  would still say "the build". The hold is entered by the code doing the
+  work, so it names it. No default either: a default is how the scan
+  would silently say "the build".
 - **`SystemExit(128 + signum)` as the primary exit.** Would run every
   caller's `finally`, but any caller catching `BaseException` could
   swallow it, and a supervisor checking "killed by a signal"
@@ -294,7 +305,7 @@ testing killed 12 of 13 mutants (outside-hold handler only recording,
 nested guard becoming owner, eager install, no exception-exit cleanup,
 re-running cleanups after termination, no thread-local owner, no guard in
 `get_wheel_files()`, `generate_project_sbom()`,
-`_build_sbom_from_project_and_wheel()` or `EmbedFileCache`, a non-one-shot
+`build_sbom_from_project_and_wheel()` or `EmbedFileCache`, a non-one-shot
 cleanup, no hold around the build). The survivor ran
 `get_wheel_files()`'s cleanup in an `except Exception` only: a build's
 dir is still removed on `KeyboardInterrupt` by the owner's

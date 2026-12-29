@@ -5,18 +5,25 @@
 
 """Tests for pitloom.extract.wheel.read_wheel()."""
 
+# Explicit `== []`/`== {}` keeps the None-vs-empty distinction.
+# pylint: disable=use-implicit-booleaness-not-comparison
+
 import zipfile
 from pathlib import Path
+from typing import cast
 
+from pitloom.core.claim import ClaimText
+from pitloom.core.claim.entry import entry_claims
 from pitloom.extract.wheel import read_wheel
 
 
 def _make_wheel(tmp_path: Path, name: str, metadata_body: str | None) -> Path:
-    """Build a minimal .whl containing just a METADATA file (or none)."""
+    """Build a minimal .whl: a METADATA file and a WHEEL file (or neither)."""
     wheel_path = tmp_path / f"{name}-1.0.0-py3-none-any.whl"
     with zipfile.ZipFile(wheel_path, "w") as zf:
         if metadata_body is not None:
             zf.writestr(f"{name}-1.0.0.dist-info/METADATA", metadata_body)
+            zf.writestr(f"{name}-1.0.0.dist-info/WHEEL", "Tag: py3-none-any\n")
         zf.writestr(f"{name}/__init__.py", "")
     return wheel_path
 
@@ -35,7 +42,10 @@ def test_read_wheel_provenance_only_for_present_fields(tmp_path: Path) -> None:
     assert metadata.license_name is None
     assert metadata.dependencies == []
     assert set(metadata.provenance) == {"name", "version"}
-    assert "wheel METADATA" in metadata.provenance["name"]
+    assert metadata.provenance["name"] == (
+        "Source: METADATA | Kind: core-metadata | Location: Name | "
+        f"Container: {wheel_path.name} | Asserter: originator | Basis: declared"
+    )
 
 
 def test_read_wheel_full_provenance(tmp_path: Path) -> None:
@@ -88,7 +98,7 @@ def test_read_wheel_skips_directory_entries(tmp_path: Path) -> None:
 
 def test_read_wheel_summary_and_requires_python(tmp_path: Path) -> None:
     """Summary populates description and Requires-Python populates
-    requires_python -- neither is provenance-tracked."""
+    requires_python; the description is recorded as a claim at ``Summary``."""
     metadata_body = (
         "Metadata-Version: 2.1\n"
         "Name: pkg\n"
@@ -102,7 +112,10 @@ def test_read_wheel_summary_and_requires_python(tmp_path: Path) -> None:
 
     assert metadata.description == "A short description."
     assert metadata.requires_python == ">=3.10"
-    assert "description" not in metadata.provenance
+    assert metadata.provenance["description"] == (
+        "Source: METADATA | Kind: core-metadata | Location: Summary | "
+        f"Container: {wheel_path.name} | Asserter: originator | Basis: declared"
+    )
     assert "requires_python" not in metadata.provenance
 
 
@@ -138,6 +151,10 @@ def test_read_wheel_authors_name_and_email(tmp_path: Path) -> None:
     metadata, _ = read_wheel(wheel_path)
 
     assert metadata.authors == [{"name": "Jane Doe", "email": "jane@example.com"}]
+    assert metadata.provenance["authors"] == (
+        "Source: METADATA | Kind: core-metadata | Location: Author, Author-email | "
+        f"Container: {wheel_path.name} | Asserter: originator | Basis: declared"
+    )
 
 
 def test_read_wheel_authors_email_only(tmp_path: Path) -> None:
@@ -235,3 +252,33 @@ def test_read_wheel_project_url_without_comma_is_ignored(tmp_path: Path) -> None
     metadata, _ = read_wheel(wheel_path)
 
     assert metadata.urls == {}
+
+
+def test_read_wheel_copyright_from_own_dist_info_licence_files(
+    tmp_path: Path,
+) -> None:
+    """The own ``.dist-info``'s licence files: ``licenses/`` before the
+    ``.dist-info`` root for one name, a nested licence file and another
+    ``.dist-info``'s left out."""
+    wheel_path = tmp_path / "pkg-1.0.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel_path, "w") as zf:
+        zf.writestr("pkg-1.0.0.dist-info/METADATA", "Name: pkg\nVersion: 1.0.0\n")
+        zf.writestr("pkg-1.0.0.dist-info/WHEEL", "Tag: py3-none-any\n")
+        info = "pkg-1.0.0.dist-info/"
+        zf.writestr(f"{info}licenses/LICENSE", "Copyright (c) 2019 Licenses\n")
+        zf.writestr(f"{info}LICENSE", "Copyright (c) 2019 Root\n")
+        zf.writestr(f"{info}COPYING", "Copyright (c) 2020 Root Copying\n")
+        zf.writestr(f"{info}licenses/vendor/LICENSE", "Copyright (c) 2021 Nested\n")
+        zf.writestr("pkg/_vendor/x-1.dist-info/LICENSE", "Copyright (c) 2022 X\n")
+
+    metadata, _ = read_wheel(wheel_path)
+
+    assert metadata.copyright_text == (
+        "Copyright (c) 2019 Licenses\nCopyright (c) 2020 Root Copying"
+    )
+    claims = entry_claims(cast(ClaimText, metadata.provenance["copyright_text"]))
+    assert claims is not None
+    assert [(c.source.label, c.source.container) for c in claims if c.source] == [
+        ("LICENSE", "pkg-1.0.0-py3-none-any.whl"),
+        ("COPYING", "pkg-1.0.0-py3-none-any.whl"),
+    ]

@@ -8,10 +8,8 @@
 cascade (:mod:`pitloom.extract.lock.cascade`), and real-world
 fixture coverage.
 
-See also: test_uv.py (extraction correctness this module's tests
-were split from -- see that module's own docstring for the split
-rationale) and test_uv_root_package.py (root/workspace-member
-selection unit tests).
+See also: test_uv.py (extraction correctness) and test_uv_root_package.py
+(root/workspace-member selection unit tests).
 """
 
 import logging
@@ -56,7 +54,7 @@ def test_read_project_populates_locked_dependencies() -> None:
 
         assert metadata.locked_dependencies == ["requests==2.31.0"]
         assert metadata.provenance["locked_dependencies"] == (
-            "Source: uv.lock | Method: resolved_lockfile"
+            "Source: uv.lock | Kind: lock-file | Asserter: originator | Basis: declared"
         )
 
 
@@ -85,7 +83,8 @@ def test_read_project_uv_lock_takes_priority_over_poetry_lock(
 
         assert metadata.locked_dependencies == ["httpx==0.27.0"]
         assert metadata.provenance["locked_dependencies"] == (
-            "Source: uv.lock | Method: resolved_lockfile | Note: supersedes poetry.lock"
+            "Source: uv.lock | Kind: lock-file"
+            " | Asserter: originator | Basis: declared | Note: supersedes poetry.lock"
         )
 
 
@@ -112,16 +111,15 @@ def test_read_project_pylock_takes_priority_over_uv_lock() -> None:
 
         assert metadata.locked_dependencies == ["httpx==0.27.0"]
         assert metadata.provenance["locked_dependencies"] == (
-            "Source: pylock.toml | Method: resolved_lockfile"
+            "Source: pylock.toml | Kind: lock-file"
+            " | Asserter: originator | Basis: declared"
         )
 
 
 def test_read_project_uv_workspace_picks_matching_member_by_name() -> None:
-    """Regression: a shared uv.lock listing more than one local
-    workspace member must resolve the *scanned* project's own
-    dependencies, identified by matching `pyproject.toml`'s declared
-    name -- not whichever editable entry happens to be listed first in
-    the lock file."""
+    """A shared uv.lock listing several local workspace members resolves the
+    *scanned* project's dependencies, matched by `pyproject.toml`'s declared
+    name, not the first editable entry."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         (tmp_path / "pyproject.toml").write_text(
@@ -152,12 +150,14 @@ def test_real_world_flask() -> None:
     Has multiple marker-conditional duplicate names (e.g. `click`),
     exercising the ambiguity-skip path against real data. Transitive
     walk adds `zipp` (a dependency of `importlib-metadata`, not a direct
-    Flask dependency) beyond the root's own immediate dependency list."""
+    Flask dependency) beyond the root's own immediate dependency list.
+    The extras ``async``/``dotenv`` are pinned last, direct entries only:
+    ``asgiref``'s own ``typing-extensions`` stays out."""
     metadata, _config, _path = read_project(REAL_WORLD_LOCKS / "flask-3.1.3")
 
     assert metadata.name == "Flask"
-    names = {dep.split("==", maxsplit=1)[0] for dep in metadata.locked_dependencies}
-    assert names == {
+    names = [dep.split("==", maxsplit=1)[0] for dep in metadata.locked_dependencies]
+    assert set(names[:-2]) == {
         "blinker",
         "importlib-metadata",
         "itsdangerous",
@@ -166,16 +166,23 @@ def test_real_world_flask() -> None:
         "werkzeug",
         "zipp",
     }
+    assert metadata.locked_dependencies[-2:] == [
+        "asgiref==3.11.0",
+        "python-dotenv==1.2.1",
+    ]
+    assert "typing-extensions" not in names
     assert "click" not in names  # ambiguous (ships two marker-conditional versions)
     assert metadata.provenance["locked_dependencies"] == (
-        "Source: uv.lock | Method: resolved_lockfile"
+        "Source: uv.lock | Kind: lock-file | Asserter: originator | Basis: declared"
     )
 
 
 def test_real_world_fastapi_cli() -> None:
     """Transitive walk pulls in `typer`'s and `uvicorn`'s own
     dependencies (`click`, `rich`, `h11`, etc.), not just the root's four
-    immediate dependencies."""
+    immediate dependencies; the extras add their direct, not yet pinned
+    requirements (``fastapi-cloud-cli``, ``fastapi-new``) and nothing of
+    their closure."""
     metadata, _config, _path = read_project(REAL_WORLD_LOCKS / "fastapi-cli-0.0.32")
 
     assert metadata.name == "fastapi-cli"
@@ -186,6 +193,8 @@ def test_real_world_fastapi_cli() -> None:
         "click",
         "colorama",
         "exceptiongroup",
+        "fastapi-cloud-cli",
+        "fastapi-new",
         "h11",
         "httptools",
         "idna",

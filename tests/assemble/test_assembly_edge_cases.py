@@ -13,6 +13,7 @@ See also:
 
 from __future__ import annotations
 
+import http.client
 import tempfile
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError
@@ -21,30 +22,44 @@ from unittest.mock import MagicMock, patch
 from urllib.error import URLError
 
 import pytest
-from packaging.requirements import InvalidRequirement
+from packaging.requirements import InvalidRequirement, Requirement
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
+from pitloom.assemble.spdx3._dep_name import dependency_name
+from pitloom.assemble.spdx3._deps_authors_file import (
+    Attribution,
+    AuthorsFile,
+    resolve_remote_authors_file,
+)
 from pitloom.assemble.spdx3._provenance_encoders import ProvenanceEncoder
+from pitloom.assemble.spdx3.ai import _add_ai_model_file_relationships
 from pitloom.assemble.spdx3.deps import _enrich_from_pypi
 from pitloom.assemble.spdx3.deps_installed import (
     _enrich_from_installed,
-    _parse_dep_name,
     _resolve_version,
 )
 from pitloom.assemble.spdx3.deps_originator import (
     _apply_originator,
     _collect_originator_agents,
     _find_license_copyright,
-    _read_candidate_copyright,
+    _parse_project_urls,
+    get_or_create_originator_agent,
 )
+from pitloom.assemble.spdx3.deps_pypi import _fetch_pypi_release_info
 from pitloom.assemble.spdx3.fragments import (
     _add_fragment_imports,
     _add_model_sbom,
     _emit_unification_annotations,
+    _find_fragment_document_id,
     merge_fragments,
 )
+from pitloom.core.ai_metadata import AiModelFormatInfo, AiModelMetadata
 from pitloom.core.config import FragmentConfig
+from pitloom.core.model_usage import ModelUsage, UsageAccess
 from pitloom.export.spdx3_json import Spdx3JsonExporter
+from pitloom.extract._file_headers import guess_content_type
+from pitloom.extract.dependency_authors import dependency_author_pairs
+from tests._fake_opener import fake_opener
 
 
 def _make_ci() -> spdx3.CreationInfo:
@@ -61,33 +76,30 @@ def test_provenance_encoder_protocol_raises_not_implemented() -> None:
         ProvenanceEncoder.encode(None, {})  # type: ignore[arg-type]
 
 
-def test_parse_dep_name_invalid_requirement_fallbacks() -> None:
-    """_parse_dep_name falls back to operator split or strip on InvalidRequirement."""
-    with patch(
-        "pitloom.assemble.spdx3.deps_installed.Requirement",
-        side_effect=InvalidRequirement("invalid syntax"),
+def test_dependency_name_invalid_requirement_fallbacks() -> None:
+    """dependency_name falls back to the leading name, or strip, on a string
+    that is no PEP 508 requirement."""
+    for dep, name in (
+        ("pkg-name>=1.0.0; no_such_marker", "pkg-name"),
+        ("  no simple name  ", "no simple name"),
     ):
-        assert _parse_dep_name("pkg-name>=1.0.0") == "pkg-name"
-        assert _parse_dep_name("  simple-name  ") == "simple-name"
+        with pytest.raises(InvalidRequirement):
+            Requirement(dep)
+        assert dependency_name(dep) == name
 
 
 def test_resolve_version_invalid_requirement_fallbacks() -> None:
     """_resolve_version returns version after == or unknown on invalid requirement."""
+    pinned, ranged = (f"mypkg {spec}; no_such_marker" for spec in ("== 2.3.4", ">= 1"))
+    for dep in (pinned, ranged):
+        with pytest.raises(InvalidRequirement):
+            Requirement(dep)
     with patch(
         "pitloom.assemble.spdx3.deps_installed.get_package_version",
         side_effect=PackageNotFoundError("not found"),
     ):
-        with patch(
-            "pitloom.assemble.spdx3.deps_installed.Requirement",
-            side_effect=InvalidRequirement("syntax error"),
-        ):
-            ver1, src1 = _resolve_version("mypkg", "mypkg == 2.3.4")
-            assert ver1 == "2.3.4"
-            assert src1 is None
-
-            ver2, src2 = _resolve_version("mypkg", "mypkg >= 1.0")
-            assert ver2 == "unknown"
-            assert src2 is None
+        assert _resolve_version("mypkg", pinned) == ("2.3.4", "pin")
+        assert _resolve_version("mypkg", ranged) == ("unknown", None)
 
 
 def test_enrich_from_installed_unknown_version_skips_purl() -> None:
@@ -127,26 +139,8 @@ def test_enrich_from_installed_unknown_version_skips_purl() -> None:
     assert getattr(dep_pkg, "software_packageUrl", None) is None
 
 
-def test_deps_originator_candidate_copyright_and_find_license() -> None:
-    """_read_candidate_copyright and _find_license_copyright handle errors."""
-
-    class MockDecodeErrFile:
-        def __str__(self) -> str:
-            return "foo-1.0.dist-info/LICENSE"
-
-        def read_text(self, encoding: str = "utf-8") -> str:
-            raise UnicodeDecodeError("utf-8", b"", 0, 1, "err")
-
-    class MockEmptyFile:
-        def __str__(self) -> str:
-            return "foo-1.0.dist-info/LICENSE"
-
-        def read_text(self, encoding: str = "utf-8") -> str:
-            return ""
-
-    assert _read_candidate_copyright(MockDecodeErrFile()) is None
-    assert _read_candidate_copyright(MockEmptyFile()) is None
-
+def test_find_license_copyright_without_the_package() -> None:
+    """An uninstalled dependency has no licence file to read."""
     # Package not found in _find_license_copyright
     mock_pkg_meta = MagicMock()
     mock_pkg_meta.get_all.return_value = ["LICENSE"]
@@ -154,7 +148,7 @@ def test_deps_originator_candidate_copyright_and_find_license() -> None:
         "pitloom.assemble.spdx3.deps_originator.get_pkg_distribution",
         side_effect=PackageNotFoundError("not found"),
     ):
-        assert _find_license_copyright("nonexistent", mock_pkg_meta) is None
+        assert _find_license_copyright("nonexistent", mock_pkg_meta).text is None
 
 
 def test_collect_originator_agents_and_apply_originators() -> None:
@@ -175,7 +169,7 @@ def test_collect_originator_agents_and_apply_originators() -> None:
     )
 
     # Valid originators appending to attribution
-    agent_ids = _collect_originator_agents(
+    agent_ids, _ = _collect_originator_agents(
         [("Alice", "alice@example.com")],
         dep_pkg,
         creation_info,
@@ -184,7 +178,7 @@ def test_collect_originator_agents_and_apply_originators() -> None:
         exporter,
         repo_url="https://github.com/example/mypkg",
         offline=True,
-        content_type_method="auto",
+        content_type_detector="auto",
     )
     assert len(agent_ids) == 1
     assert len(dep_pkg.software_attributionText) >= 1
@@ -280,11 +274,10 @@ def test_enrich_from_pypi_already_filled_and_home_page() -> None:
     assert "license" not in filled
 
 
-@pytest.mark.pypi_network
+# The module-level import binds the real function before conftest's
+# autouse stub of _fetch_pypi_release_info; fetch_json is mocked.
 def test_deps_pypi_fetch_release_info_mocked() -> None:
     """_fetch_pypi_release_info handles success and catches ValueError."""
-    from pitloom.assemble.spdx3.deps_pypi import _fetch_pypi_release_info
-
     with patch(
         "pitloom.assemble.spdx3.deps_pypi.fetch_json",
         return_value={"info": {"name": "foo"}},
@@ -299,34 +292,70 @@ def test_deps_pypi_fetch_release_info_mocked() -> None:
         assert _fetch_pypi_release_info("badpkg", None) is None
 
 
-def test_deps_originator_edge_branches() -> None:
-    """_extract_name_email_pairs, _parse_project_urls, remote authors edge branches."""
-    from pitloom.assemble.spdx3.deps_originator import (
-        _extract_name_email_pairs,
-        _get_or_create_originator_agent,
-        _parse_project_urls,
-        _resolve_remote_authors_file,
+def test_resolve_remote_authors_file_locator_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown host, a failed fetch and an ssh:// repository: a locator
+    and no text."""
+    # _resolve_remote_authors_file with an unrecognised host: no known
+    # blob/raw URL scheme, so it returns the bare repo URL with no fetch.
+    loc, ctype, text, *_ = resolve_remote_authors_file(
+        "https://bitbucket.org/foo/bar",
+        "AUTHORS",
+        offline=False,
+        content_type_detector="auto",
     )
+    assert loc == "https://bitbucket.org/foo/bar"
+    assert ctype is None
+    assert text is None
 
-    # _extract_name_email_pairs with empty name/email or commas with spaces
-    assert _extract_name_email_pairs("", "  ") == []
-    assert len(_extract_name_email_pairs("Alice, , and Bob", "")) == 2
+    # A text that makes no URL: as it is, nothing raised.
+    assert resolve_remote_authors_file(
+        "https://[/foo/bar", "AUTHORS", offline=False, content_type_detector="auto"
+    ) == AuthorsFile("https://[/foo/bar", None, None)
 
-    # A single address's display name can itself be a comma-separated list
-    # of names sharing one address (seen in the wild on PyPI for a real
-    # package, where the address belongs to a person not even in the name
-    # list). The shared address can't be fairly attributed to any one
-    # listed name, so it splits into name-only tuples plus one extra
-    # email-only tuple that keeps the address on its own anonymous Person.
-    assert _extract_name_email_pairs(
-        "",
-        '"Author One, Author Two, Author Three" <x@example.com>',
-    ) == [
-        ("Author One", None),
-        ("Author Two", None),
-        ("Author Three", None),
-        (None, "x@example.com"),
-    ]
+    # _resolve_remote_authors_file falls back to a locator-only result when
+    # the raw-content fetch fails, without making a real network call.
+    def fail(_url: str) -> http.client.HTTPResponse:
+        raise URLError("simulated network failure")
+
+    opener = fake_opener(monkeypatch, fail)
+    loc2, _, text2, *_ = resolve_remote_authors_file(
+        "https://github.com/foo/bar",
+        "AUTHORS",
+        offline=False,
+        content_type_detector="auto",
+    )
+    assert opener.urls == ["https://raw.githubusercontent.com/foo/bar/HEAD/AUTHORS"]
+    assert loc2 == "https://github.com/foo/bar/blob/HEAD/AUTHORS"
+    assert text2 is None
+
+    # A GitLab repository of another scheme (ssh://) has a locator but its
+    # raw URL is not http(s): not fetched, no error raised to be swallowed.
+    loc3, ctype3, text3, *_ = resolve_remote_authors_file(
+        "ssh://gitlab.com/foo/bar.git",
+        "AUTHORS.md",
+        offline=False,
+        content_type_detector="auto",
+    )
+    assert len(opener.urls) == 1
+    assert loc3 == "https://gitlab.com/foo/bar/-/blob/HEAD/AUTHORS.md"
+    assert ctype3 == guess_content_type(b"", "AUTHORS.md", method="extension")[0]
+    assert text3 is None
+
+
+def test_deps_originator_edge_branches() -> None:
+    """dependency_author_pairs, _parse_project_urls, remote authors edge branches."""
+    assert not dependency_author_pairs("p", "", "  ")
+    assert len(dependency_author_pairs("p", "", "Alice, , and Bob")) == 2
+
+    # Documented limit: a quoted display name is one mailbox (RFC 5322), so
+    # one author, never split, even when it lists several people sharing one
+    # address (seen on PyPI): one Person. The package's own wheel reads it
+    # so too.
+    assert dependency_author_pairs(
+        "p", "", '"Author One, Author Two, Author Three" <x@example.com>'
+    ) == [("Author One, Author Two, Author Three", "x@example.com")]
 
     # _parse_project_urls with malformed entry without comma
     mock_pkg = MagicMock()
@@ -334,60 +363,14 @@ def test_deps_originator_edge_branches() -> None:
     urls = _parse_project_urls(mock_pkg)
     assert urls == {"home": "https://example.com"}
 
-    # _resolve_remote_authors_file with an unrecognized host: no known
-    # blob/raw URL scheme, so it returns the bare repo URL with no fetch.
-    loc, ctype, text = _resolve_remote_authors_file(
-        "https://bitbucket.org/foo/bar",
-        "AUTHORS",
-        offline=False,
-        content_type_method="auto",
-    )
-    assert loc == "https://bitbucket.org/foo/bar"
-    assert ctype is None
-    assert text is None
-
-    # _resolve_remote_authors_file falls back to a locator-only result when
-    # the raw-content fetch fails, without making a real network call.
-    with patch(
-        "urllib.request.urlopen", side_effect=URLError("simulated network failure")
-    ):
-        loc2, ctype2, text2 = _resolve_remote_authors_file(
-            "https://github.com/foo/bar",
-            "AUTHORS",
-            offline=False,
-            content_type_method="auto",
-        )
-    assert loc2 == "https://github.com/foo/bar/blob/HEAD/AUTHORS"
-    assert text2 is None
-
-    # _find_license_copyright where files exist but no copyright matches
-    class MockNoMatchFile:
-        name = "LICENSE"
-
-        def __str__(self) -> str:
-            return "pkg-1.0.dist-info/LICENSE"
-
-        def read_text(self, encoding: str = "utf-8") -> str:
-            return "No copyright statement here at all."
-
-    mock_dist = MagicMock()
-    mock_dist.files = [MockNoMatchFile()]
-    mock_pkg_with_lic = MagicMock()
-    mock_pkg_with_lic.get_all.return_value = ["LICENSE"]
-    with patch(
-        "pitloom.assemble.spdx3.deps_originator.get_pkg_distribution",
-        return_value=mock_dist,
-    ):
-        assert _find_license_copyright("mypkg", mock_pkg_with_lic) is None
-
-    # _get_or_create_originator_agent with remote authors contentType
+    # get_or_create_originator_agent with remote authors contentType
     exporter = Spdx3JsonExporter()
     creation_info = _make_ci()
     with patch(
-        "pitloom.assemble.spdx3.deps_originator._resolve_remote_authors_file",
-        return_value=("https://raw.../AUTHORS", "text/plain", "Author text"),
+        "pitloom.assemble.spdx3.deps_originator.resolve_remote_authors_file",
+        return_value=AuthorsFile("https://raw.../AUTHORS", "text/plain", "Author text"),
     ):
-        aid, attr_text = _get_or_create_originator_agent(
+        aid, attr_text = get_or_create_originator_agent(
             "and others (see AUTHORS.txt)",
             None,
             creation_info,
@@ -397,7 +380,8 @@ def test_deps_originator_edge_branches() -> None:
             repo_url="https://github.com/foo/bar",
         )
         assert aid
-        assert attr_text == "Author text"
+        assert attr_text is not None
+        assert attr_text.text == "Author text"
 
     # _collect_originator_agents appends to existing attributionText
     dep_pkg = spdx3.software_Package(
@@ -407,8 +391,11 @@ def test_deps_originator_edge_branches() -> None:
     )
     dep_pkg.software_attributionText = ["Initial attribution"]
     with patch(
-        "pitloom.assemble.spdx3.deps_originator._get_or_create_originator_agent",
-        return_value=("http://spdx.org/spdxdocs/aid", "Second attribution"),
+        "pitloom.assemble.spdx3.deps_originator.get_or_create_originator_agent",
+        return_value=(
+            "http://spdx.org/spdxdocs/aid",
+            Attribution("Second attribution"),
+        ),
     ):
         _collect_originator_agents(
             [("Alice", "a@a.com")],
@@ -419,17 +406,13 @@ def test_deps_originator_edge_branches() -> None:
             exporter,
             repo_url="https://github.com/foo/bar",
             offline=True,
-            content_type_method="auto",
+            content_type_detector="auto",
         )
     assert len(dep_pkg.software_attributionText) == 2
 
 
 def test_fragments_and_ai_model_edge_branches() -> None:
     """_find_fragment_document_id and AI model relationship unmapped files."""
-    from pitloom.assemble.spdx3.ai import _add_ai_model_file_relationships
-    from pitloom.assemble.spdx3.fragments import _find_fragment_document_id
-    from pitloom.core.ai_metadata import AiModelFormatInfo, AiModelMetadata
-
     # Fragment document without spdxId
     frag_set = spdx3.SHACLObjectSet()
     frag_doc = MagicMock()
@@ -442,7 +425,7 @@ def test_fragments_and_ai_model_edge_branches() -> None:
     creation_info = _make_ci()
     meta = AiModelMetadata(
         format_info=AiModelFormatInfo(file_path_relative="model.onnx"),
-        usage_files=["missing_script.py"],
+        usage_files=[ModelUsage("missing_script.py", UsageAccess.READ)],
     )
     _add_ai_model_file_relationships(
         meta,

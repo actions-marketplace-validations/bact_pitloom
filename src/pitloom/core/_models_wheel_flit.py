@@ -18,14 +18,85 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import partial
 from pathlib import Path
+from typing import cast
 
+from pitloom.core._models_wheel_guard import discovery_deadline
 from pitloom.core._models_wheel_types import (
     IncludedFile,
     to_posix_distribution_path,
+    warn_discovery_failed,
 )
+from pitloom.core.internal_error import reraise_internal
+from pitloom.messages.file_discovery import FLIT_EXTERNAL_DATA_LINE, warn_discovery
 
 log = logging.getLogger(__name__)
+
+
+def _flit_files(project_dir: Path) -> list[IncludedFile]:
+    """The files flit-core lists for *project_dir* (see :func:`discover`)."""
+    # pylint: disable-next=import-outside-toplevel,cyclic-import
+    from flit_core.common import (
+        Module,
+        get_docstring_and_version_via_ast,
+        normalize_dist_name,
+        walk_data_dir,
+    )
+
+    # pylint: disable-next=import-outside-toplevel
+    from flit_core.config import read_flit_config
+
+    # Imported here: pitloom.extract imports this package's modules.
+    # pylint: disable-next=import-outside-toplevel
+    from pitloom.extract.python_parse import with_room_to_parse_files
+
+    loaded_cfg = read_flit_config(project_dir / "pyproject.toml")
+    # flit-core's LoadedConfig starts with module = None; read_flit_config
+    # always sets it.
+    module_name = cast("str", loaded_cfg.module)
+    module = Module(module_name, project_dir)
+    source_dir = str(module.source_dir)
+
+    files = [
+        IncludedFile(
+            path=full_path,
+            distribution_path=to_posix_distribution_path(
+                os.path.relpath(full_path, source_dir)
+            ),
+        )
+        for full_path in module.iter_files()
+    ]
+
+    if loaded_cfg.data_directory is not None:
+        name = loaded_cfg.metadata.get("name") or module_name
+        version = loaded_cfg.metadata.get("version")
+        if version is None:
+            # Dynamic version: AST-only resolution, same as
+            # pitloom.extract.project.flit's own approach -- never falls
+            # back to importing the module the way flit-core's own
+            # get_info_from_module()/make_metadata() would.
+            _, version = with_room_to_parse_files(
+                partial(get_docstring_and_version_via_ast, module),
+                module.version_files,
+            )
+
+        if version is None:
+            warn_discovery(log, FLIT_EXTERNAL_DATA_LINE, dir=project_dir)
+        else:
+            dist_name = normalize_dist_name(name, version)
+            for full_path in walk_data_dir(loaded_cfg.data_directory):
+                rel_path = os.path.relpath(full_path, loaded_cfg.data_directory)
+                files.append(
+                    IncludedFile(
+                        path=full_path,
+                        distribution_path=to_posix_distribution_path(
+                            f"{dist_name}.data/data/{rel_path}"
+                        ),
+                    )
+                )
+
+    return files
 
 
 def discover(
@@ -33,6 +104,8 @@ def discover(
     *,
     # pylint: disable-next=unused-argument
     pyproject_data: dict[str, object] | None = None,
+    # pylint: disable-next=unused-argument
+    build_dir: Path | None = None,
 ) -> list[IncludedFile] | None:
     """Discover a wheel's file set using flit-core's own module resolution.
 
@@ -69,63 +142,11 @@ def discover(
     ``read_flit_config()`` is the only public entry point and always
     re-reads ``pyproject.toml`` itself.
     """
-    # pylint: disable=import-outside-toplevel,cyclic-import
-    from flit_core.common import (
-        Module,
-        get_docstring_and_version_via_ast,
-        normalize_dist_name,
-        walk_data_dir,
-    )
-    from flit_core.config import read_flit_config
-
     try:
-        loaded_cfg = read_flit_config(project_dir / "pyproject.toml")
-        module = Module(loaded_cfg.module, project_dir)
-        source_dir = str(module.source_dir)
-
-        files = [
-            IncludedFile(
-                path=full_path,
-                distribution_path=to_posix_distribution_path(
-                    os.path.relpath(full_path, source_dir)
-                ),
-            )
-            for full_path in module.iter_files()
-        ]
-
-        if loaded_cfg.data_directory is not None:
-            name = loaded_cfg.metadata.get("name") or loaded_cfg.module
-            version = loaded_cfg.metadata.get("version")
-            if version is None:
-                # Dynamic version: AST-only resolution, same as
-                # pitloom.extract.project.flit's own approach -- never falls
-                # back to importing the module the way flit-core's own
-                # get_info_from_module()/make_metadata() would.
-                _, version = get_docstring_and_version_via_ast(module)
-
-            if version is None:
-                log.warning(
-                    "%s: could not resolve a static version for "
-                    "[tool.flit.external-data] without executing the "
-                    "project's module -- external-data files excluded "
-                    "from this result",
-                    project_dir,
-                )
-            else:
-                dist_name = normalize_dist_name(name, version)
-                for full_path in walk_data_dir(loaded_cfg.data_directory):
-                    rel_path = os.path.relpath(full_path, loaded_cfg.data_directory)
-                    files.append(
-                        IncludedFile(
-                            path=full_path,
-                            distribution_path=to_posix_distribution_path(
-                                f"{dist_name}.data/data/{rel_path}"
-                            ),
-                        )
-                    )
-
-        return files
-    # pylint: disable=broad-exception-caught
+        with discovery_deadline(project_dir):
+            return _flit_files(project_dir)
+    # pylint: disable-next=broad-exception-caught
     except Exception as exc:
-        log.warning("Flit file discovery failed for %s: %s", project_dir, exc)
+        reraise_internal(exc)
+        warn_discovery_failed(log, "Flit", project_dir, exc)
         return None

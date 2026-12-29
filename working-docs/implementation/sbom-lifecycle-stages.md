@@ -1,6 +1,6 @@
 ---
 Created: 2026-08-27
-Last-Modified: 2026-09-19
+Last-Modified: 2026-11-06
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -18,11 +18,11 @@ section for the backend-priority table this decision feeds.
 
 SPDX 3's lifecycle-scope concept distinguishes an SBOM describing a
 project as it exists *before* any build (source/design-stage) from one
-describing an actual produced artifact (build-stage). Pitloom's two
+describing an actual produced artefact (build-stage). Pitloom's two
 wheel-file-discovery paths map directly onto this:
 
 - **Source-stage**: `loom project`/`loom generate` run against a
-  source-tree directory. No build artifact exists yet; file discovery
+  source-tree directory. No build artefact exists yet; file discovery
   asks each backend's own static/declarative config "what would be
   included," without invoking a build.
 - **Build-stage**: `loom wheel` and `embed-wheel`'s wheel-merge step,
@@ -41,8 +41,8 @@ wheel-file-discovery paths map directly onto this:
 | ...PDM-backend | -- | `Builder.get_files()` (via `WheelBuilder`'s overridden `_collect_files()` for `src/`-layout prefix-stripping) + `_get_wheel_data()` (`src/pitloom/core/_models_wheel_pdm.py`) -- static config only; never calls `initialize()`/`_get_metadata_files()`, both of which write to disk as a pdm-backend side effect | Source |
 | ...Flit-core backend | -- | `flit_core.common.Module.iter_files()` + `walk_data_dir()` (`src/pitloom/core/_models_wheel_flit.py`) -- static config only; a dynamic `version`/`description` is resolved via an AST-only scan (`get_docstring_and_version_via_ast()`), never by importing the target module | Source |
 | ...any other backend (`uv_build`, ... until it lands) | -- | Falls back to the Hatchling heuristic, with a logged warning that the result may be inaccurate for that backend | Source (approximated) |
-| `loom wheel` | built `.whl` file | `read_wheel()` reads the real artifact directly, backend-agnostic | Build |
-| `embed-wheel` (wheel-merge step) | built `.whl` file | Same `read_wheel()` path; `_merge_file_extras` treats it as ground truth, discarding `get_wheel_files()`'s own Merkle root in favor of one computed from the real wheel's hashes | Build |
+| `loom wheel` | built `.whl` file | `read_wheel()` reads the real artefact directly, backend-agnostic | Build |
+| `embed-wheel` (wheel-merge step) | built `.whl` file | Same `read_wheel()` path; `_merge_file_extras` treats it as ground truth, discarding `get_wheel_files()`'s own Merkle root in favour of one computed from the real wheel's hashes | Build |
 
 ## Why the Hatchling and setuptools mechanisms are the same tier
 
@@ -106,7 +106,7 @@ network-access costs above still apply, which is exactly why it stays
 opt-in rather than a transparent upgrade to the static path. See
 [`docs/allow-build.md`](../../docs/allow-build.md)
 for the flag itself and
-[`non-hatchling-file-discovery.md`](../design/non-hatchling-file-discovery.md)
+[`non-hatchling-file-discovery.md`](non-hatchling-file-discovery.md)
 for the full design/history.
 
 ## Why `setup.py` execution is out of scope (not just "not done yet")
@@ -126,10 +126,10 @@ reasons beyond scope discipline:
   static parsing is inherently portable; execution inherits the
   *target project's* build-toolchain quirks (a guarantee about
   Pitloom's own code, not every project it scans).
-- **Lifecycle-stage modeling**: `setup.py` execution would be a
+- **Lifecycle-stage modelling**: `setup.py` execution would be a
   build-stage operation happening inside a nominally source-stage
   command (`loom project`). Mixing stages silently within one static
-  scan is a modeling smell on top of being a silent deviation from
+  scan is a modelling smell on top of being a silent deviation from
   what the command claims to do.
 - **Security/surface exposure varies sharply by usage surface**: CLI
   (lower risk -- user already trusts their own project) vs. library

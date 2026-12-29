@@ -26,6 +26,7 @@ from pitloom.core._models_wheel_setuptools import (
     discover,
 )
 from pitloom.core._models_wheel_types import IncludedFile
+from tests._symlink import case_sensitive
 
 FIXTURES = Path(__file__).parent.parent.parent / "fixtures" / "projects"
 PACKAGES_FIND_FIXTURE = FIXTURES / "sampleproject-setuptools"
@@ -35,12 +36,9 @@ MERGED_FIXTURE = FIXTURES / "sampleproject-setuptools-merged"
 
 
 def test_discover_packages_find_where_regression() -> None:
-    """Regression for the documented bug: a ``[options.packages.find]
-    where = src`` layout must resolve distribution paths without the
-    ``src/``/``where=`` prefix leaking in -- previously (via the
-    always-Hatchling-heuristic code path) this was reported as
-    ``src/sampleproject_setuptools/__init__.py`` instead of the correct
-    ``sampleproject_setuptools/__init__.py``."""
+    """A ``[options.packages.find] where = src`` layout resolves distribution
+    paths without the ``src/``/``where=`` prefix (``sampleproject_setuptools/
+    __init__.py``, not ``src/sampleproject_setuptools/__init__.py``)."""
     result = discover(PACKAGES_FIND_FIXTURE)
 
     assert result is not None
@@ -91,7 +89,7 @@ def test_discover_package_data_leaves_no_egg_info_behind() -> None:
 
 
 def test_discover_zero_config_pep621_auto_discovery() -> None:
-    """Regression: a bare PEP 621 project (``[project]`` only, no
+    """A bare PEP 621 project (``[project]`` only, no
     ``[tool.setuptools]`` at all) must resolve via setuptools' own
     zero-config auto-discovery (``Distribution.set_defaults()``), not
     resolve to an empty file list. ``apply_configuration()`` alone
@@ -106,19 +104,17 @@ def test_discover_zero_config_pep621_auto_discovery() -> None:
 
 
 def test_discover_succeeds_on_legacy_table_form_license(tmp_path: Path) -> None:
-    """Regression: a project using PEP 621's original ``project.license``
+    """A project using PEP 621's original ``project.license``
     TOML-table form (``{text = "..."}``), a ``tool.setuptools.license-files``
     key, and a legacy ``License ::`` trove classifier -- all superseded by
     PEP 639 but still common in real, unmigrated projects (e.g. requests
     2.34.2, see ``tests/fixtures/real-world-projects/setuptools/``) --
     must still resolve successfully.
 
-    setuptools>=77 warns (never raises outside pytest's own
-    ``filterwarnings = ["error"]``) on each of these forms during
-    ``apply_configuration()``; without the scoped
-    ``SetuptoolsDeprecationWarning`` ignore entry in this project's own
-    pytest config, this test fails even though real (non-pytest) usage
-    of ``discover()`` never did."""
+    setuptools>=77 warns on each of these forms during
+    ``apply_configuration()``; ``discover()`` records those warnings as
+    ``DEBUG`` lines, so pytest's ``filterwarnings = ["error"]`` never sees
+    them."""
     (tmp_path / "pyproject.toml").write_text(
         "[build-system]\n"
         'requires = ["setuptools"]\n'
@@ -144,7 +140,7 @@ def test_discover_succeeds_on_legacy_table_form_license(tmp_path: Path) -> None:
 
 
 def test_discover_merges_setup_cfg_and_pyproject_toml() -> None:
-    """Regression: ``packages``/``package_dir`` from ``setup.cfg`` and
+    """``packages``/``package_dir`` from ``setup.cfg`` and
     ``package-data`` from ``pyproject.toml``'s ``[tool.setuptools]`` are
     both applied to the same ``Distribution`` -- neither file alone
     would resolve this fixture's full file list."""
@@ -159,23 +155,23 @@ def test_discover_merges_setup_cfg_and_pyproject_toml() -> None:
 
 
 def test_distribution_path_top_level_module_has_no_leading_slash() -> None:
-    """Regression: a top-level ``py_modules``/``package_data`` entry
+    """A top-level ``py_modules``/``package_data`` entry
     (empty ``package``) must not produce a leading-slash distribution
     path -- ``f"{''}/{filename}"`` would naively yield ``"/filename"``."""
     assert _distribution_path("", "foo.py") == "foo.py"
 
 
 def test_distribution_path_normalizes_backslashes() -> None:
-    """Regression: a backslash reaching *package* (a malformed
+    """A backslash reaching *package* (a malformed
     ``packages``/``package_dir`` entry, not necessarily only a Windows
-    artifact) is normalized to a forward slash, not left as-is."""
+    artifact) is normalised to a forward slash, not left as-is."""
     assert _distribution_path("foo\\bar", "x.py") == "foo/bar/x.py"
 
 
 def test_dedupe_by_distribution_path_drops_later_duplicate(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: a ``package_data`` glob overlapping a ``.py`` module
+    """A ``package_data`` glob overlapping a ``.py`` module
     already found by module discovery must not produce two
     ``IncludedFile`` entries for the same ``distribution_path`` -- that
     would corrupt the Merkle root (each leaf hash counted twice). Both
@@ -217,12 +213,10 @@ def test_dedupe_by_distribution_path_warns_on_genuine_collision(
 def test_setup_py_packaging_kwargs_detects_only_relevant_names(
     tmp_path: Path,
 ) -> None:
-    """Regression, found real-world validating against boto3 and cffi:
-    setup.py passing ``package_data``/``packages`` imperatively (even as
-    a non-literal ``find_packages()`` call, which the metadata
-    extractor's own AST helper can't resolve to a value) must still be
-    detected by name -- while an unrelated kwarg like ``install_requires``
-    is not."""
+    """setup.py passing ``package_data``/``packages`` imperatively (even as a
+    non-literal ``find_packages()`` call, which the metadata extractor's AST
+    helper can't resolve to a value, as in boto3 and cffi) is detected by
+    name, while an unrelated kwarg like ``install_requires`` is not."""
     setup_py = tmp_path / "setup.py"
     setup_py.write_text(
         "from setuptools import find_packages, setup\n"
@@ -237,22 +231,22 @@ def test_setup_py_packaging_kwargs_detects_only_relevant_names(
     assert _setup_py_packaging_kwargs(setup_py) == ["package_data", "packages"]
 
 
-def test_setup_py_packaging_kwargs_no_setup_call_returns_empty(
+def test_setup_py_packaging_kwargs_no_setup_call_returns_none(
     tmp_path: Path,
 ) -> None:
     """No ``setup()``/``setuptools.setup()`` call in the file (or no
-    file, or a syntax error) is not this function's problem -- an empty
-    list, not an exception."""
+    file) is ``None``, not an exception and not the empty list a
+    metadata-only ``setup()`` call gives."""
     setup_py = tmp_path / "setup.py"
     setup_py.write_text("print('not a real setup.py')\n", encoding="utf-8")
-    assert _setup_py_packaging_kwargs(setup_py) == []
-    assert _setup_py_packaging_kwargs(tmp_path / "missing.py") == []
+    assert _setup_py_packaging_kwargs(setup_py) is None
+    assert _setup_py_packaging_kwargs(tmp_path / "missing.py") is None
 
 
 def test_setup_py_packaging_kwargs_no_false_positive_on_metadata_only(
     tmp_path: Path,
 ) -> None:
-    """Regression: a ``setup()`` call passing only ordinary metadata
+    """A ``setup()`` call passing only ordinary metadata
     kwargs (``name=``/``version=``, present in nearly every real-world
     ``setup.py``) must not be flagged -- proves the detector isn't
     matching on kwarg presence in general, only on the specific
@@ -269,7 +263,7 @@ def test_setup_py_packaging_kwargs_no_false_positive_on_metadata_only(
 def test_setup_py_packaging_kwargs_inspects_call_past_an_unrelated_match(
     tmp_path: Path,
 ) -> None:
-    """Regression: an unrelated ``.setup()``-named call earlier in the
+    """An unrelated ``.setup()``-named call earlier in the
     file (e.g. a logger/app configured before the real ``setup()`` call)
     must not stop the scan -- every matching call is inspected, not just
     the first one found by ``ast.walk``."""
@@ -288,7 +282,7 @@ def test_setup_py_packaging_kwargs_inspects_call_past_an_unrelated_match(
 def test_setup_py_packaging_kwargs_flags_kwargs_unpacking(
     tmp_path: Path,
 ) -> None:
-    """Regression: ``setup(**config)`` can hide a packaging-relevant
+    """``setup(**config)`` can hide a packaging-relevant
     argument the static scan has no way to inspect -- the unpack itself
     must be reported (as ``"**kwargs"``) rather than silently treated as
     "no packaging kwargs present"."""
@@ -303,7 +297,7 @@ def test_setup_py_packaging_kwargs_flags_kwargs_unpacking(
 def test_discover_warns_when_setup_py_overrides_packaging_imperatively(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Regression: a project with resolvable static config (here,
+    """A project with resolvable static config (here,
     zero-config auto-discovery) *and* a setup.py that also passes
     ``package_data`` imperatively must still return the statically
     resolved file list (it's the best available, and often still
@@ -335,8 +329,8 @@ def test_discover_warns_when_setup_py_overrides_packaging_imperatively(
 
 def test_discover_returns_none_without_static_config(tmp_path: Path) -> None:
     """A setuptools project with neither ``[tool.setuptools]`` in
-    ``pyproject.toml`` nor a ``setup.cfg`` (packages only resolvable by
-    executing an imperative ``setup.py``) is out of scope -- ``None``
+    ``pyproject.toml`` nor a ``setup.cfg``, whose ``setup.py`` passes
+    ``packages`` imperatively, is out of scope -- ``None``
     signals the caller to fall back, not "found zero files"."""
     (tmp_path / "pyproject.toml").write_text(
         '[build-system]\nrequires = ["setuptools"]\n'
@@ -344,7 +338,8 @@ def test_discover_returns_none_without_static_config(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (tmp_path / "setup.py").write_text(
-        'from setuptools import setup\nsetup(name="pkg", version="1.0.0")\n',
+        "from setuptools import setup\n"
+        'setup(name="pkg", version="1.0.0", packages=["pkg"])\n',
         encoding="utf-8",
     )
 
@@ -380,7 +375,7 @@ def test_discover_returns_none_and_logs_on_introspection_failure(
 def test_discover_returns_none_and_logs_on_ambiguous_flat_layout(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Regression: a zero-config PEP 621 project with two top-level
+    """A zero-config PEP 621 project with two top-level
     package-looking directories and no explicit ``packages``/
     ``py_modules`` is ambiguous to setuptools' own auto-discovery, which
     raises ``PackageDiscoveryError`` from ``set_defaults()`` -- this
@@ -402,7 +397,9 @@ def test_discover_returns_none_and_logs_on_ambiguous_flat_layout(
         result = discover(tmp_path)
 
     assert result is None
-    assert "could not auto-discover packages unambiguously" in caplog.text
+    assert "package auto-discovery is ambiguous" in caplog.text
+    # setuptools' own message is multi-line; the WARNING stays one line.
+    assert all("\n" not in r.getMessage() for r in caplog.records)
 
 
 def _make_dynamic_version_project(root: Path, version_value: str) -> None:
@@ -453,22 +450,29 @@ def test_load_distribution_does_not_leak_dynamic_import_across_projects(
     assert dist_b.metadata.version == "2.0.0"
 
 
+@pytest.mark.parametrize("case", ["same", "other"], ids=["same-case", "other-case"])
 def test_isolated_sys_modules_removes_only_newly_imported_modules(
-    tmp_path: Path,
+    tmp_path: Path, case: str
 ) -> None:
     """The context manager removes module names added to ``sys.modules``
     while it's active *and* loaded from beneath the given project
     directory, but leaves a name that was already present before it
     started alone -- using fake module entries (not a real import) to
     keep this deterministic regardless of what else the process has
-    already imported."""
+    already imported. A module file spelling the project in another letter
+    case (a case-insensitive file system) counts as beneath it."""
+    project = tmp_path / "p"
+    project.mkdir()
+    if case == "other" and case_sensitive(tmp_path):
+        pytest.skip("file system is case-sensitive")
+    spelt = tmp_path / ("P" if case == "other" else "p")
     pre_existing = "_pitloom_test_pre_existing_module"
     newly_added = "_pitloom_test_newly_added_module"
     sys.modules[pre_existing] = ModuleType(pre_existing)
     try:
-        with _isolated_sys_modules(tmp_path):
+        with _isolated_sys_modules(project):
             added_module = ModuleType(newly_added)
-            added_module.__file__ = str(tmp_path / "pkg" / "mod.py")
+            added_module.__file__ = str(spelt / "pkg" / "mod.py")
             sys.modules[newly_added] = added_module
             assert newly_added in sys.modules
 
@@ -482,7 +486,7 @@ def test_isolated_sys_modules_removes_only_newly_imported_modules(
 def test_isolated_sys_modules_leaves_modules_outside_project_dir_alone(
     tmp_path: Path,
 ) -> None:
-    """Regression: a module newly imported during discovery but loaded
+    """A module newly imported during discovery but loaded
     from *outside* the target project directory (e.g. a third-party
     dependency pulled in transitively by ``attr:`` resolution) must not
     be evicted from ``sys.modules`` -- only the target project's own
@@ -509,7 +513,7 @@ def test_isolated_sys_modules_leaves_modules_outside_project_dir_alone(
 def test_isolated_sys_modules_treats_unresolvable_module_file_as_outside(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression: if a newly-imported module's ``__file__`` can't be
+    """If a newly-imported module's ``__file__`` can't be
     resolved (a broken symlink loop, or another ``OSError``/
     ``RuntimeError``/``ValueError`` from ``Path.resolve()``), the module
     is treated as outside *project_dir* (left alone) rather than
@@ -536,3 +540,43 @@ def test_isolated_sys_modules_treats_unresolvable_module_file_as_outside(
         assert unresolvable_module in sys.modules
     finally:
         sys.modules.pop(unresolvable_module, None)
+
+
+@pytest.mark.parametrize(
+    ("text", "where", "reason"),
+    [
+        (
+            "[bdist_wheel]\ndist_dir = out 50% done\n",
+            "[bdist_wheel] dist_dir: ",
+            "'%' must be followed by",
+        ),
+        (
+            "[bdist_wheel]\ndist_dir = %(undefined)s\n",
+            "[bdist_wheel] dist_dir: ",
+            "%(undefined)s names no key",
+        ),
+        (
+            "[DEFAULT]\ndist_dir = out 50% done\n[bdist_wheel]\n",
+            "[DEFAULT] dist_dir: ",
+            "'%' must be followed by",
+        ),
+    ],
+    ids=["stray-percent", "undefined-reference", "default-section"],
+)
+def test_discover_names_the_section_and_key_of_a_bad_percent_it_does_not_read(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, text: str, where: str, reason: str
+) -> None:
+    """setuptools reads every ``setup.cfg`` section, Pitloom only some: a bad
+    ``%`` in ``[bdist_wheel]`` fails file discovery, and the warning names the
+    section (``[DEFAULT]`` for a shared value) and key as the one for a
+    section Pitloom reads does."""
+    (tmp_path / "setup.cfg").write_text(
+        f"[metadata]\nname = p\nversion = 1\n\n{text}", encoding="utf-8"
+    )
+    with caplog.at_level(logging.WARNING):
+        assert discover(tmp_path) is None
+    (message,) = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    ]
+    assert where in message and reason in message
+    assert message.count("\n") == 0

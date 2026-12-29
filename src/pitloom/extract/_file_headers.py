@@ -8,7 +8,9 @@
 Two independent, pure functions, no filesystem I/O of their own -- callers
 supply already-read bytes:
 
-- :func:`parse_file_header` reads a file's leading comment block for
+- :func:`parse_file_header` reads a file's leading comment block (a Python
+  script decoded as Python reads it, any other file as UTF-8;
+  :func:`read_file_header` warns of one that is not text) for
   ``SPDX-FileCopyrightText``/``SPDX-FileContributor``/``SPDX-FileType``/
   ``SPDX-License-Identifier`` tags
   (https://spdx.github.io/spdx-spec/v2.3.1-dev/file-tags/), falling back
@@ -20,17 +22,17 @@ supply already-read bytes:
   (optional dependency, ``pitloom[content-type]``) when installed, falling
   back to a stdlib ``mimetypes`` filename-extension guess. Independent of
   ``SPDX-FileType`` -- never used to derive ``software_primaryPurpose``
-  (see ``working-docs/design/file-headers.md`` for why the two are kept
+  (see ``working-docs/implementation/file-headers.md`` for why the two are kept
   apart).
 - :func:`resolve_content_type_override` matches a file's distribution
   path against a project-configured
   ``[[tool.pitloom.content-type.override]]`` table, pre-empting
   :func:`guess_content_type` for a match -- a deterministic,
-  ``sbomAuthorSupplied`` alternative to detection for files the project
-  author already knows the content type of.
+  alternative to detection, the SBOM author's own statement, for files
+  the project author already knows the content type of.
 - :func:`require_magika_available` raises when ``magika`` isn't
   installed -- called once, up front, when
-  ``[tool.pitloom.content-type] method = "magika"`` is explicitly
+  ``[tool.pitloom.content-type] detector = "magika"`` is explicitly
   configured, so a misconfigured project fails immediately rather than
   after silently degrading every file's ``contentType``.
 """
@@ -41,11 +43,23 @@ import fnmatch
 import logging
 import mimetypes
 import re
+from codecs import BOM_UTF8
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
 from pitloom.core.content_type_config import ContentTypeOverride
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.optional_libraries import MAGIKA, import_failed, not_installed
+from pitloom.core.quote_source import quote_source
+from pitloom.extract._usage_parse import decode_text, python_encoding
+from pitloom.logging_config import one_line
+from pitloom.messages import emit
+from pitloom.messages.files import warn_file_unreadable
+from pitloom.messages.models import (
+    LIBRARY_UNUSABLE,
+    LIBRARY_UNUSABLE_CONTENT_LINE,
+)
 
 log = logging.getLogger(__name__)
 
@@ -69,11 +83,19 @@ _SPDX_CONTRIBUTOR_TAG_RE = re.compile(r"^SPDX-FileContributor:\s*(.+?)\s*$")
 _SPDX_FILETYPE_TAG_RE = re.compile(r"^SPDX-FileType:\s*(.+?)\s*$")
 _SPDX_LICENSE_TAG_RE = re.compile(r"^SPDX-License-Identifier:\s*(.+?)\s*$")
 
-# Fallback for files that predate SPDX tagging. Own copy, not imported from
-# assemble/spdx3/deps.py's _COPYRIGHT_LINE_RE -- that one scans a different
-# corpus (a dependency's installed License-File, first 500 chars) for a
-# different purpose; extract/ shouldn't import from assemble/.
+# Fallback for files that predate SPDX tagging, in a file's comment header.
+# Not copyright_notices.COPYRIGHT_NOTICE_LINE_RE: that one reads a whole
+# licence file, this one a source file's leading comments.
 _BARE_COPYRIGHT_RE = re.compile(r"^Copyright\s+(?:\(c\)|©)?\s*\S.*$", re.IGNORECASE)
+#: What marks a line as one the scan reads a header from, in ASCII: after
+#: what _COMMENT_PREFIX_RE strips, an ``SPDX-`` tag or a copyright line. An
+#: undecodable line with one is a header lost, one without states none.
+_HEADER_MARK_RE = re.compile(
+    rb"\s*(?:#!|#|//|/\*+|\*/?|<!--)?\s*(?:SPDX-|(?i:copyright))"
+)
+#: One line of a head, with what ends it (``\r\n``, ``\r`` or ``\n``), so a
+#: character the end of the line cuts reads as invalid, not as cut short.
+_LINE_RE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n)?")
 
 # magika labels that mean "no real determination", worth falling back to
 # mimetypes rather than trusting -- an empty file's "inode/x-empty" and a
@@ -174,15 +196,59 @@ def _parse_header_line(
         meta.file_contributors.append(match.group(1))
 
 
-def parse_file_header(data: bytes) -> FileHeaderMetadata | None:
-    """Parse SPDX-File* tags (and a bare copyright fallback) from *data*."""
+def _header_lines(head: bytes, *, python: bool, cut: bool) -> list[str]:
+    """The first :data:`_HEADER_SCAN_MAX_LINES` non-blank lines of *head*,
+    each decoded alone: a *python* script's in :func:`python_encoding` (its
+    coding cookie applies to the whole file), any other file's as UTF-8; a
+    leading UTF-8 byte-order mark dropped. A line that is not text of the
+    encoding is left out. *cut*: *head* ends inside a longer file, so a
+    character the last line's bytes only begin is left out.
+
+    Raises:
+        UnicodeDecodeError: One of those lines starts, after a comment
+            marker, with ``SPDX-`` or ``copyright`` (any letter case) and is
+            not text of the encoding:
+            a header the file states could not be read (its position in
+            *head*).
+    """
+    encoding = python_encoding(head) if python else "utf-8"
+    start = len(BOM_UTF8) if encoding == "utf-8" and head.startswith(BOM_UTF8) else 0
+    lines: list[str] = []
+    for match in _LINE_RE.finditer(head, start):
+        if len(lines) >= _HEADER_SCAN_MAX_LINES:
+            break
+        raw = match[0]
+        if not raw.strip():
+            continue
+        final = not (cut and match.end() == len(head))
+        try:
+            text = decode_text(raw, encoding, final=final)
+        except UnicodeDecodeError as exc:
+            if _HEADER_MARK_RE.match(raw):
+                # Where in *head*, not in the line.
+                exc.object = head
+                exc.start += match.start()
+                exc.end += match.start()
+                raise
+            lines.append("")  # one of the lines read, though unreadable
+            continue
+        lines.extend(part for part in text.splitlines() if part.strip())
+    return [line for line in lines[:_HEADER_SCAN_MAX_LINES] if line]
+
+
+def parse_file_header(data: bytes, python: bool = False) -> FileHeaderMetadata | None:
+    """Parse SPDX-File* tags (and a bare copyright fallback) from *data*,
+    the bytes of a file, line by line (:func:`_header_lines`; *python*: the
+    file is a Python script). A binary head (a null byte) has no header.
+
+    Raises:
+        UnicodeDecodeError: A line read that holds a header mark is not
+            text of its encoding: no header is recorded.
+    """
     head = data[:_HEADER_SCAN_MAX_BYTES]
     if b"\x00" in head:
         return None
-    text = head.decode("utf-8", errors="ignore")
-
-    non_blank_lines = [raw_line for raw_line in text.splitlines() if raw_line.strip()]
-    lines = non_blank_lines[:_HEADER_SCAN_MAX_LINES]
+    lines = _header_lines(head, python=python, cut=len(data) > len(head))
 
     meta = _HeaderBuilder()
     for raw_line in lines:
@@ -199,6 +265,24 @@ def parse_file_header(data: bytes) -> FileHeaderMetadata | None:
     return meta.build()
 
 
+def read_file_header(
+    data: bytes, distribution_path: str, file: str
+) -> FileHeaderMetadata | None:
+    """:func:`parse_file_header` of *data*, a Python script's when
+    *distribution_path* names one; ``None`` and one ``WARNING:`` naming
+    *file* (``file-unreadable/not-utf8``, or ``/not-declared-encoding`` for
+    the encoding a cookie names) for a header that is not text of its
+    encoding."""
+    python = distribution_path.endswith(".py")
+    try:
+        return parse_file_header(data, python)
+    except UnicodeDecodeError as exc:
+        warn_file_unreadable(
+            log, exc, file=file, use="for its file header", by_cookie=python
+        )
+        return None
+
+
 @lru_cache(maxsize=1)
 def _get_magika() -> Any:
     """Build (and cache) a single ``Magika`` instance for process lifetime.
@@ -206,32 +290,52 @@ def _get_magika() -> Any:
     ``Magika()`` loads an ONNX inference session -- expensive enough that
     re-creating it per file (once per call to :func:`guess_content_type`)
     would multiply the ~5ms/file cost this feature is gated on. Returns
-    ``None`` when ``magika`` isn't installed, cached the same way so the
-    failed import isn't retried on every call either.
+    the exception the import raised when ``magika`` cannot be imported,
+    cached the same way so the failed import isn't retried on every call
+    either.
     """
     try:
-        # pylint: disable=import-outside-toplevel
+        # pylint: disable-next=import-outside-toplevel
         from magika import Magika
-    except ImportError:
-        return None
+    # pylint: disable-next=broad-exception-caught
+    except Exception as exc:  # a broken install raises more than ImportError
+        reraise_internal(exc)
+        return exc
     return Magika()
 
 
+def _warn_unusable_magika(exc: BaseException) -> None:
+    """Say once a process that an installed ``magika`` failed to import
+    (``library-unusable``), content types falling back to the extension; a
+    ``magika`` that is not installed is absent data, quiet."""
+    if not not_installed(MAGIKA, exc):
+        emit(
+            log,
+            LIBRARY_UNUSABLE,
+            logging.WARNING,
+            line=LIBRARY_UNUSABLE_CONTENT_LINE,
+            once="library-unusable:magika",
+            module=MAGIKA.module,
+            error=one_line(exc),
+            requirement=MAGIKA.spec,
+        )
+
+
 def require_magika_available() -> None:
-    """Raise ``RuntimeError`` when ``magika`` isn't importable.
+    """Raise the ``library-missing`` error
+    (:class:`~pitloom.messages.CodedImportError`, ``library-unusable`` for an
+    installed one) when ``magika`` isn't importable.
 
     Called once, up front (not per file), when
-    ``[tool.pitloom.content-type] method = "magika"`` is explicitly
+    ``[tool.pitloom.content-type] detector = "magika"`` is explicitly
     configured -- the config author demanded ``magika`` specifically, so
     silently degrading every file's ``contentType`` to the extension
     guess (as ``"auto"`` would) would hide that the SBOM's content types
     are lower-quality than requested.
     """
-    if _get_magika() is None:
-        raise RuntimeError(
-            "content-type-method 'magika' requires the magika package "
-            "(pip install pitloom[content-type])"
-        )
+    found = _get_magika()
+    if isinstance(found, BaseException):
+        raise import_failed(MAGIKA, found) from found
 
 
 def guess_content_type(
@@ -255,17 +359,22 @@ def guess_content_type(
     """
     if method != "extension":
         magika_instance = _get_magika()
-        if magika_instance is not None:
+        if isinstance(magika_instance, BaseException):
+            _warn_unusable_magika(magika_instance)
+        else:
             try:
                 result = magika_instance.identify_bytes(data)
                 label: str = result.output.label
                 magika_mime_type: str = result.output.mime_type
                 if magika_mime_type and label not in _MAGIKA_INCONCLUSIVE_LABELS:
                     return magika_mime_type, "magika"
-            # pylint: disable=broad-exception-caught
+            # pylint: disable-next=broad-exception-caught
             except Exception as exc:
+                reraise_internal(exc)
                 log.debug(
-                    "magika content-type detection failed for %s: %s", filename, exc
+                    "magika content-type detection failed for %s: %s",
+                    quote_source(filename),
+                    exc,
                 )
 
     guessed_mime_type, _encoding = mimetypes.guess_type(filename)
@@ -282,7 +391,7 @@ def resolve_content_type_override(
 
     Patterns are plain shell-glob syntax matched via
     :func:`fnmatch.fnmatchcase` -- always case-sensitive, unlike plain
-    :func:`fnmatch.fnmatch` (which case-normalizes via
+    :func:`fnmatch.fnmatch` (which case-normalises via
     ``os.path.normcase``, a no-op on POSIX but lowercasing on Windows) --
     so the same pattern behaves identically on every platform regardless
     of the host filesystem's own case-sensitivity. Matched against

@@ -14,6 +14,9 @@ from pathlib import Path
 import pytest
 
 from pitloom import __main__
+from pitloom.__about__ import __version__
+from pitloom.enrich.provenance_kit import KitRunner
+from tests.kv_helpers import info_kv, info_lines, sbom_output_path
 
 FIXTURE_DIR = Path(__file__).parent.parent / "fixtures"
 SAFETENSORS_FIXTURE = (
@@ -96,7 +99,7 @@ def test_enrich_command_verbose_mode_without_project_dir(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """`loom enrich --verbose` without `--project-dir` must skip the
-    "Project dir" line entirely, not print it empty."""
+    PROJECT_DIR line entirely, not print it empty."""
     model_path = tmp_path / "model.safetensors"
     model_path.write_bytes(SAFETENSORS_FIXTURE.read_bytes())
     out = tmp_path / "model.enrich.spdx3.json"
@@ -110,9 +113,15 @@ def test_enrich_command_verbose_mode_without_project_dir(
     assert result == 0
 
     captured = capsys.readouterr()
-    assert "Pitloom version:" in captured.out
-    assert "Model file      :" in captured.out
-    assert "Project dir     :" not in captured.out
+    verbose = info_kv(captured.err)
+    assert verbose["PITLOOM_VERSION"] == __version__
+    assert verbose["MODEL_FILE"] == str(model_path.resolve())
+    assert "PROJECT_DIR" not in verbose
+    assert sbom_output_path(captured.out) == str(out)
+    assert any(
+        line.startswith("enrich: register the fragment under [tool.pitloom.fragment]")
+        for line in info_lines(captured.err)
+    )
 
 
 def test_enrich_command_model_not_found(
@@ -124,7 +133,7 @@ def test_enrich_command_model_not_found(
     monkeypatch.setattr(sys, "argv", ["loom", "enrich", str(nonexistent)])
     result = __main__.main()
     assert result == 1
-    assert "ERROR: model file not found" in capsys.readouterr().err
+    assert "ERROR: loom enrich: model file not found" in capsys.readouterr().err
 
 
 def test_enrich_command_verbose_mode(
@@ -161,6 +170,48 @@ def test_enrich_command_verbose_mode(
     assert result == 0
 
     captured = capsys.readouterr()
-    assert "Pitloom version:" in captured.out
-    assert "Model file      :" in captured.out
-    assert "Project dir     :" in captured.out
+    verbose = info_kv(captured.err)
+    assert verbose["PITLOOM_VERSION"] == __version__
+    assert verbose["MODEL_FILE"] == str(model_path.resolve())
+    assert verbose["PROJECT_DIR"] == str(project_dir)
+    assert sbom_output_path(captured.out) == str(out)
+
+
+@pytest.mark.parametrize(
+    ("flag", "configured", "expected"),
+    [
+        ("--offline", False, True),
+        ("--no-offline", True, False),
+        (None, True, True),
+        (None, None, False),
+    ],
+    ids=["flag-on-over-config", "flag-off-over-config", "config-on", "default"],
+)
+def test_enrich_offline_flag_over_the_config_reaches_the_kit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flag: str | None,
+    configured: bool | None,
+    expected: bool,
+) -> None:
+    """``loom enrich --offline``: the flag, else the ``--config`` file's
+    ``offline``, else off, reaches the kit's runner as ``enrich_model``'s
+    ``offline=`` does."""
+    seen: list[bool] = []
+
+    def create(_cls: type[KitRunner], _options: object, *, offline: bool) -> None:
+        seen.append(offline)
+        raise KeyboardInterrupt  # stops the run once the runner is made
+
+    monkeypatch.setattr(KitRunner, "create", classmethod(create))
+    argv = ["loom", "enrich", str(tmp_path / "m.safetensors"), "--provenance-scan"]
+    if configured is not None:
+        config = tmp_path / "pitloom.toml"
+        config.write_text(f"[tool.pitloom]\noffline = {str(configured).lower()}\n")
+        argv += ["--config", str(config)]
+    if flag is not None:
+        argv.append(flag)
+    (tmp_path / "m.safetensors").write_bytes(SAFETENSORS_FIXTURE.read_bytes())
+    monkeypatch.setattr(sys, "argv", argv)
+    assert __main__.main() != 0  # stopped, as an interrupt, by the fake
+    assert seen == [expected]

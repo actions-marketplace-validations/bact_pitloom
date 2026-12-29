@@ -6,10 +6,11 @@
 """Tests for get_wheel_files() file-header scanning and content-type
 detection.
 
-See also: tests/core/test_models.py for dependency normalization,
+See also: tests/core/test_models.py for dependency normalisation,
 doc-uuid, and SPDX-id generation tests;
 tests/core/models_wheel/test_models_wheel_dispatch.py for backend
-dispatch and fallback-warning behavior tests.
+dispatch and fallback-warning behaviour tests;
+test_models_wheel_header_encoding.py for a header not in its encoding.
 """
 
 import sys
@@ -24,6 +25,7 @@ from hatchling.builders.wheel import WheelBuilder
 from pitloom.core.content_type_config import ContentTypeOverride
 from pitloom.core.models import get_wheel_files
 from pitloom.extract._file_headers import _get_magika
+from pitloom.messages import code_of
 
 from ..test_models import _FakeIncludedFile
 
@@ -88,8 +90,8 @@ def test_get_wheel_files_scan_file_headers_disabled_by_default(
 
     calls: list[str] = []
 
-    def _spy_parse(data: bytes) -> None:
-        del data
+    def _spy_parse(data: bytes, python: bool) -> None:
+        del data, python
         calls.append("parse_file_header")
 
     def _spy_guess(data: bytes, filename: str, method: str) -> tuple[None, None]:
@@ -240,14 +242,14 @@ def test_get_wheel_files_content_type_override_inert_when_detection_off(
 
 
 # ---------------------------------------------------------------------------
-# get_wheel_files: content_type_method (the "two gates" combinatorial surface)
+# get_wheel_files: content_type_detector (the "two gates" combinatorial surface)
 # ---------------------------------------------------------------------------
 
 
-def test_get_wheel_files_content_type_method_defaults_to_auto(
+def test_get_wheel_files_content_type_detector_defaults_to_auto(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No content_type_method passed: 'auto' reaches guess_content_type."""
+    """No content_type_detector passed: 'auto' reaches guess_content_type."""
     tagged_file, plain_file = _make_header_project(tmp_path)
     _patch_recurse(monkeypatch, tagged_file, plain_file)
 
@@ -266,10 +268,10 @@ def test_get_wheel_files_content_type_method_defaults_to_auto(
 
 
 @pytest.mark.parametrize("method", ["auto", "extension"])
-def test_get_wheel_files_content_type_method_plumbed_through(
+def test_get_wheel_files_content_type_detector_plumbed_through(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
-    """content_type_method is passed through to every guess_content_type
+    """content_type_detector is passed through to every guess_content_type
     call verbatim (magika is covered separately below, since it also
     triggers the upfront availability preflight)."""
     tagged_file, plain_file = _make_header_project(tmp_path)
@@ -284,15 +286,15 @@ def test_get_wheel_files_content_type_method_plumbed_through(
 
     monkeypatch.setattr("pitloom.extract._file_headers.guess_content_type", _spy_guess)
 
-    get_wheel_files(tmp_path, detect_content_type=True, content_type_method=method)
+    get_wheel_files(tmp_path, detect_content_type=True, content_type_detector=method)
 
     assert seen_methods == [method, method]
 
 
-def test_get_wheel_files_content_type_method_magika_available_plumbed_through(
+def test_get_wheel_files_content_type_detector_magika_available_plumbed_through(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """content_type_method='magika' with magika importable: no error, and
+    """content_type_detector='magika' with magika importable: no error, and
     'magika' reaches every guess_content_type call."""
     pytest.importorskip("magika")
     tagged_file, plain_file = _make_header_project(tmp_path)
@@ -307,17 +309,17 @@ def test_get_wheel_files_content_type_method_magika_available_plumbed_through(
 
     monkeypatch.setattr("pitloom.extract._file_headers.guess_content_type", _spy_guess)
 
-    get_wheel_files(tmp_path, detect_content_type=True, content_type_method="magika")
+    get_wheel_files(tmp_path, detect_content_type=True, content_type_detector="magika")
 
     assert seen_methods == ["magika", "magika"]
 
 
-def test_get_wheel_files_content_type_method_magika_missing_raises_before_any_file(
+def test_get_wheel_files_content_type_detector_magika_missing_raises_before_any_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """content_type_method='magika' with the package unavailable raises
-    RuntimeError up front -- before recursing into any file at all, not
-    partway through a scan."""
+    """content_type_detector='magika' with the package unavailable raises
+    the ``library-missing`` ImportError up front -- before recursing into
+    any file at all, not partway through a scan."""
     tagged_file, plain_file = _make_header_project(tmp_path)
     _patch_recurse(monkeypatch, tagged_file, plain_file)
     monkeypatch.setitem(sys.modules, "magika", cast(ModuleType, None))
@@ -331,25 +333,26 @@ def test_get_wheel_files_content_type_method_magika_missing_raises_before_any_fi
 
     monkeypatch.setattr("pitloom.extract._file_headers.guess_content_type", _spy_guess)
 
-    with pytest.raises(RuntimeError, match="content-type-method 'magika'"):
+    with pytest.raises(ImportError, match=r"install pitloom\[content-type\]") as e:
         get_wheel_files(
-            tmp_path, detect_content_type=True, content_type_method="magika"
+            tmp_path, detect_content_type=True, content_type_detector="magika"
         )
 
+    assert code_of(e.value) == "library-missing"
     assert not recurse_calls
 
 
-def test_get_wheel_files_content_type_method_magika_missing_inert_when_detection_off(
+def test_get_wheel_files_content_type_detector_magika_missing_inert_when_detection_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """content_type_method='magika' with the package unavailable does NOT
+    """content_type_detector='magika' with the package unavailable does NOT
     raise when detect_content_type=False -- the preflight check is itself
     gated by detection being on, same as everything else content-type."""
     tagged_file, plain_file = _make_header_project(tmp_path)
     _patch_recurse(monkeypatch, tagged_file, plain_file)
     monkeypatch.setitem(sys.modules, "magika", cast(ModuleType, None))
 
-    _root, files, _ = get_wheel_files(tmp_path, content_type_method="magika")
+    _root, files, _ = get_wheel_files(tmp_path, content_type_detector="magika")
 
     for project_file in files:
         assert project_file.content_type is None
@@ -369,7 +372,7 @@ def test_get_wheel_files_content_type_independent_of_file_header_scanning(
         tmp_path,
         scan_file_headers=scan_file_headers,
         detect_content_type=True,
-        content_type_method="extension",
+        content_type_detector="extension",
     )
 
     plain = next(f for f in files if f.distribution_path == "pkg/plain.py")
@@ -412,7 +415,7 @@ def test_get_wheel_files_empty_and_external_path(
 def test_get_wheel_files_returns_none_on_unexpected_discovery_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression: any unexpected failure while discovering/hashing files
+    """Any unexpected failure while discovering/hashing files
     (a backend discoverer bug, a file that errors mid-read, etc.) must
     not propagate out of get_wheel_files() -- it returns ``(None, [])``
     rather than crashing the whole SBOM generation."""

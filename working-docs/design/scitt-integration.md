@@ -1,6 +1,6 @@
 ---
 Created: 2026-08-30
-Last-Modified: 2026-08-30
+Last-Modified: 2026-11-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -8,7 +8,7 @@ SPDX-License-Identifier: CC0-1.0
 
 # IETF SCITT integration
 
-See also: [roadmap.md](roadmap.md) (Long-term -- "IETF SCITT
+See also: [roadmap-backlog.md](roadmap-backlog.md) (Long-term -- "IETF SCITT
 integration").
 
 Submit a generated SBOM as a signed SCITT statement to a transparency
@@ -31,7 +31,7 @@ obtaining it also requires a network call to an external service,
 which a build hook shouldn't block on. Sidecar file next to the built
 wheel (e.g. `dist/<wheel>.receipt.cbor`), produced by a separate
 post-build step (`loom scitt submit`) -- mirrors how PEP 740 itself
-keeps attestations outside the artifact, served by the index rather
+keeps attestations outside the artefact, served by the index rather
 than embedded.
 
 ## Pitloom's role is client-only, not log operator

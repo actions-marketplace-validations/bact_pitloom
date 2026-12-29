@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-21
-Last-Modified: 2026-09-21
+Last-Modified: 2026-11-05
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -14,9 +14,10 @@ config sources, `INERT`),
 [sdist-own-config.md](../implementation/sdist-own-config.md) (PR #232: an
 sdist's own config).
 
-Not started. One big item, to be fixed together rather than one finding
-at a time: each item below was found while fixing a neighbour, and each
-past fix of one surface left the others to drift.
+Mostly open (struck-through items are resolved). One big item, to be fixed
+together rather than one finding at a time: each item below was found while
+fixing a neighbour, and each past fix of one surface left the others to
+drift.
 
 ## Goal
 
@@ -58,9 +59,16 @@ accident of which code path it goes through.
   on `description = 100% pure`; an sdist reads `[metadata]` raw.
 - **`setup.cfg` key errors say `[tool.pitloom]`**, not `[tool:pitloom]`
   (both go through `parse_pitloom_config()` after conversion).
-- **Unknown `[tool.pitloom]` keys are ignored silently** -- a typo such as
-  `ofline = true` changes nothing and says nothing; likelier in a named
-  `--config` file.
+- **`setup.cfg` values are strings**: a boolean or integer key reads as
+  its TOML type only if declared in `BOOL_KEYS`/`INT_KEYS`
+  (`core/_config_types.py`); a new typed key (e.g. `scan-model-usage`,
+  `max-model-extract-bytes`) must be added there.
+  `tests/extract/project/test_setup_cfg_values.py` fails until it is.
+- ~~**Unknown `[tool.pitloom]` keys are ignored silently**~~ --
+  **Resolved** (decided 2026-10-04): one `WARNING:` per key per config source
+  (`core/_config_keys.py`). Still open: a key a target cannot use is ignored
+  with no message (a project's own `max-model-extract-bytes` applies to a
+  wheel target only), against "no silent deviations".
 - **`read_pitloom_config` gates on `Path.exists()`** -- see
   [cli-shared-options-ignored.md](cli-shared-options-ignored.md#found-while-doing-this-not-fixed-here).
 
@@ -72,19 +80,35 @@ accident of which code path it goes through.
 - **`enrich --project-dir D` without `--config` uses the default
   creator**, while `project D` uses D's `creators`, so a fragment's
   creators differ from its base SBOM's.
-- **`loom.Run(registry=None)` walks up from the current directory** for a
-  registry -- the one surface still doing an implicit cwd read.
-- **`sbom-basename = "x.spdx3.json"`**: `project` writes
-  `x.spdx3.json.spdx3.json`, `embed-wheel` strips the extension and
-  writes `x.spdx3.json`.
+- ~~**`loom.Run(id_registry=None)` walks up from the current directory**
+  for a registry -- the one surface still doing an implicit cwd
+  read.~~ -- **Resolved by PR A2** (2026-09-28): auto-discovery
+  (`IdRegistry.find()`, including this walk-up) is removed everywhere.
+  A registry is used only when explicitly declared -- see
+  [id-registry-autosync.md](../implementation/id-registry-autosync.md#revised-in-pr-a2-2026-09-28).
+- ~~**`sbom-basename = "x.spdx3.json"`**: `project` wrote
+  `x.spdx3.json.spdx3.json`, `embed-wheel` stripped the extension.~~ --
+  **Resolved by PR #273**: every surface strips one trailing `.spdx3.json`
+  (any case) with one `WARNING:`; a value that is only the extension is an
+  error (`core/file_names.py:sbom_base_name`).
 - **`embed-wheel --project-dir <sdist>` runs Hatchling file discovery on
   the archive path** (and warns it failed), while `project <sdist>` uses
   the archive's own listing.
-- **An explicit config's `ids-file` reaches `wheel`/`env`/`model`**, which
-  widens the registry id-minting collision in
-  [cli-shared-options-ignored.md](cli-shared-options-ignored.md#found-while-doing-this-not-fixed-here).
-- **`--max-source-metadata-bytes -1`** runs as no cap with no message;
-  check whether the config key accepts it too.
+- **An explicit config's `id-registry` reaches `wheel`/`env`/`model`** --
+  the id-minting collision it widened is fixed (see
+  [id-registry-autosync.md](../implementation/id-registry-autosync.md#id-mint-collision-fix-234)).
+  Now the *only* way a registry reaches any of these three -- **Resolved
+  by PR A2**, same doc's "Revised in PR A2" section.
+- ~~**`--max-source-metadata-bytes -1`** runs as no cap with no message.~~ --
+  **Resolved**: `0` or at least 8 on every surface; anything else is an error.
+- **GitHub Action boolean inputs act only on the exact string `true`**
+  (`action.yml` tests `= "true"`): `True`, `1` or `yes` are dropped with no
+  message. Decide: accept more spellings, or warn on a value that is not
+  `true`/`false`.
+- **Two call sites of `scan_wheel_for_ai_models()`**
+  (`assemble/_generators_wheel.py`, `_embed_generate.py`) build the same
+  keyword set (usage flag and hint, ceiling, trust, gate hint) separately;
+  move them into one helper so a new option cannot reach only one.
 
 ### Reporting (root cause 2)
 
@@ -94,13 +118,17 @@ accident of which code path it goes through.
   sdist alike (`_load_pitloom_tool_section()` returns `{}` for it).
 - **`-v` "Config file" row is tagged `[command-line]`** even for the
   project's own config.
-- **A too-small `max-source-metadata-bytes` warns twice on `project`**
-  (the config is read twice), once on `embed-wheel`.
+- ~~**A too-small `max-source-metadata-bytes` warns twice on `project`**~~ --
+  **Resolved**: a value of 1 to 7 is now an error, not a warning.
 - **A no-effect warning's subject differs by command**: the target as
   typed (`wheel`), a resolved absolute path (local model), the literal
   `"embed-wheel"` (standalone embed batch).
-- **`Registry: could not load` repeats once per wheel** in an
-  `embed-wheel` batch.
+- ~~**`ID registry: could not load` repeats once per wheel** in an
+  `embed-wheel` batch.~~ -- **Resolved by PR A2** (2026-09-28): a
+  declared-but-broken registry now resolves once for the whole batch
+  (before any per-wheel work) and raises `ValueError`, so it is
+  reported once, not once per wheel -- see
+  [id-registry-autosync.md](../implementation/id-registry-autosync.md#revised-in-pr-a2-2026-09-28).
 
 ## Direction (to decide before building)
 
@@ -120,13 +148,17 @@ accident of which code path it goes through.
 
 ## Open questions
 
-- Unknown keys: `WARNING:` or error? (A strict mode may be wanted for a
-  named `--config`.)
+- ~~Unknown keys: `WARNING:` or error?~~ -- **Decided (2026-10-04)**: one
+  `WARNING:` per key per config source, the run goes on; it names the file,
+  and the closest known key or the table that owns the key. A strict mode
+  for a named `--config` may still be wanted.
 - `enrich --project-dir`: should D's identity keys apply without
   `--config`?
-- `sbom-basename`: always a base name (strip a given extension
-  everywhere), or a full file name?
-- `loom.Run`: remove the cwd walk-up outright, or deprecate first
-  (private alpha: no compatibility needed)?
+- ~~`sbom-basename`: always a base name (strip a given extension
+  everywhere), or a full file name?~~ -- **Resolved by PR #273**: a base
+  name; the extension is stripped.
+- ~~`loom.Run`: remove the cwd walk-up outright, or deprecate first
+  (private alpha: no compatibility needed)?~~ -- **Resolved by PR A2**:
+  removed outright, no deprecation period (private alpha).
 - Hatchling hook: keep ignoring `pretty` (PEP 770) -- then declare it in
   the table -- or honour it?

@@ -1,0 +1,276 @@
+# SPDX-FileContributor: Arthit Suriyawongkul
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: Apache-2.0
+
+"""The base models one model states, as its lineage draws them, and what
+is said of them: a dot segment, another spelling of one base model, a
+fragment's base model the base document names another way.
+
+See also: :mod:`pitloom.assemble.spdx3._ai_base_model` (the packages and
+edges they draw) and :mod:`pitloom.assemble.spdx3._ai_base_model_several`
+(a statement that names several, a tie, a local path kept apart).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import NamedTuple
+
+from pitloom.assemble.spdx3._ai_package import _model_where
+from pitloom.core.ai_metadata import AiModelMetadata
+from pitloom.core.base_model_display import (
+    BaseDetail,
+    statement_hub_id,
+    statement_key,
+)
+from pitloom.core.base_model_fold import lead_index
+from pitloom.core.base_model_key import dot_segment_part, package_key
+from pitloom.core.base_models import BASE_MODEL_FIELD, stated_bases
+from pitloom.core.claim.entry import ClaimEntry
+from pitloom.core.url_masking import masked_given_path, sanitize_url
+from pitloom.messages import emit
+from pitloom.messages.model_fields import (
+    BASE_DOT_PATH_LINE,
+    BASE_DOT_REVISION_LINE,
+    BASE_MODEL_MASKED_SPELLING_LINE,
+    BASE_MODEL_SPELLING_LINE,
+    BASE_RELATION_TAG_LINE,
+    MODEL_FIELD_CONFLICT_BASE_MODEL_SPELLING,
+    MODEL_FIELD_CONFLICT_BASE_RELATION_TAG,
+    MODEL_FIELD_INVALID_BASE_DOT_SEGMENT,
+)
+from pitloom.messages.model_fields_unrecordable import (
+    FIELD_NOT_RECORDABLE_FRAGMENT_BASE,
+    FRAGMENT_BASE_LINK_LINES,
+    FRAGMENT_BASE_NAME_LINES,
+    FRAGMENT_BASE_RENAME_LINES,
+)
+
+__all__ = [
+    "Stated",
+    "say_held",
+    "say_link_not_recorded",
+    "say_spellings",
+    "say_unmatched_tags",
+    "shown_text",
+    "stated_of",
+]
+
+log = logging.getLogger(__name__)
+
+#: What an enrichment fragment cannot record of a base model's package.
+_NAME, _LINK, _BOTH = "name", "link", "both"
+
+
+class Stated(NamedTuple):
+    """One base model a model states: its index in the model's list (*at*), its
+    *text* (stripped), the *source* that states it (a file's name, as its
+    claim names it), its package's *key* and *url*
+    (:func:`~pitloom.core.base_model_display.statement_key`) and the
+    *detail* its source states beside the text."""
+
+    at: int
+    text: str
+    source: str
+    key: str
+    url: str | None
+    detail: BaseDetail | None
+
+    @property
+    def statement(self) -> tuple[str, BaseDetail | None]:
+        """The text and the detail, as :mod:`pitloom.core.base_model_display`
+        compares them."""
+        return self.text, self.detail
+
+
+def stated_of(ai_model: AiModelMetadata, first: int) -> list[Stated]:
+    """The base models *ai_model* states, in order, a blank one left out;
+    one ``WARNING:`` for each from index *first* on that names no Hub
+    model for a ``.`` or ``..`` part
+    (:func:`~pitloom.core.base_model_key.dot_segment_part`; a display name
+    names none)."""
+    bases = stated_bases(ai_model)
+    sources = _sources(ai_model, len(bases))
+    stated: list[Stated] = []
+    for index, ((raw, detail), source) in enumerate(zip(bases, sources, strict=True)):
+        text = raw.strip()
+        if not text:
+            continue  # a blank one states none
+        key, url = statement_key(text, detail)
+        dotted = None if detail and detail.display else dot_segment_part(text)
+        if dotted is not None and index >= first:
+            fmt, where = _model_where(ai_model)
+            emit(
+                log,
+                MODEL_FIELD_INVALID_BASE_DOT_SEGMENT,
+                logging.WARNING,
+                line=(
+                    BASE_DOT_REVISION_LINE
+                    if dotted == "revision"
+                    else BASE_DOT_PATH_LINE
+                ),
+                format=fmt,
+                file=where,
+                base=text,
+            )
+        stated.append(Stated(index, text, source, key, url, detail))
+    return stated
+
+
+def _sources(ai_model: AiModelMetadata, count: int) -> list[str]:
+    """The source that states each of the *count* base models of
+    *ai_model*, in order: the label of its claim, when the model's entry
+    keeps one claim per base model (and it names one); else the model's
+    own file."""
+    where = _model_where(ai_model)[1]
+    entry = ai_model.provenance.get(BASE_MODEL_FIELD)
+    claims = entry.claims if isinstance(entry, ClaimEntry) else ()
+    if len(claims) != count:
+        return [where] * count
+    return [c.source.label if c.source and c.source.label else where for c in claims]
+
+
+def say_held(
+    ai_model: AiModelMetadata, members: list[Stated], lead: Stated, first: int
+) -> None:
+    """What an enrichment fragment says of the base model *members* name,
+    which the base document drew from those before index *first*: each
+    later statement's spelling, as the base document named the package
+    (the lead of its own statements); and what the fragment cannot record
+    when the run's statement *lead* names it better: another name (not
+    only another letter case of one Hub id), a link the package lacks."""
+    held = [member for member in members if member.at < first]
+    kept = held[lead_index([member.statement for member in held])]
+    say_spellings(ai_model, members, kept, first)
+    cannot = None if lead.at < first else _not_recordable(lead, kept)
+    if cannot is not None:
+        _say_not_recordable(ai_model, cannot, lead, kept)
+
+
+def say_link_not_recorded(
+    ai_model: AiModelMetadata, base: Stated, kept: Stated
+) -> None:
+    """Say (``WARNING:``) that an enrichment fragment cannot add the
+    locator of the run's statement *base*, which names several base
+    models the base document drew with none (the package of *kept* among
+    them; owner ruling R-07 keeps it on each)."""
+    _say_not_recordable(ai_model, _LINK, base, kept)
+
+
+def _say_not_recordable(
+    ai_model: AiModelMetadata, cannot: str, lead: Stated, kept: Stated
+) -> None:
+    """Say (``WARNING:``) what an enrichment fragment cannot record of the
+    package *kept* drew, which *lead* names better (*cannot*)."""
+    fmt, where = _model_where(ai_model)
+    emit(
+        log,
+        FIELD_NOT_RECORDABLE_FRAGMENT_BASE,
+        logging.WARNING,
+        line={
+            _NAME: FRAGMENT_BASE_RENAME_LINES,
+            _LINK: FRAGMENT_BASE_LINK_LINES,
+            _BOTH: FRAGMENT_BASE_NAME_LINES,
+        }[cannot],
+        format=fmt,
+        file=where,
+        base=lead.text,
+        kept_base=kept.key,
+    )
+
+
+def _not_recordable(lead: Stated, kept: Stated) -> str | None:
+    """What a fragment cannot record of the package the statement *kept*
+    drew, which *lead* names better: another name (not only another
+    letter case of one Hub id), a link it lacks, or both; ``None``:
+    nothing."""
+    renamed = lead.key != kept.key and not (
+        statement_hub_id(*kept.statement) is not None
+        and package_key(lead.key) == package_key(kept.key)
+    )
+    linked = kept.url is None and lead.url is not None
+    if renamed:
+        return _BOTH if linked else _NAME
+    return _LINK if linked else None
+
+
+def say_spellings(
+    ai_model: AiModelMetadata, members: list[Stated], kept: Stated, first: int = 0
+) -> None:
+    """:func:`say_spelling` of each of *members* that names the package
+    *kept* drew, once per text (of one text stated in several files, the
+    first file by name), whatever their order: each as the member spelt
+    as the package's name (the first file by name), else as *kept*; of
+    two statements before index *first* (the base document's), none. Two
+    texts a line shows alike (:func:`shown_text`: they differ only in a
+    masked value) are said once, as the least."""
+    named = [m for m in members if m.text.strip() == kept.key]
+    shown = min(named, key=lambda m: (m.source, m.text), default=kept)
+    said = {shown.text}
+    lines: set[str] = set()
+    for member in sorted(members, key=lambda m: (shown_text(m.text), m.text, m.source)):
+        if member.text in said or max(member.at, shown.at) < first:
+            continue
+        said.add(member.text)
+        line = shown_text(member.text)
+        if line not in lines:
+            lines.add(line)
+            say_spelling(ai_model, member, shown)
+
+
+def shown_text(text: str) -> str:
+    """*text* as a line shows it: its credentials masked."""
+    return masked_given_path(sanitize_url(text))
+
+
+def say_spelling(ai_model: AiModelMetadata, base: Stated, kept: Stated) -> None:
+    """The ``INFO:`` that the base model *base* of *ai_model* names the
+    package the spelling *kept* names, each with its source; when the two
+    show alike (they differ only in a masked value), that they differ only
+    there."""
+    fmt, where = _model_where(ai_model)
+    if shown_text(base.text) == shown_text(kept.text):
+        emit(
+            log,
+            MODEL_FIELD_CONFLICT_BASE_MODEL_SPELLING,
+            logging.INFO,
+            line=BASE_MODEL_MASKED_SPELLING_LINE,
+            format=fmt,
+            file=where,
+            base=base.text,
+            base_source=base.source,
+            kept_source=kept.source,
+        )
+        return
+    emit(
+        log,
+        MODEL_FIELD_CONFLICT_BASE_MODEL_SPELLING,
+        logging.INFO,
+        line=BASE_MODEL_SPELLING_LINE,
+        format=fmt,
+        file=where,
+        base=base.text,
+        base_source=base.source,
+        kept_base=kept.text,
+        kept_source=kept.source,
+    )
+
+
+def say_unmatched_tags(ai_model: AiModelMetadata, tags: list[str]) -> None:
+    """Say once (``INFO:``) that the Hub relation *tags* of *ai_model*
+    (their ids, in tag order) name no base model it states, so their
+    relation is on no edge; nothing when there is none."""
+    if not tags:
+        return
+    fmt, where = _model_where(ai_model)
+    emit(
+        log,
+        MODEL_FIELD_CONFLICT_BASE_RELATION_TAG,
+        logging.INFO,
+        line=BASE_RELATION_TAG_LINE,
+        format=fmt,
+        file=where,
+        number=len(tags),
+        base=tags[0],
+    )

@@ -16,14 +16,19 @@ See also: :mod:`tests.test_wall_clock_sources` (the same kind of guard).
 from __future__ import annotations
 
 import io
+import os
 import re
+import stat
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from pitloom._sbom_io import (
+    _temporary_name,
     open_text_lf,
+    replace_text_lf,
     write_sbom_output,
     write_stdout_lf,
     write_text_lf,
@@ -31,6 +36,8 @@ from pitloom._sbom_io import (
 from pitloom.assemble import generate_project_sbom
 from tests.assemble.embed_surfaces_shared import demo_project
 
+#: Windows caps the whole path near 260 characters unless long paths are on.
+_WINDOWS = sys.platform == "win32"
 _SRC = Path(__file__).resolve().parents[1] / "src" / "pitloom"
 #: Multi-line and non-ASCII, as a pretty SBOM with an accented name is.
 _TEXT = '{\n  "name": "Caf\u00e9 na\u00efve"\n}\n'
@@ -59,6 +66,189 @@ def test_open_text_lf_translates_nothing(tmp_path: Path) -> None:
     with open_text_lf(path) as f:
         f.write("a\nb\n")
     assert path.read_bytes() == b"a\nb\n"
+
+
+def test_replace_text_lf_new_file_is_like_open(tmp_path: Path) -> None:
+    """A new file gets the bytes and the permission bits ``open()`` gives
+    one (the umask's, not a private temporary file's ``0o600``)."""
+    plain, replaced = tmp_path / "plain.json", tmp_path / "replaced.json"
+    write_text_lf(plain, _TEXT)
+    replace_text_lf(replaced, _TEXT)
+    assert replaced.read_bytes() == _TEXT.encode("utf-8")
+    assert stat.S_IMODE(replaced.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+    assert sorted(os.listdir(tmp_path)) == ["plain.json", "replaced.json"]
+
+
+def test_replace_text_lf_keeps_the_symlink_and_the_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacing through a symlink replaces the file it names, which keeps
+    its permission bits (spied on Windows, where NTFS has only read-only)."""
+    real, link = tmp_path / "real.json", tmp_path / "link.json"
+    real.write_bytes(b"old\n")
+    os.chmod(real, 0o640)
+    try:
+        link.symlink_to(real)
+    except OSError:  # pragma: no cover - Windows without symlink privilege
+        pytest.skip("cannot create a symlink here")
+    mode = stat.S_IMODE(real.stat().st_mode)
+    chmod = Mock(wraps=os.chmod)
+    monkeypatch.setattr("pitloom._sbom_io.os.chmod", chmod)
+
+    replace_text_lf(link, _TEXT)
+
+    assert link.is_symlink()
+    assert real.read_bytes() == _TEXT.encode("utf-8")
+    assert chmod.call_args.args[1] == mode
+    if sys.platform != "win32":
+        assert stat.S_IMODE(real.stat().st_mode) == 0o640
+    assert sorted(os.listdir(tmp_path)) == ["link.json", "real.json"]
+
+
+#: Whether a read-only file refuses this process (root writes through 0o444).
+_READ_ONLY_REFUSES = sys.platform == "win32" or os.geteuid() != 0
+
+
+class _NoWrite:
+    """``os`` as the module sees it, but ``access`` refuses."""
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(os, name)
+
+    @staticmethod
+    def access(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "patched",
+        pytest.param(
+            "chmod",
+            marks=pytest.mark.skipif(
+                not _READ_ONLY_REFUSES, reason="root writes a read-only file"
+            ),
+        ),
+    ],
+)
+def test_replace_text_lf_refuses_a_file_the_process_may_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A target the process may not write raises ``PermissionError`` naming
+    *path*, as ``open(path, "w")`` does: the file untouched, no temporary
+    file left (replacing the directory entry would bypass the mode).
+    ``patched`` makes ``os.access`` refuse, so it holds for root too;
+    ``chmod`` is a real read-only file."""
+    path = tmp_path / "ids.json"
+    path.write_bytes(b"old\n")
+    if how == "patched":
+        monkeypatch.setattr("pitloom._sbom_io.os", _NoWrite())
+    else:
+        os.chmod(path, 0o444)
+    try:
+        with pytest.raises(PermissionError) as excinfo:
+            replace_text_lf(path, _TEXT)
+    finally:
+        os.chmod(path, 0o644)
+    assert excinfo.value.filename == str(path)
+    assert path.read_bytes() == b"old\n"
+    assert sorted(os.listdir(tmp_path)) == ["ids.json"]
+
+
+#: Whether a read-only directory refuses this process a new file there.
+_POSIX_NON_ROOT = sys.platform != "win32" and os.geteuid() != 0
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "patched",
+        pytest.param(
+            "chmod",
+            marks=pytest.mark.skipif(not _POSIX_NON_ROOT, reason="POSIX, non-root"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("exists", [True, False], ids=["file", "no-file"])
+def test_replace_text_lf_in_a_read_only_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, exists: bool
+) -> None:
+    """No temporary file can be made beside *path*: a writable file is
+    written in place; with none, the error names *path*, not the
+    temporary file."""
+    directory = tmp_path / "ro"
+    directory.mkdir()
+    path = directory / "ids.json"
+    if exists:
+        path.write_bytes(b"old\n")
+    if how == "patched":
+        real_open = os.open
+
+        def _refuse(name: str, *args: int) -> int:
+            if os.path.basename(name).startswith(".ids.json."):
+                raise PermissionError(13, "Permission denied", name)
+            return real_open(name, *args)
+
+        monkeypatch.setattr("pitloom._sbom_io.os.open", _refuse)
+    if how == "chmod":
+        os.chmod(directory, 0o555)
+    try:
+        if exists:
+            replace_text_lf(path, _TEXT)
+        else:
+            with pytest.raises(PermissionError) as excinfo:
+                replace_text_lf(path, _TEXT)
+            assert excinfo.value.filename == str(path)
+    finally:
+        os.chmod(directory, 0o755)
+
+    assert sorted(os.listdir(directory)) == (["ids.json"] if exists else [])
+    assert not exists or path.read_bytes() == _TEXT.encode("utf-8")
+
+
+def test_replace_text_lf_writes_through_its_exclusive_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The temporary file is written through the descriptor ``O_EXCL``
+    created, never reopened by name, and in binary mode (no CRLF)."""
+    opened: list[object] = []
+    real_open = open
+
+    def _spy(file: object, *args: object, **kwargs: object) -> object:
+        opened.append(file)
+        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr("builtins.open", _spy)
+    replace_text_lf(tmp_path / "out.json", _TEXT)
+
+    assert [type(file) for file in opened] == [int]
+    assert (tmp_path / "out.json").read_bytes() == _TEXT.encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["a" * 250 + ".json", "\u00e9" * 125 + ".json", "\U0001f600" * 63, "x"],
+    ids=["ascii-255", "latin-255-bytes", "emoji-252-bytes", "short"],
+)
+def test_temporary_name_fits_beside_any_name(name: str) -> None:
+    """The temporary name stays within a 255-byte name limit, keeps the start
+    of *name* and differs on each call."""
+    temp = _temporary_name(name)
+    assert len(temp.encode("utf-8")) <= 255
+    assert temp.startswith("." + name[:32] + ".") and temp.endswith(".tmp")
+    assert temp != _temporary_name(name)
+
+
+@pytest.mark.skipif(_WINDOWS, reason="the full path passes Windows' path cap")
+def test_replace_text_lf_saves_a_name_at_the_limit(tmp_path: Path) -> None:
+    """A 255-byte name, which the file system takes, is saved and replaced:
+    the temporary name beside it once held the whole name and went over."""
+    path = tmp_path / ("a" * 250 + ".json")
+    replace_text_lf(path, "1")
+    replace_text_lf(path, _TEXT)
+    assert path.read_bytes() == _TEXT.encode("utf-8")
+    assert os.listdir(tmp_path) == [path.name]
 
 
 @pytest.mark.parametrize(
@@ -98,6 +288,20 @@ def test_stdout_without_a_byte_buffer_still_writes(
     monkeypatch.setattr(sys, "stdout", stream)
     write_stdout_lf("x")
     assert stream.getvalue() == "x\n"
+
+
+def test_stdout_bytes_follow_earlier_text_and_reach_the_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text written before (still in the text layer's buffer) comes first,
+    and the bytes are flushed through: nothing waits in either buffer."""
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8")
+    monkeypatch.setattr(sys, "stdout", stream)
+    stream.write("before ")
+    assert not raw.getvalue()  # the earlier text is still buffered
+    write_stdout_lf("x")
+    assert raw.getvalue() == b"before x\n"
 
 
 def test_no_output_path_writes_nothing(

@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-14
-Last-Modified: 2026-09-14
+Last-Modified: 2026-12-03
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -24,16 +24,16 @@ keyword-only `skip_merkle_root: bool = False` parameter. When `True`:
 - File discovery, sorting (by `distribution_path`, for determinism), and
   the `scan_file_headers`/`detect_content_type` scanners are unaffected.
 
-`embed.py`'s `_build_sbom_from_project_and_wheel` -- the one caller that
+`_embed_build_sbom.py`'s `build_sbom_from_project_and_wheel` -- the one caller that
 never used `get_wheel_files()`'s own digests or root in the first place
 (see below) -- now passes `skip_merkle_root=True`.
 
 ## Why
 
-`_build_sbom_from_project_and_wheel` already discarded
+`build_sbom_from_project_and_wheel` already discarded
 `get_wheel_files()`'s `merkle_root` return value, recomputing one from
 the wheel's own post-merge file hashes instead
-(`_compute_wheel_merkle_root`, sourced from `wheel_metadata.files`, not
+(`merkle_root_of_files`, sourced from `wheel_metadata.files`, not
 the source-tree rescan). Its `_merge_file_extras` step also only ever
 adopts `project_files`' content-type/file-header extras onto the wheel's
 files -- never `project_files`' own digest. So when both
@@ -54,7 +54,7 @@ that this caller throws away -- real, avoidable I/O for large projects.
 - **Every other consumer of `ProjectFile.digest_sha256` was traced**
   before widening the type, to confirm none can actually receive `None`
   at runtime: `_document_files.py`'s file-emission loop and
-  `embed.py`'s `_compute_wheel_merkle_root` only ever process
+  `_embed_build_sbom.py`'s `merkle_root_of_files` only ever process
   `metadata.files`/`merged_files`, which are sourced either from
   `get_wheel_files()`'s default (`skip_merkle_root=False`) or from the
   wheel's own real hashes -- never from the skip-hashing rescan. Both
@@ -76,6 +76,10 @@ that this caller throws away -- real, avoidable I/O for large projects.
   `test_get_wheel_files_returns_none_on_unexpected_discovery_failure`).
   The probe preserves that fail-loud contract while still avoiding the
   full-file read for the common (large-file) case.
+  **Revised 2026-09-30:** a read failure no longer degrades the whole
+  call; the probe now surfaces it as one `WARNING:` and that file is
+  skipped alone -- see
+  [file-scan-unreadable-file.md](file-scan-unreadable-file.md).
 
 ## Paths considered and rejected
 
@@ -85,7 +89,7 @@ that this caller throws away -- real, avoidable I/O for large projects.
   `not skip_merkle_root`, this would make `get_wheel_files(...,
   skip_merkle_root=True)` return `(None, [])` unconditionally --
   discarding every discovered file on every call, the opposite of the
-  intended optimization. Caught during plan review, before
+  intended optimisation. Caught during plan review, before
   implementation; fixed by checking `project_files` instead (the two
   lists are populated 1:1 in the same loop body regardless of the
   flag).
@@ -94,7 +98,7 @@ that this caller throws away -- real, avoidable I/O for large projects.
   `assemble/_generators.py`, `assemble/_model_generator.py`) rely on a
   real per-file digest for `verifiedUsing` and phantom-dependency
   detection. `skip_merkle_root` defaults to `False` and only
-  `embed.py`'s one caller opts in.
+  `_embed_build_sbom.py`'s one caller opts in.
 
 ## Follow-up: `FileScanConfig` bundling (2026-09-14, same PR)
 
@@ -128,8 +132,8 @@ needed any more) and removed the triplicated forwarding.
   `_resolve_file_header_extras()`.
 - `src/pitloom/core/_models_wheel_types.py`: `FileScanConfig`.
 - `src/pitloom/core/project.py`: `ProjectFile.digest_sha256`.
-- `src/pitloom/embed.py`: `_build_sbom_from_project_and_wheel()`,
-  `_compute_wheel_merkle_root()`.
+- `src/pitloom/_embed_build_sbom.py`: `build_sbom_from_project_and_wheel()`;
+  `src/pitloom/core/models.py`: `merkle_root_of_files()`.
 - `src/pitloom/assemble/spdx3/_document_files.py`: the `cast()` site.
 - Tests:
   `tests/core/models_wheel/test_models_wheel_skip_merkle_root.py`.

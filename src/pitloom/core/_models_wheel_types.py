@@ -12,23 +12,116 @@ See also: :mod:`pitloom.core._models_wheel_dispatch` (dispatch facade),
 
 from __future__ import annotations
 
+import logging
+import os
 import re
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple, Protocol, TypedDict
 
-from pitloom.core.content_type_config import ContentTypeOverride
+from pitloom.core._models_wheel_unlistable import is_said_unlistable
+from pitloom.core.claim import KIND_CONFIG, SourceRef
+from pitloom.core.clone_mark import in_remote_clone
+from pitloom.core.content_type_config import ConfigOrigin, ContentTypeOverride
+from pitloom.core.path_probe import is_missing_errno
+from pitloom.core.quote_source import quote_source
+from pitloom.core.source_path import source_names
+from pitloom.logging_config import cut_text, one_line
+from pitloom.messages import SURFACE_LIBRARY, CodedValueError
+from pitloom.messages.build import BUILD_TIMEOUT_NAMES
+from pitloom.messages.config import Parameter, invalid_type
+from pitloom.messages.file_discovery import FAILED_LINE, warn_discovery
+from pitloom.messages.options import OPTION_INVALID
 
 if TYPE_CHECKING:
     from pitloom.extract._file_headers import FileHeaderMetadata
 
-BUILD_LOG_PREFIX = "Build: "
-"""Shared ``WARNING:`` sub-prefix for every ``--allow-build``/build-and-
-read-related log message (CLAUDE.md's "CLI output" convention: a shared,
-literal sub-prefix so a subsystem's own messages are easy to grep/compare
-as a group, matching the existing ``"Registry: "`` precedent). One
-constant instead of a hand-copied literal at each call site -- see
-CLAUDE.md's "a pattern hand-copied across 3+ call sites drifts" rule."""
+#: Whether :func:`warn_discovery_failed` ran on this thread since the last
+#: :func:`take_discovery_failure`: a discoverer runs on its caller's thread,
+#: so the caller can tell "gave up after a failure" from "found nothing
+#: declared" without a second signal in the discoverer's return value.
+_DISCOVERY_FAILURE = threading.local()
+
+
+class DiscoveryTimeoutError(Exception):
+    """A file discovery in a Git URL's clone took longer than its cap
+    (:func:`pitloom.core._models_wheel_guard.discovery_deadline`), which
+    already said so; *pitloom_code* is that warning's code."""
+
+    def __init__(self, seconds: float, *, pitloom_code: str) -> None:
+        super().__init__(f"file discovery stopped after {seconds:g} seconds")
+        self.pitloom_code = pitloom_code
+
+
+class BackendPieceMissingError(Exception):
+    """The installed build backend lacks a private piece a discovery calls
+    (a later setuptools without ``pyprojecttoml._apply``): a condition of
+    the environment, not a bug in Pitloom, so the discovery fails, says so
+    and the file list falls back. Its text is Pitloom's own."""
+
+
+def discovery_failure_text(exc: BaseException, project_dir: Path) -> str:
+    """What a ``WARNING:`` says of *exc*, the failure of a file discovery of
+    *project_dir*: its text, on one line; a refusal of the system's is its
+    cause and the place, less the place when a line of its own names it
+    (:func:`~pitloom.core._models_wheel_unlistable.is_said_unlistable`); in a
+    Git URL's clone its type alone, as a backend's text can quote a file it
+    read (a ``.git/config``, a host file a setting names), unless Pitloom
+    wrote it (a :class:`BackendPieceMissingError`)."""
+    if not in_remote_clone() or isinstance(exc, BackendPieceMissingError):
+        if isinstance(exc, OSError) and not is_missing_errno(exc):
+            return _refusal_text(exc, project_dir)
+        return one_line(exc)
+    return f"{type(exc).__name__} (text not shown for a downloaded repository)"
+
+
+def _refusal_text(exc: OSError, project_dir: Path) -> str:
+    cause = one_line(exc.strerror or exc)
+    place = exc.filename
+    if not isinstance(place, (str, bytes, os.PathLike)) or not exc.strerror:
+        return cause
+    if is_said_unlistable(place, project_dir):
+        return cause
+    return f"{cause}: {quote_source(place)}"
+
+
+def warn_discovery_failed(
+    log: logging.Logger, backend: str, project_dir: Path, exc: Exception
+) -> None:
+    """Log the one-line ``WARNING:`` for a backend discoverer whose own file
+    discovery raised, just before it returns ``None`` (the caller then
+    falls back), saying *exc* as :func:`discovery_failure_text` does; none
+    for a :class:`DiscoveryTimeoutError`, already said. *backend* is the
+    display name, e.g. ``"Hatchling"``."""
+    if isinstance(exc, DiscoveryTimeoutError):
+        mark_discovery_failed()
+        return
+    warn_discovery(
+        log,
+        FAILED_LINE,
+        dir=project_dir,
+        discoverer=backend,
+        error=discovery_failure_text(exc, project_dir),
+    )
+    mark_discovery_failed()
+
+
+def mark_discovery_failed() -> None:
+    """Record on this thread that a discoverer logged its own failure and is
+    about to return ``None`` (:func:`warn_discovery_failed` does; a discoverer
+    with a failure message of its own calls this)."""
+    _DISCOVERY_FAILURE.reported = True
+
+
+def take_discovery_failure() -> bool:
+    """Whether a discoverer reported a failure on this thread since the last
+    call, and forget it. Call it before a discoverer (to clear a stale
+    report) and after it returns ``None``."""
+    reported: bool = getattr(_DISCOVERY_FAILURE, "reported", False)
+    _DISCOVERY_FAILURE.reported = False
+    return reported
 
 
 class IncludedFile(NamedTuple):
@@ -38,10 +131,15 @@ class IncludedFile(NamedTuple):
     Hatchling's own ``hatchling.builders.plugin.interface.IncludedFile``
     both expose, so the shared per-file processing loop in
     :mod:`pitloom.core._models_wheel` can consume either uniformly.
+
+    *built*: the file was extracted from a wheel a build just produced
+    (``--allow-build``), not found in the project: a copy wherever the
+    extraction directory lies, ``TMPDIR`` inside the project included.
     """
 
     path: str
     distribution_path: str
+    built: bool = False
 
 
 # pylint: disable-next=too-few-public-methods
@@ -55,10 +153,17 @@ class BackendDiscoverer(Protocol):
     already-parsed ``pyproject.toml`` (see
     :func:`pitloom.extract.project.setuptools.read_pyproject_toml`); a backend
     that doesn't need it (e.g. Hatchling, which re-reads config itself via
-    ``WheelBuilder``) still accepts and ignores the keyword."""
+    ``WheelBuilder``) still accepts and ignores the keyword. *build_dir*,
+    given to a backend registered as needing one (PDM), is an empty
+    directory Pitloom made and removes once the SBOM is written; every
+    other backend accepts and ignores it."""
 
     def __call__(
-        self, project_dir: Path, *, pyproject_data: dict[str, object] | None = None
+        self,
+        project_dir: Path,
+        *,
+        pyproject_data: dict[str, object] | None = None,
+        build_dir: Path | None = None,
     ) -> list[IncludedFile] | None: ...
 
 
@@ -106,7 +211,7 @@ def has_uv_build_backend_overrides(pyproject_data: dict[str, object]) -> bool:
 
     uv_build has no static discovery module of its own (see
     :mod:`pitloom.core._models_wheel_dispatch`), so the Hatchling-based
-    heuristic fallback used in its place has no way to honor these --
+    heuristic fallback used in its place has no way to honour these --
     it can only see files that physically exist on disk, not a
     directive telling it to exclude some of them. Confirmed empirically
     (``working-docs/implementation/backend-file-discovery-validation.md``'s
@@ -117,7 +222,7 @@ def has_uv_build_backend_overrides(pyproject_data: dict[str, object]) -> bool:
 
     Used only to sharpen the fallback's own ``WARNING:`` wording with a
     concrete pointer to ``--allow-build`` when this specific, known
-    divergence risk is present -- never to change dispatch behavior
+    divergence risk is present -- never to change dispatch behaviour
     itself, and never consulted for any backend other than uv_build."""
     tool = pyproject_data.get("tool")
     if not isinstance(tool, dict):
@@ -147,9 +252,10 @@ def is_dist_info_path(distribution_path: str) -> bool:
     every other backend's ``IncludedFile`` contract of pre-build source
     files only.
 
-    *distribution_path* MUST already be POSIX-normalized (see
-    :func:`to_posix_distribution_path`) -- this function does no
-    normalization of its own and will not recognize a
+    *distribution_path* MUST already be POSIX-normalised (see
+    :func:`to_posix_distribution_path`; for a wheel member name,
+    :func:`pitloom.core.archive_member_names.zip_file_members`) -- this function does no
+    normalisation of its own and will not recognise a
     backslash-separated path as a ``.dist-info`` path.
     """
     return "/" in distribution_path and distribution_path.split("/", 1)[0].endswith(
@@ -158,14 +264,16 @@ def is_dist_info_path(distribution_path: str) -> bool:
 
 
 def to_posix_distribution_path(path: str) -> str:
-    """Normalize *path* to forward-slash separators for use as an
+    """Normalise *path* to forward-slash separators for use as an
     ``IncludedFile.distribution_path`` -- a wheel's internal paths are
     always ``/``-separated regardless of the platform Pitloom runs on.
 
-    Shared so this one-line normalization doesn't keep getting
+    Shared so this one-line normalisation doesn't keep getting
     hand-copied per backend discovery module (setuptools, Hatchling,
-    Poetry, Flit each needed it independently) -- see CLAUDE.md's note
-    that a pattern repeated across 3+ call sites drifts."""
+    Poetry, Flit each needed it independently) -- see AGENTS.md's note
+    that a pattern repeated across 3+ call sites drifts. A wheel's own ZIP
+    member names need more than this (``./``, ``..``, absolute names): use
+    :func:`pitloom.core.archive_member_names.zip_file_members`."""
     return path.replace("\\", "/")
 
 
@@ -176,14 +284,19 @@ class FileScanConfig(NamedTuple):
 
     ``parse_header``/``detect_content`` are ``None`` when their
     respective scan (``scan_file_headers``/``detect_content_type``) is
-    off -- see :func:`~pitloom.core._models_wheel._resolve_file_header_extras`,
-    the sole consumer.
+    off -- see :func:`~pitloom.core._models_wheel_header._resolve_file_header_extras`,
+    the sole consumer. ``bytes_as_is``: record a Git LFS pointer's own
+    digests, not its ``oid`` (see :func:`~pitloom.core.file_hash.digest_fields`).
+    ``override_sources``: how a claim names the file each override was read
+    from (:func:`override_sources`).
     """
 
-    parse_header: Callable[[bytes], FileHeaderMetadata | None] | None
+    parse_header: Callable[[bytes, str, str], FileHeaderMetadata | None] | None
     detect_content: Callable[[bytes, str, str], tuple[str | None, str | None]] | None
     content_type_overrides: tuple[ContentTypeOverride, ...]
-    content_type_method: str
+    content_type_detector: str
+    bytes_as_is: bool = False
+    override_sources: Mapping[ConfigOrigin, SourceRef] = MappingProxyType({})
 
 
 class FileHeaderExtras(TypedDict):
@@ -197,6 +310,25 @@ class FileHeaderExtras(TypedDict):
     spdx_license_identifier: str | None
     content_type: str | None
     content_type_method: str | None
+    content_type_source: SourceRef | None
+
+
+def override_sources(
+    overrides: Iterable[ContentTypeOverride], project_dir: Path
+) -> dict[ConfigOrigin, SourceRef]:
+    """The source a claim names for each place *overrides* were read from:
+    the configuration file by its path below *project_dir*, else by its name
+    alone (never a path of this machine), at the table."""
+    found: dict[ConfigOrigin, SourceRef] = {}
+    for origin in {o.origin for o in overrides if o.origin is not None}:
+        names = source_names(origin.file, project_dir)
+        found[origin] = SourceRef(
+            label=names.label,
+            kind=KIND_CONFIG,
+            location=origin.location,
+            listed=names.listed,
+        )
+    return found
 
 
 DEFAULT_BUILD_TIMEOUT_SECONDS = 1200
@@ -222,25 +354,25 @@ _ECHO_LIMIT = 10**12
 
 
 def _out_of_range(shown: str) -> ValueError:
-    return ValueError(
-        f"build timeout must be 1-{MAX_BUILD_TIMEOUT_SECONDS} seconds, got {shown}"
-    )
+    return CodedValueError(OPTION_INVALID, limit=MAX_BUILD_TIMEOUT_SECONDS, value=shown)
 
 
 def validate_build_timeout(value: object) -> int:
     """Return *value* if it is a valid build timeout in whole seconds.
 
-    Raises :class:`TypeError` for a non-``int`` (``bool`` included, even
-    though it subclasses ``int``) and :class:`ValueError` outside
-    ``1..MAX_BUILD_TIMEOUT_SECONDS``. Messages carry no ``Build:`` prefix:
-    argparse prefixes its own ``argument --build-timeout:``.
+    Raises a :class:`~pitloom.messages.CodedTypeError` for a non-``int``
+    (``bool`` included, even though it subclasses ``int``), named
+    ``BuildOptions.timeout`` (argparse hands over an ``int`` only), and
+    a :class:`~pitloom.messages.CodedValueError` outside
+    ``1..MAX_BUILD_TIMEOUT_SECONDS``, whose line carries no ``Build:``
+    prefix: argparse prefixes its own ``argument --build-timeout:``.
+    Both are ``option-invalid``.
     """
     # bool subclasses int; True must not pass as a one-second timeout.
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(
-            f"build timeout must be an int number of seconds, "
-            f"got {type(value).__name__}"
-        )
+        # Only a library caller can pass one: argparse hands over an int.
+        where = Parameter(BUILD_TIMEOUT_NAMES[SURFACE_LIBRARY])
+        raise invalid_type(where, "integer", value)
     if value > MAX_BUILD_TIMEOUT_SECONDS:
         shown = (
             str(value)
@@ -282,7 +414,7 @@ def parse_build_timeout(text: str) -> int:
     upper-case units, signs, whitespace (never stripped), repeated or
     out-of-order units, and non-ASCII digits.
     """
-    shown = text if len(text) <= 40 else f"{text[:40]}..."
+    shown = cut_text(text, 40)
     invalid = ValueError(
         f"invalid duration {shown!r} (use seconds, or h/m/s units like 1h30m)"
     )

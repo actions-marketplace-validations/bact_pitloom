@@ -3,7 +3,8 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Command-line interface for Pitloom's SBOM generator."""
+"""The ``validate-wheel`` subcommand: schema and SHACL validation of a wheel's
+embedded SBOM."""
 
 from __future__ import annotations
 
@@ -15,14 +16,25 @@ from pathlib import Path
 from typing import Any
 
 from pitloom.assemble import VALIDATED_FORMATS, EmbeddedSbomLocation
+from pitloom.cli._path_args import non_empty_name
 from pitloom.cli.commands.utils import (
     _collect_wheel_paths,
     _locate_and_detect,
     _validate_spdx3_documents,
     cli_error_handler,
 )
+from pitloom.cli.kv_output import print_kv
+from pitloom.messages import say_summary
+from pitloom.messages.wheel_sboms import (
+    VALIDATE_WHEEL_SKIPPED,
+    VALIDATE_WHEEL_VALID,
+    warn_no_validator,
+)
 
 log = logging.getLogger(__name__)
+
+#: ``STATUS=`` per :func:`_validate_one_wheel` result.
+_VALIDATE_STATUS = {True: "valid", None: "skipped", False: "failed"}
 
 
 def _validate_location(
@@ -30,43 +42,44 @@ def _validate_location(
     location: EmbeddedSbomLocation,
     sbom_format: str | None,
 ) -> bool | None:
-    """Validate an *already disk-read* embedded SBOM's content.
+    """Validate the embedded SBOM's content: ``True`` valid, ``False``
+    invalid, ``None`` when no validator is registered for *sbom_format* (a
+    skip, not a failure).
 
-    Returns ``True``/``False`` for validated/invalid, or ``None`` when no
-    validator is registered for the detected format -- skipped, not a
-    failure, but also not something the caller should report as "valid".
-
-    *location* must come from a real `_locate_embedded_sbom_or_report`
-    call against the wheel on disk -- never construct one from in-memory,
-    pre-write data to skip that read (see `embed_wheel.py`'s
-    `_run_post_embed_checks`: this split exists so `--verify --validate`
-    together share ONE disk read, not to avoid the read).
-
-    *sbom_format* is `detect_sbom_format(location.data)`'s result,
-    computed by the caller -- required, not optional-with-a-lazy-fallback,
-    because `None` is itself a valid detection result (unrecognized
-    format): a `sbom_format is None` fallback couldn't tell "caller didn't
-    detect it yet" from "caller detected it as unrecognized" and would
-    silently re-detect on every unrecognized-format wheel.
+    *location* and *sbom_format* come from
+    :func:`~pitloom.cli.commands.utils._locate_and_detect`, run once against
+    the wheel on disk, so ``--verify`` and ``--validate`` share one read.
     """
     if sbom_format not in VALIDATED_FORMATS:
-        log.warning(
-            "%s: no validator registered for %s's format (%s); "
-            "skipping content validation",
-            wheel_path.name,
-            location.arcname,
-            sbom_format or "unrecognized",
-        )
+        warn_no_validator(log, wheel_path.name, location.arcname)
         return None
 
+    return validate_sbom_data(location.data, f"{wheel_path.name}/{location.arcname}")
+
+
+def validate_sbom_data(data: bytes, shown: str, *, per_document: bool = True) -> bool:
+    """Validate SPDX 3 JSON *data* (schema and SHACL), naming it *shown* (a
+    raw name) in the messages. Prints the validator's findings, each as one
+    ``ERROR:`` line, then (*per_document*) one ``sbom-invalid`` line; a caller
+    that says the outcome itself passes ``per_document=False``, and catches
+    :exc:`~pitloom.cli.commands.utils.ValidationNotRunError`. ``True`` when
+    valid."""
     # delete=False + manual cleanup: on Windows, spdx3_validate can't reopen
     # the file by path while our own handle still holds it open (see
     # _rewrite_wheel_archive in _embed_wheel.py for the same pattern).
     with tempfile.NamedTemporaryFile(suffix=".spdx3.json", delete=False) as tmp:
-        tmp.write(location.data)
+        tmp.write(data)
         tmp_path = tmp.name
     try:
-        return _validate_spdx3_documents([tmp_path], check_merged=False) == 0
+        return (
+            _validate_spdx3_documents(
+                [tmp_path],
+                check_merged=False,
+                names={tmp_path: shown},
+                per_document=per_document,
+            )
+            == 0
+        )
     finally:
         os.unlink(tmp_path)
 
@@ -85,9 +98,9 @@ def _validate_one_wheel(wheel_path: Path, sbom_filename: str | None) -> bool | N
     return _validate_location(wheel_path, location, sbom_format)
 
 
-@cli_error_handler("wheel SBOM validation failed")
+@cli_error_handler
 def _run_validate_wheel_command(args: argparse.Namespace) -> int:
-    """Run `pitloom validate-wheel`.
+    """Run `loom validate-wheel`.
 
     Content check only: validates a wheel's embedded SBOM against its
     format's schema/SHACL rules (currently SPDX3 JSON-LD only, via
@@ -98,25 +111,25 @@ def _run_validate_wheel_command(args: argparse.Namespace) -> int:
     if not wheel_paths:
         return 1
 
-    all_valid = True
-    skipped = 0
+    statuses = []
     for wheel_path in wheel_paths:
-        result = _validate_one_wheel(wheel_path, args.sbom_filename)
-        if result is None:
-            skipped += 1
-        elif not result:
-            all_valid = False
+        status = _VALIDATE_STATUS[_validate_one_wheel(wheel_path, args.sbom_filename)]
+        print_kv(WHEEL=wheel_path.name, STATUS=status)
+        statuses.append(status)
 
-    if all_valid:
-        validated = len(wheel_paths) - skipped
-        if skipped:
-            print(
-                f"pitloom validate-wheel: {validated} wheel(s) valid, "
-                f"{skipped} skipped (no validator for their format)"
-            )
-        else:
-            print(f"pitloom validate-wheel: {validated} wheel(s) valid")
-    return 0 if all_valid else 1
+    if "failed" in statuses:
+        return 1
+    skipped = statuses.count("skipped")
+    if skipped:
+        say_summary(
+            log,
+            VALIDATE_WHEEL_SKIPPED,
+            number=len(statuses) - skipped,
+            skipped=skipped,
+        )
+    else:
+        say_summary(log, VALIDATE_WHEEL_VALID, number=len(statuses))
+    return 0
 
 
 def add_parser(subparsers: Any, _parent_parser: argparse.ArgumentParser) -> None:
@@ -133,7 +146,7 @@ def add_parser(subparsers: Any, _parent_parser: argparse.ArgumentParser) -> None
     )
     validate_parser.add_argument(
         "--sbom-filename",
-        type=str,
+        type=non_empty_name,
         default=None,
         metavar="NAME",
         help="Expect this exact filename under .dist-info/sboms/.",

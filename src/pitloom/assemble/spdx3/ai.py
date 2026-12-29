@@ -5,54 +5,81 @@
 
 """AI model package and relationship creation for SPDX 3 SBOM documents.
 
-See also: :mod:`pitloom.assemble.spdx3._ai_package` for AIPackage node construction.
+See also:
+- :mod:`pitloom.assemble.spdx3._ai_package` for AIPackage node construction.
+- :mod:`pitloom.assemble.spdx3._ai_registry_hits` for each model's ID
+  registry lookup (re-exported here).
 """
 
 from __future__ import annotations
 
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
+from pitloom.assemble.spdx3._ai_base_model import _add_base_model_lineage
+from pitloom.assemble.spdx3._ai_base_model_identity import name_key
+from pitloom.assemble.spdx3._ai_conflicts import add_base_model_conflicts
+from pitloom.assemble.spdx3._ai_licence import add_model_license
+from pitloom.assemble.spdx3._ai_member_files import add_member_files
+from pitloom.assemble.spdx3._ai_originators import add_model_originators
 from pitloom.assemble.spdx3._ai_package import (
     _SAFETY_RISK_VALUES,
-    _add_base_model_lineage,
     _add_external_identifiers_and_refs,
     _build_ai_package,
     _emit_source_metadata,
     _LineageContext,
-    _lookup_ai_model_entity,
     _should_preserve_metadata,
     _source_metadata_blob,
+    finish_ai_package,
+    finish_display_text,
+    mint_model_id,
+    package_provenance,
 )
+from pitloom.assemble.spdx3._ai_registry_hits import (
+    ModelHits,
+    lookup_model_id,
+    model_lookup_key,
+    of_model_file,
+    resolve_ai_model_entity_hits,
+)
+from pitloom.assemble.spdx3._ai_variants import add_variant_relationships
+from pitloom.assemble.spdx3._ai_weight_match import add_weight_matches
+from pitloom.assemble.spdx3._display_text import StatementEscapes
 from pitloom.assemble.spdx3.creation_info import build_enrichment_elements
 from pitloom.assemble.spdx3.dataset import add_datasets_for_model
-from pitloom.assemble.spdx3.deps_license import build_license_elements
 from pitloom.assemble.spdx3.provenance import (
     ProvenanceEncoder,
     build_enrichment_annotation,
     emit_provenance,
 )
 from pitloom.core.ai_metadata import AiModelMetadata
-from pitloom.core.models import build_relationship, generate_spdx_id
+from pitloom.core.annotation_id import annotation_id
+from pitloom.core.models import build_relationship
 from pitloom.core.provenance import ProvenanceConfig
 from pitloom.enrich.base import EnrichmentResult
+from pitloom.export.hashes import file_digests_of
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
-from pitloom.ids import IdRegistry
 
 __all__ = [
+    "ModelHits",
     "_LineageContext",
     "_SAFETY_RISK_VALUES",
     "_add_base_model_lineage",
     "_add_external_identifiers_and_refs",
     "_build_ai_package",
     "_emit_source_metadata",
-    "_lookup_ai_model_entity",
     "_should_preserve_metadata",
     "_source_metadata_blob",
     "add_ai_models",
+    "add_model_license",
+    "finish_ai_package",
+    "finish_display_text",
+    "lookup_model_id",
+    "model_lookup_key",
+    "resolve_ai_model_entity_hits",
 ]
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def _add_ai_model_file_relationships(
     ai_model: AiModelMetadata,
     ai_pkg_id: str,
@@ -63,11 +90,7 @@ def _add_ai_model_file_relationships(
     exporter: Spdx3JsonExporter,
 ) -> None:
     """Build contains and hasDataFile relationships for model files."""
-    model_file_id = (
-        file_spdx_ids.get(ai_model.format_info.file_path_relative)
-        if ai_model.format_info.file_path_relative
-        else None
-    )
+    model_file_id = of_model_file(ai_model, file_spdx_ids)
     if not model_file_id:
         return
 
@@ -82,8 +105,8 @@ def _add_ai_model_file_relationships(
     if rel_contains_file:
         exporter.add_relationship(rel_contains_file)
 
-    for usage_path in ai_model.usage_files:
-        usage_file_id = file_spdx_ids.get(usage_path)
+    for usage in ai_model.usage_files:
+        usage_file_id = file_spdx_ids.get(usage.distribution_path)
         if usage_file_id:
             rel_usage = build_relationship(
                 from_id=usage_file_id,
@@ -94,12 +117,13 @@ def _add_ai_model_file_relationships(
                 creation_info=creation_info,
                 rel_class=spdx3.LifecycleScopedRelationship,
                 scope=spdx3.LifecycleScopeType.runtime,
+                comment=usage.access.value,
             )
             if rel_usage:
                 exporter.add_relationship(rel_usage)
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments,too-many-locals
 def _add_single_ai_model(
     ai_model: AiModelMetadata,
     model_enrichment_results: list[EnrichmentResult],
@@ -109,29 +133,60 @@ def _add_single_ai_model(
     doc_name: str,
     doc_uuid: str,
     exporter: Spdx3JsonExporter,
-    registry: IdRegistry | None,
+    model_spdx_id: str,
     config: ProvenanceConfig,
     encoder: ProvenanceEncoder | None,
     lineage_ctx: _LineageContext,
-) -> None:
-    """Assemble elements and relationships for a single AI model."""
-    entity_spdx_id = _lookup_ai_model_entity(ai_model, registry)
+) -> str:
+    """Assemble elements and relationships for a single AI model; return
+    its package's spdxId.
+
+    *model_spdx_id* is the package's id, settled by
+    :func:`add_ai_models`. The package's ``verifiedUsing`` is the SHA-256 and
+    SHA-512 of the model's own ``software_File`` in the document, when it
+    has one (new ``Hash`` elements, never shared with the file's)."""
+    file_id = of_model_file(ai_model, file_spdx_ids)
     ai_pkg = _build_ai_package(
-        ai_model, creation_info, doc_name, doc_uuid, entity_spdx_id=entity_spdx_id
+        ai_model,
+        creation_info,
+        doc_name,
+        doc_uuid,
+        entity_spdx_id=model_spdx_id,
+        digest=(
+            None
+            if file_id is None
+            else file_digests_of(exporter.object_set.find_by_id(file_id))
+        ),
     )
     exporter.add_package(ai_pkg)
     ai_pkg_id = require_spdx_id(ai_pkg)
-    _add_base_model_lineage(ai_pkg, ai_model, lineage_ctx)
+    related = _add_base_model_lineage(ai_pkg, ai_model, lineage_ctx)
+    related += add_model_originators(
+        ai_pkg, ai_model, (creation_info, doc_name, doc_uuid), exporter
+    )
+    escapes = StatementEscapes()
+    own_key = name_key(ai_pkg)
+    related += add_weight_matches(ai_pkg_id, own_key, ai_model, lineage_ctx)
+    provenance = add_base_model_conflicts(
+        ai_pkg_id,
+        own_key,
+        ai_model,
+        lineage_ctx,
+        package_provenance(ai_model),
+        escapes=escapes,
+    )
 
     emit_provenance(
         subject=ai_pkg,
-        provenance=ai_model.provenance,
+        provenance=provenance,
         creation_info=creation_info,
         doc_name=doc_name,
         doc_uuid=doc_uuid,
         exporter=exporter,
         provenance_config=config,
         encoder=encoder,
+        escapes=escapes,
+        source_outcome=ai_model.source_outcome,
     )
     _emit_source_metadata(
         ai_model,
@@ -150,8 +205,9 @@ def _add_single_ai_model(
     )
 
     if ai_model.datasets:
-        add_datasets_for_model(
+        related += add_datasets_for_model(
             ai_package_spdx_id=ai_pkg_id,
+            ai_model=ai_model,
             datasets=ai_model.datasets,
             creation_info=creation_info,
             doc_name=doc_name,
@@ -160,38 +216,29 @@ def _add_single_ai_model(
             provenance_config=config,
             encoder=encoder,
             dataset_creation_info=dataset_creation_info,
+            escapes=escapes,
         )
 
-    for enrich_ci, changes in annotation_groups:
+    for enrich_ci, added in annotation_groups:
         exporter.add_annotation(
             build_enrichment_annotation(
                 subject_spdx_id=ai_pkg_id,
-                changes=changes,
+                added=added,
                 creation_info=enrich_ci,
-                annotation_spdx_id=generate_spdx_id(
-                    "Annotation", doc_name=doc_name, doc_uuid=doc_uuid
+                annotation_spdx_id=annotation_id(
+                    "enrichment", doc_name=doc_name, doc_uuid=doc_uuid
                 ),
+                escapes=escapes,
             )
         )
-
-    if ai_model.license:
-        rel_declared, rel_concluded = build_license_elements(
-            license_id=ai_model.license,
-            package_spdx_id=ai_pkg_id,
-            license_provenance=ai_model.provenance.get(
-                "license", "Source: model file / Hugging Face Hub"
-            ),
-            creation_info=creation_info,
-            doc_name=doc_name,
-            doc_uuid=doc_uuid,
-            exporter=exporter,
-            provenance_config=config,
-            encoder=encoder,
-        )
-        if rel_declared:
-            exporter.add_relationship(rel_declared)
-        if rel_concluded:
-            exporter.add_relationship(rel_concluded)
+    related += add_model_license(
+        ai_model,
+        (ai_pkg_id, str(ai_pkg.name)),
+        (creation_info, doc_name, doc_uuid),
+        exporter,
+        escapes,
+    )
+    finish_ai_package(ai_pkg, ai_model, related, escapes=escapes)
 
     rel = build_relationship(
         from_id=main_package_spdx_id,
@@ -213,9 +260,18 @@ def _add_single_ai_model(
         doc_uuid,
         exporter,
     )
+    add_member_files(
+        ai_model,
+        ai_pkg_id,
+        file_spdx_ids,
+        (creation_info, doc_name, doc_uuid),
+        exporter,
+        mint=False,  # a distribution's files only: never claim one it lacks
+    )
+    return ai_pkg_id
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+# pylint: disable-next=too-many-arguments,too-many-locals,too-many-positional-arguments
 def add_ai_models(
     ai_models: list[AiModelMetadata],
     main_package_spdx_id: str,
@@ -224,13 +280,22 @@ def add_ai_models(
     doc_name: str,
     doc_uuid: str,
     exporter: Spdx3JsonExporter,
-    registry: IdRegistry | None = None,
+    resolved_entity_ids: list[str | None] | None = None,
     *,
     provenance_config: ProvenanceConfig | None = None,
     encoder: ProvenanceEncoder | None = None,
     enrichment_results_by_model: list[list[EnrichmentResult]] | None = None,
-) -> None:
-    """Build ``ai_AIPackage`` and ``contains`` relationship elements for AI models."""
+) -> list[str]:
+    """Build ``ai_AIPackage`` and ``contains`` relationship elements for AI
+    models, and a ``hasVariant`` from a primary to each of its variants
+    (:mod:`pitloom.assemble.spdx3._ai_variants`); return each package's
+    spdxId, in *ai_models* order.
+
+    *resolved_entity_ids*, when given, is one pre-resolved registry hit
+    (or ``None``) per ``ai_models`` element, same order -- see
+    :func:`resolve_ai_model_entity_hits`. A missing or ``None`` entry is a
+    miss: a fresh id is minted.
+    """
     config = provenance_config or ProvenanceConfig()
     lineage_ctx = _LineageContext(
         creation_info=creation_info,
@@ -238,23 +303,38 @@ def add_ai_models(
         doc_uuid=doc_uuid,
         exporter=exporter,
     )
+    hits = resolved_entity_ids or []
+    # Before any base model's stub: the first id of a name is a described
+    # model's, the one an enrichment fragment of that model names.
+    model_ids = [
+        (hits[index] if index < len(hits) else None)
+        or mint_model_id(ai_model, doc_name, doc_uuid)
+        for index, ai_model in enumerate(ai_models)
+    ]
+    ids: list[str] = []
     for index, ai_model in enumerate(ai_models):
         model_enrichment_results = (
             enrichment_results_by_model[index]
             if enrichment_results_by_model and index < len(enrichment_results_by_model)
             else []
         )
-        _add_single_ai_model(
-            ai_model,
-            model_enrichment_results,
-            main_package_spdx_id,
-            file_spdx_ids,
-            creation_info,
-            doc_name,
-            doc_uuid,
-            exporter,
-            registry,
-            config,
-            encoder,
-            lineage_ctx,
+        ids.append(
+            _add_single_ai_model(
+                ai_model,
+                model_enrichment_results,
+                main_package_spdx_id,
+                file_spdx_ids,
+                creation_info,
+                doc_name,
+                doc_uuid,
+                exporter,
+                model_ids[index],
+                config,
+                encoder,
+                lineage_ctx,
+            )
         )
+    add_variant_relationships(
+        ai_models, ids, (creation_info, doc_name, doc_uuid), exporter
+    )
+    return ids

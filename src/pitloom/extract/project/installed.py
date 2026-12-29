@@ -4,12 +4,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """In-tree ``.egg-info``/``.dist-info`` as a supplementary project-metadata
-source (V1: in-tree only -- a build backend's editable-install byproduct
-left next to ``pyproject.toml``, not the real installed record in a venv's
-``site-packages``; see ``working-docs/design/installed-dist-info-source.md``
-for the full design, including the deferred site-packages-aware phase).
+source (in-tree only: a build backend's editable-install byproduct left next
+to ``pyproject.toml``, not the installed record in a venv's
+``site-packages``; see ``working-docs/implementation/installed-dist-info-source.md``).
 
-Three concerns, kept in this order to match the plan they came from:
+Three concerns:
 
 - Discovery (:func:`find_installed_metadata_candidate`): bounded-glob
   search for an in-tree candidate whose declared ``Name`` matches the
@@ -17,14 +16,9 @@ Three concerns, kept in this order to match the plan they came from:
   ``setup.cfg``/``setup.py``).
 - Parsing (:func:`_parse_installed_metadata`): RFC 822 Core Metadata
   fields into a :class:`~pitloom.core.project.ProjectMetadata`.
-- Reconciliation: fold the parsed installed metadata into the static
-  metadata -- moved to :mod:`pitloom.extract.project._installed_reconcile`
-  (:func:`~pitloom.extract.project._installed_reconcile.reconcile_installed_metadata`)
-  to keep this file under this repo's file-size soft limit; see that
-  module's docstring for the reconciliation contract.
-
-Written so a future site-packages-aware discovery function can reuse
-parsing and reconciliation unchanged, swapping only discovery.
+- Reconciliation: folding the parsed installed metadata into the static
+  metadata, in :mod:`pitloom.extract.project._installed_reconcile`
+  (:func:`~pitloom.extract.project._installed_reconcile.reconcile_installed_metadata`).
 """
 
 from __future__ import annotations
@@ -37,9 +31,38 @@ from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
+from pitloom.core.core_metadata_text import (
+    CoreMetadataText,
+    decode_core_metadata,
+    say_core_metadata,
+)
+from pitloom.core.path_probe import is_missing_errno
+from pitloom.core.placeholder_words import is_placeholder_word
 from pitloom.core.project import ProjectMetadata
-from pitloom.extract._core_metadata import parse_project_urls
+from pitloom.extract._core_metadata import (
+    CoreMetadataSource,
+    core_metadata_entry,
+    core_metadata_urls_entry,
+    parse_project_urls,
+)
+from pitloom.extract._core_metadata_license import (
+    core_metadata_licence_origin,
+    core_metadata_licences,
+    core_metadata_license_with_source,
+)
 from pitloom.extract._extract_utils import field_declared, to_str_list
+from pitloom.messages import emit
+from pitloom.messages.files import warn_file_unreadable
+from pitloom.messages.metadata import (
+    CANDIDATES_LINE,
+    INSTALLED_METADATA_AMBIGUOUS,
+    INSTALLED_METADATA_UNUSABLE,
+    INSTALLED_NAME_UNREAD_LINE,
+    INSTALLED_NO_NAME_LINE,
+    METADATA_USE,
+    NO_MARKER_LINE,
+    OTHER_NAME_LINE,
+)
 
 log = logging.getLogger(__name__)
 
@@ -49,15 +72,10 @@ log = logging.getLogger(__name__)
 #: ``node_modules``/``vendor/`` tree sitting inside the project directory).
 #:
 #: ``src/*.egg-info``/``src/*.dist-info`` (one path segment under ``src/``)
-#: is the empirically-verified real case: setuptools' own ``egg_info``
-#: command writes ``<name>.egg-info`` directly under ``src/`` for a
-#: ``package_dir={"": "src"}`` project (verified via a real
-#: ``python setup.py egg_info`` run against a ``src/``-layout project --
-#: it does **not** nest it inside an extra package-name directory).
-#: ``src/*/*.egg-info``/``src/*/*.dist-info`` (two segments) is kept
-#: alongside it defensively for a layout/backend this project hasn't
-#: independently verified writes there, since the bounded, shallow glob
-#: costs little to keep broad.
+#: is where setuptools' ``egg_info`` command writes ``<name>.egg-info`` for a
+#: ``package_dir={"": "src"}`` project (not inside a package-name directory).
+#: ``src/*/*.egg-info``/``src/*/*.dist-info`` (two segments) covers a
+#: layout or backend that nests it.
 _CANDIDATE_GLOBS = (
     "*.egg-info",
     "*.dist-info",
@@ -73,16 +91,60 @@ def _marker_filename(candidate_dir: Path) -> str:
     return "PKG-INFO" if candidate_dir.name.endswith(".egg-info") else "METADATA"
 
 
-def _read_marker_text(marker_path: Path) -> str | None:
-    """Read *marker_path* leniently, decoding with ``errors="replace"``
-    (mirrors :mod:`pitloom.extract.wheel`'s existing decode pattern) so a
-    malformed/binary marker file never raises. Returns ``None`` on a
-    genuine access failure (``OSError``)."""
+def _read_marker_text(marker_path: Path) -> CoreMetadataText | OSError:
+    """*marker_path* as :func:`~pitloom.core.core_metadata_text
+    .decode_core_metadata` reads it, so a malformed/binary marker file never
+    raises. Returns the ``OSError`` on a genuine access failure."""
     try:
         raw = marker_path.read_bytes()
-    except OSError:
-        return None
-    return raw.decode("utf-8", errors="replace")
+    except OSError as exc:
+        return exc
+    return decode_core_metadata(raw)
+
+
+def _warn_name(
+    project_dir: Path, label: str, name: str | None, *, unread: bool
+) -> None:
+    """The ``WARNING:`` that the directory *label* of *project_dir* declares
+    *name*, not the project's, or none at all (``None`` or empty), or one that
+    cannot be read (*unread*)."""
+    if name:
+        emit(
+            log,
+            INSTALLED_METADATA_UNUSABLE,
+            logging.WARNING,
+            line=OTHER_NAME_LINE,
+            dir=project_dir,
+            entry=label,
+            name=name,
+        )
+    else:
+        emit(
+            log,
+            INSTALLED_METADATA_UNUSABLE,
+            logging.WARNING,
+            line=INSTALLED_NAME_UNREAD_LINE if unread else INSTALLED_NO_NAME_LINE,
+            dir=project_dir,
+            entry=label,
+        )
+
+
+def _warn_unread(exc: OSError, marker_path: Path, project_dir: Path) -> None:
+    """The ``WARNING:`` for the marker file *marker_path* (in a directory
+    of *project_dir*) that *exc* stopped Pitloom reading: ``file-unreadable``,
+    or, for a file gone since the check, the same line as one never there."""
+    if is_missing_errno(exc):
+        emit(
+            log,
+            INSTALLED_METADATA_UNUSABLE,
+            logging.WARNING,
+            line=NO_MARKER_LINE,
+            dir=project_dir,
+            entry=marker_path.parent.name,
+            file=marker_path.name,
+        )
+    else:
+        warn_file_unreadable(log, exc, file=marker_path, use=METADATA_USE)
 
 
 @dataclasses.dataclass
@@ -112,47 +174,38 @@ def _evaluate_candidate_dir(
     appropriate ``WARNING:`` unless *quiet*) for anything that doesn't
     survive to become a genuine candidate.
 
-    Split out of :func:`find_installed_metadata_candidate` purely to keep
-    that function's own cognitive-complexity ratchet -- no behavior
-    split, just a named per-candidate step.
     """
     label = candidate_dir.name
     marker_name = _marker_filename(candidate_dir)
     marker_path = candidate_dir / marker_name
     if not marker_path.exists():
         if not quiet:
-            log.warning(
-                "%s: %s exists but has no %s -- ignoring it",
-                project_dir,
-                label,
-                marker_name,
+            emit(
+                log,
+                INSTALLED_METADATA_UNUSABLE,
+                logging.WARNING,
+                line=NO_MARKER_LINE,
+                dir=project_dir,
+                entry=label,
+                file=marker_name,
             )
         return None
-    text = _read_marker_text(marker_path)
-    if text is None:
+    read = _read_marker_text(marker_path)
+    if isinstance(read, OSError):
         if not quiet:
-            log.warning(
-                "%s: %s exists but %s could not be read -- ignoring it",
-                project_dir,
-                label,
-                marker_name,
-            )
+            _warn_unread(read, marker_path, project_dir)
         return None
-    msg = email.message_from_string(text)
+    msg = email.message_from_string(read.text)
     candidate_name = msg.get("Name") if field_declared(msg, "Name") else None
     if not candidate_name or (
         canonicalize_name(candidate_name) != canonicalize_name(resolved_name)
     ):
         if not quiet:
-            log.warning(
-                "%s: %s declares name %r, which does not match the "
-                "resolved project name %r -- ignoring it entirely",
-                project_dir,
-                label,
-                candidate_name,
-                resolved_name,
-            )
+            unread = read.no_headers or "name" in read.unstated
+            _warn_name(project_dir, label, candidate_name, unread=unread)
         return None
+    if not quiet:
+        say_core_metadata(log, read, file=str(marker_path))
     return _Candidate(marker_path=marker_path, label=label, message=msg)
 
 
@@ -163,9 +216,9 @@ def _discover_candidate(
     directory whose declared ``Name`` canonically matches *resolved_name*,
     returning the winning :class:`_Candidate` -- marker path, human label,
     and its already-parsed :class:`email.message.Message` -- so a caller
-    that needs the parsed metadata (:func:`reconcile_installed_metadata`'s
-    caller in ``reader.py``) never has to re-read and re-parse the exact
-    bytes this function already read. :func:`find_installed_metadata_candidate`
+    that needs the parsed metadata (``reader.py``'s
+    ``_apply_installed_metadata``) does not read and parse the same bytes
+    again. :func:`find_installed_metadata_candidate`
     is the public, tuple-returning wrapper for callers that only need the
     path/label.
 
@@ -173,7 +226,7 @@ def _discover_candidate(
     dist-info-vs-egg-info tie-break ever runs, not after -- so a
     wrong-name ``.dist-info`` can never out-rank a correct-name
     ``.egg-info`` on format alone (see "Name/identity safety gate" in
-    ``working-docs/design/installed-dist-info-source.md``).
+    ``working-docs/implementation/installed-dist-info-source.md``).
 
     Silent when nothing was found at all in the initial glob (the normal,
     common case). Every candidate that *was* found but rejected (missing
@@ -202,12 +255,14 @@ def _discover_candidate(
     survivors.sort(key=_sort_key)
     winner = survivors[0]
     if not quiet:
-        found_labels = ", ".join(c.label for c in survivors)
-        log.warning(
-            "%s: multiple installed-metadata candidates found (%s) -- using %s",
-            project_dir,
-            found_labels,
-            winner.label,
+        emit(
+            log,
+            INSTALLED_METADATA_AMBIGUOUS,
+            logging.WARNING,
+            line=CANDIDATES_LINE,
+            dir=project_dir,
+            files=", ".join(c.label for c in survivors),
+            entry=winner.label,
         )
     return winner
 
@@ -221,7 +276,7 @@ def find_installed_metadata_candidate(
     Returns ``(marker_file_path, human_label)`` for the single winning
     candidate (e.g. ``(Path(".../mypkg.egg-info/PKG-INFO"),
     "mypkg.egg-info")``), or ``None`` when nothing usable was found. See
-    :func:`_discover_candidate` for the full behavior this wraps.
+    :func:`_discover_candidate` for the full behaviour this wraps.
     """
     candidate = _discover_candidate(project_dir, resolved_name, quiet=quiet)
     if candidate is None:
@@ -234,20 +289,20 @@ def _parse_installed_urls(msg: email.message.Message) -> dict[str, str]:
     plus legacy ``Home-page`` mapped to key ``"Homepage"`` only if no
     ``Project-URL`` already used that key.
 
-    Splits each ``Project-URL`` value on the first comma only (matching
-    :mod:`pitloom.extract.wheel`'s existing convention) -- a URL's own
-    query string can legally contain commas. Delegates to the shared
-    :func:`pitloom.extract._core_metadata.parse_project_urls` helper;
-    this wrapper is kept as other code may import it directly.
+    Splits each ``Project-URL`` value on the first comma only (as
+    :mod:`pitloom.extract.wheel` does), since a URL's query string can hold
+    commas. Delegates to
+    :func:`pitloom.extract._core_metadata.parse_project_urls`.
     """
     return parse_project_urls(msg)
 
 
 def _parse_installed_metadata(
-    msg: email.message.Message, source_label: str
+    msg: email.message.Message, source: CoreMetadataSource
 ) -> ProjectMetadata:
     """Map RFC 822 Core Metadata fields from *msg* into a
-    :class:`~pitloom.core.project.ProjectMetadata`.
+    :class:`~pitloom.core.project.ProjectMetadata`, each field's entry a
+    claim of *source*.
 
     Presence is gated via :func:`~pitloom.extract._extract_utils.field_declared`
     (works on :class:`email.message.Message` via ``in``), never via the
@@ -258,11 +313,13 @@ def _parse_installed_metadata(
     that fails to parse (e.g. no comma) has no value worth gap-filling
     or comparing -- see :func:`_parse_installed_urls`'s own docstring.
 
-    Not extracted in V1 (see ``working-docs/design/installed-dist-info-source.md``):
-    ``license_files`` (``License-File`` paths use a different base than
-    :attr:`ProjectMetadata.license_files`), ``authors`` (collapsing PEP
-    621's structured ``project.authors`` list down to one flat ``Author``
-    string is lossy in a way that can't be cleanly reversed), and
+    Not extracted in V1 (see
+    ``working-docs/implementation/installed-dist-info-source.md``):
+    ``License-File`` (no :class:`ProjectMetadata` field to fill: an SBOM
+    does not list a distribution's own ``.dist-info`` files), ``authors``
+    (collapsing PEP 621's structured ``project.authors`` list down to one
+    flat ``Author`` string is lossy in a way that can't be cleanly
+    reversed), and
     ``dependencies`` (``Requires-Dist`` mixes base dependencies and
     extras, needing marker inspection to separate).
     """
@@ -272,47 +329,49 @@ def _parse_installed_metadata(
     provenance = metadata.provenance
 
     if name_declared:
-        provenance["name"] = source_label
-    if field_declared(msg, "Version"):
+        provenance["name"] = core_metadata_entry("name", source)
+    # A placeholder version (UNKNOWN) states none: not declared.
+    if is_placeholder_word("version", msg.get("Version")):
+        metadata.version_placeholder_files = (source.file,)
+    elif field_declared(msg, "Version"):
         # Collapse a declared-but-empty value to None, matching every
         # static producer's convention (`str(x) if x else None`) --
         # provenance still records it as declared either way.
         metadata.version = msg.get("Version", "") or None
-        provenance["version"] = source_label
+        provenance["version"] = core_metadata_entry("version", source)
     if field_declared(msg, "Summary"):
         metadata.description = msg.get("Summary")
-        provenance["description"] = source_label
+        provenance["description"] = core_metadata_entry("description", source)
     if field_declared(msg, "Requires-Python"):
         # Collapse a declared-but-empty value to None, matching every
         # static producer's "no constraint" convention (`str(x) if x else
         # None`) -- provenance still records it as declared either way.
         metadata.requires_python = msg.get("Requires-Python", "") or None
-        provenance["requires_python"] = source_label
+        provenance["requires_python"] = core_metadata_entry("requires_python", source)
 
-    # Spec 2.4+ makes License-Expression/License mutually exclusive, but
-    # real files can be non-compliant (hand-edited, buggy tool) -- never
-    # assume exclusivity, just prefer License-Expression when both present.
-    if field_declared(msg, "License-Expression"):
-        metadata.license_name = msg.get("License-Expression", "") or None
-        provenance["license"] = source_label
-    elif field_declared(msg, "License"):
-        metadata.license_name = msg.get("License", "") or None
-        provenance["license"] = source_label
+    origin = core_metadata_licence_origin(source)
+    metadata.stated_licences = core_metadata_licences(msg, origin)
+    license_name, license_source = core_metadata_license_with_source(msg, origin)
+    if license_name is not None:
+        # A declared-but-empty header collapses to None; provenance still
+        # records it as declared.
+        metadata.license_name = license_name or None
+        provenance["license"] = license_source
 
     if field_declared(msg, "Keywords"):
         metadata.keywords = to_str_list(msg.get("Keywords"))
-        provenance["keywords"] = source_label
+        provenance["keywords"] = core_metadata_entry("keywords", source)
 
     urls = _parse_installed_urls(msg)
     if urls:
         metadata.urls = urls
-        provenance["urls"] = source_label
+        provenance["urls"] = core_metadata_urls_entry(msg, source)
 
     return metadata
 
 
 def read_installed_metadata(
-    marker_path: Path, source_label: str, *, quiet: bool = False
+    marker_path: Path, source: CoreMetadataSource, *, quiet: bool = False
 ) -> ProjectMetadata | None:
     """Read and parse *marker_path* (the winning candidate returned by
     :func:`find_installed_metadata_candidate`) into a
@@ -324,20 +383,28 @@ def read_installed_metadata(
     not an expected absence; logged as a ``WARNING:`` unless *quiet*, never
     raised (installed metadata is always optional enrichment).
     """
-    text = _read_marker_text(marker_path)
-    if text is None:
+    read = _read_marker_text(marker_path)
+    if isinstance(read, OSError):
         if not quiet:
-            log.warning(
-                "%s: %s could not be re-read -- skipping installed metadata",
-                marker_path.parent,
-                marker_path.name,
-            )
+            _warn_unread(read, marker_path, marker_path.parent.parent)
         return None
-    msg = email.message_from_string(text)
-    return _parse_installed_metadata(msg, source_label)
+    return parse_marker_file(email.message_from_string(read[0]), source, marker_path)
+
+
+def parse_marker_file(
+    msg: email.message.Message, source: CoreMetadataSource, marker_path: Path
+) -> ProjectMetadata:
+    """:func:`_parse_installed_metadata` of *msg*, read from *marker_path*,
+    which a placeholder version names
+    (:attr:`~pitloom.core.project.ProjectMetadata.version_placeholder_files`)."""
+    metadata = _parse_installed_metadata(msg, source)
+    if metadata.version_placeholder_files:
+        metadata.version_placeholder_files = (str(marker_path),)
+    return metadata
 
 
 __all__ = [
     "find_installed_metadata_candidate",
+    "parse_marker_file",
     "read_installed_metadata",
 ]

@@ -44,7 +44,8 @@ def test_validate_build_timeout_rejects_out_of_range(value: int) -> None:
 
 @pytest.mark.parametrize("value", [True, False, 1.5, "10", None], ids=repr)
 def test_validate_build_timeout_rejects_non_int(value: object) -> None:
-    with pytest.raises(TypeError, match="build timeout"):
+    """Named by the library's spelling: argparse hands over an int only."""
+    with pytest.raises(TypeError, match="^BuildOptions.timeout: must be an integer"):
         validate_build_timeout(value)
 
 
@@ -84,6 +85,8 @@ def test_resolve_build_timeout_validates(value: int) -> None:
         ("1h0m0s", 3600),
         ("1h90m", 9000),
         ("168h", 604_800),
+        ("604800", 604_800),
+        ("100000s", 100_000),
     ],
     ids=str,
 )
@@ -120,6 +123,27 @@ def test_parse_build_timeout_accepts(text: str, expected: int) -> None:
 def test_parse_build_timeout_rejects(text: str) -> None:
     with pytest.raises(ValueError):
         parse_build_timeout(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("", ""),
+        ("a" * 40, "a" * 40),
+        ("a" * 40 + "b", "a" * 40 + "..."),
+        (f"https://user:S3CRET{'x' * 40}@h/x", "https://***:***@h/x"),
+    ],
+    ids=["empty", "40-whole", "41-cut", "masked-then-cut"],
+)
+def test_parse_build_timeout_error_shows_the_value_cut_at_40(
+    text: str, shown: str
+) -> None:
+    """An empty value is no duration (not a total of 0 seconds); a value is
+    shown whole up to 40 characters, then cut. A URL's credentials are
+    masked before the cut, which would take away its host."""
+    with pytest.raises(ValueError) as excinfo:
+        parse_build_timeout(text)
+    assert f"invalid duration {shown!r} " in str(excinfo.value)
 
 
 def test_parse_build_timeout_error_names_accepted_forms() -> None:

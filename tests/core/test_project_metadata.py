@@ -5,17 +5,19 @@
 
 """Tests for pitloom.core.project: ProjectMetadata and merge_project_metadata()."""
 
-import tempfile
-from pathlib import Path
+# Explicit `== []`/`== {}` keeps the None-vs-empty distinction.
+# pylint: disable=use-implicit-booleaness-not-comparison
 
 import pytest
 
+from pitloom.core.field_conflict import UntypedConflict
+from pitloom.core.internal_error import InternalError
+from pitloom.core.locked_hash import LockedHash
 from pitloom.core.project import (
     ConflictCandidate,
     ProjectMetadata,
     merge_project_metadata,
 )
-from pitloom.extract._license import resolve_license_concluded
 
 # ---------------------------------------------------------------------------
 # merge_project_metadata
@@ -121,18 +123,17 @@ def test_merge_project_metadata_explicit_empty_container_preserved() -> None:
     )
 
 
-def test_merge_project_metadata_explicit_empty_license_name_preserved() -> None:
-    """Regression: every ``license_name`` producer
-    (``project.pyproject``/``project.setuptools_py``/``project.setuptools_cfg``)
-    records its provenance under the literal key ``"license"``, not
-    ``"license_name"`` -- the field/provenance-key name mismatch the
-    ``_PROVENANCE_KEY_ALIASES`` map exists to bridge. An explicitly
-    declared-but-empty ``license_name`` in *primary* (e.g. `license = ""`)
-    with that provenance recorded must not be overwritten by *secondary*'s
-    ``license_name``."""
+@pytest.mark.parametrize("empty", ["", "  ", None])
+def test_merge_project_metadata_empty_license_name_gives_way(
+    empty: str | None,
+) -> None:
+    """A licence *primary* states empty or blank (``license = ""``, its
+    provenance recorded under the literal key ``"license"``) states
+    nothing (value-strength.md, rule 1; step 8 Q16): *secondary*'s
+    licence is used, with its provenance."""
     primary = ProjectMetadata(
         name="pkg",
-        license_name="",
+        license_name=empty,
         provenance={"license": "Source: pyproject.toml | Field: project.license"},
     )
     secondary = ProjectMetadata(
@@ -143,19 +144,16 @@ def test_merge_project_metadata_explicit_empty_license_name_preserved() -> None:
 
     merged = merge_project_metadata(primary, secondary)
 
-    assert merged.license_name == ""
+    assert merged.license_name == "MIT"
     assert merged.provenance["license"] == (
-        "Source: pyproject.toml | Field: project.license"
+        "Source: tool.poetry | Field: tool.poetry.license"
     )
 
 
 def test_merge_project_metadata_license_concluded_preserved() -> None:
-    """Regression for the specific bug this function was introduced to fix:
-    a newly added field (license_concluded, for G2) must merge with the
-    same default rule as every other field automatically -- no call site
-    needs updating when the schema grows. Before this generic merge
-    replaced the two hand-listed implementations, license_concluded was
-    missing from one of them and silently dropped."""
+    """A newly added field (license_concluded) merges with the same default
+    rule as every other field automatically; no call site needs updating
+    when the schema grows."""
     primary = ProjectMetadata(name="pkg", license_name="MIT", license_concluded=None)
     secondary = ProjectMetadata(
         name="pkg", license_name="MIT", license_concluded="Apache-2.0"
@@ -206,12 +204,12 @@ def test_merge_project_metadata_does_not_mutate_inputs() -> None:
 
 
 def test_merge_project_metadata_does_not_alias_field_conflicts() -> None:
-    """Regression for the dataclasses.replace() aliasing bug: replace()
-    shares container-field objects with *primary* verbatim unless a field
-    is explicitly overridden. field_conflicts must get the same fresh-copy
-    treatment as provenance -- a write into merged.field_conflicts (by any
-    later caller, e.g. reconcile_installed_metadata) must never leak back
-    into primary's or secondary's own field_conflicts dict."""
+    """``dataclasses.replace()`` shares container-field objects with
+    *primary* verbatim unless a field is explicitly overridden.
+    field_conflicts must get the same fresh-copy treatment as provenance: a
+    write into merged.field_conflicts (by any later caller, e.g.
+    reconcile_installed_metadata) must never leak back into primary's or
+    secondary's own field_conflicts dict."""
     primary = ProjectMetadata(name="pkg", version="1.0.0")
     secondary = ProjectMetadata(name="pkg", version="2.0.0")
     merged = merge_project_metadata(primary, secondary)
@@ -219,22 +217,34 @@ def test_merge_project_metadata_does_not_alias_field_conflicts() -> None:
     assert merged.field_conflicts is not primary.field_conflicts
     assert merged.field_conflicts is not secondary.field_conflicts
 
-    merged.field_conflicts["version"] = [
-        {"value": "1.0.0", "role": "declared", "source": "Source: a"},
-        {"value": "2.0.0", "role": "declared", "source": "Source: b"},
-    ]
+    merged.field_conflicts["version"] = (
+        UntypedConflict(
+            (
+                {"value": "1.0.0", "role": "declared", "source": "Source: a"},
+                {"value": "2.0.0", "role": "declared", "source": "Source: b"},
+            )
+        ),
+    )
     assert primary.field_conflicts == {}
     assert secondary.field_conflicts == {}
 
 
-def test_merge_project_metadata_field_conflicts_merged_primary_wins(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """field_conflicts is dict-merged like provenance (primary's entries
-    winning on key conflict), and a genuine key collision is logged
-    rather than silently dropping secondary's whole ConflictCandidate
-    list with no signal -- the "no silent deviations" principle applied
-    to a data loss, not just a value substitution."""
+def test_a_fresh_copy_shares_no_container() -> None:
+    """Every dict or list field is in the hand-written list of them."""
+    held = ProjectMetadata(name="pkg")
+    copy = held.replace_with_fresh_containers()
+    containers = [k for k, v in vars(held).items() if isinstance(v, (dict, list))]
+    assert "dependency_claims" in containers
+    shared = [k for k in containers if getattr(copy, k) is getattr(held, k)]
+    assert not shared
+
+
+def test_merge_project_metadata_field_conflicts_collision_is_an_internal_error() -> (
+    None
+):
+    """Only the primary side may carry ``field_conflicts`` (the readers
+    record them before the merge), so a key held by both sides is a
+    programming error, not a user-facing warning."""
     primary_candidates: list[ConflictCandidate] = [
         {"value": "1.0.0", "role": "declared", "source": "Source: primary-static"},
         {"value": "1.0.1", "role": "declared", "source": "Source: primary-installed"},
@@ -243,19 +253,17 @@ def test_merge_project_metadata_field_conflicts_merged_primary_wins(
         {"value": "9.0.0", "role": "declared", "source": "Source: secondary-static"},
         {"value": "9.0.1", "role": "declared", "source": "Source: secondary-installed"},
     ]
-    primary = ProjectMetadata(
-        name="pkg", field_conflicts={"version": primary_candidates}
-    )
-    secondary = ProjectMetadata(
-        name="pkg", field_conflicts={"version": secondary_candidates}
-    )
+    held = (UntypedConflict(tuple(primary_candidates)),)
+    other = (UntypedConflict(tuple(secondary_candidates)),)
+    primary = ProjectMetadata(name="pkg", field_conflicts={"version": held})
+    secondary = ProjectMetadata(name="pkg", field_conflicts={"version": other})
 
-    with caplog.at_level("WARNING"):
-        merged = merge_project_metadata(primary, secondary)
+    with pytest.raises(InternalError, match="field_conflicts entry"):
+        merge_project_metadata(primary, secondary)
 
-    assert merged.field_conflicts == {"version": primary_candidates}
-    assert "both sides have a field_conflicts entry" in caplog.text
-    assert "['version']" in caplog.text
+    # the inputs are left as they were
+    assert primary.field_conflicts == {"version": held}
+    assert secondary.field_conflicts == {"version": other}
 
 
 def test_merge_project_metadata_field_conflicts_no_collision_no_warning(
@@ -266,13 +274,21 @@ def test_merge_project_metadata_field_conflicts_no_collision_no_warning(
     primary = ProjectMetadata(
         name="pkg",
         field_conflicts={
-            "version": [{"value": "1.0.0", "role": "declared", "source": "Source: a"}]
+            "version": (
+                UntypedConflict(
+                    ({"value": "1.0.0", "role": "declared", "source": "Source: a"},)
+                ),
+            )
         },
     )
     secondary = ProjectMetadata(
         name="pkg",
         field_conflicts={
-            "license": [{"value": "MIT", "role": "declared", "source": "Source: b"}]
+            "license": (
+                UntypedConflict(
+                    ({"value": "MIT", "role": "declared", "source": "Source: b"},)
+                ),
+            )
         },
     )
 
@@ -298,7 +314,7 @@ def test_merge_project_metadata_hashes_bound_to_locked_dependencies() -> None:
     secondary = ProjectMetadata(
         name="pkg",
         locked_dependencies=["bar==2.0"],
-        locked_dependency_hashes={"bar": "a" * 64},
+        locked_dependency_hashes={"bar": LockedHash("a" * 64)},
         provenance={
             "locked_dependencies": "Source: uv.lock | Method: resolved_lockfile"
         },
@@ -311,41 +327,4 @@ def test_merge_project_metadata_hashes_bound_to_locked_dependencies() -> None:
     unlocked_primary = ProjectMetadata(name="pkg")
     merged_fallback = merge_project_metadata(unlocked_primary, secondary)
     assert merged_fallback.locked_dependencies == ["bar==2.0"]
-    assert merged_fallback.locked_dependency_hashes == {"bar": "a" * 64}
-
-
-# ---------------------------------------------------------------------------
-# resolve_license_concluded (the shared G2 entry point every extractor calls)
-# ---------------------------------------------------------------------------
-
-
-def test_resolve_license_concluded_no_declared_value_skips_scan() -> None:
-    """When the caller has no declared value at all, there's nothing to
-    compare a second opinion against -- no directory scan is performed."""
-    with tempfile.TemporaryDirectory() as d:
-        tmp_path = Path(d)
-        (tmp_path / "LICENSE").write_text("MIT", encoding="utf-8")
-        concluded, concluded_prov = resolve_license_concluded(False, tmp_path)
-    assert concluded is None
-    assert concluded_prov is None
-
-
-def test_resolve_license_concluded_declared_value_scans_directory() -> None:
-    """When the caller *does* have a declared value, the directory is
-    independently scanned for a second opinion."""
-    with tempfile.TemporaryDirectory() as d:
-        tmp_path = Path(d)
-        (tmp_path / "LICENSE").write_text("MIT", encoding="utf-8")
-        concluded, concluded_prov = resolve_license_concluded(True, tmp_path)
-    assert concluded == "MIT"
-    assert concluded_prov is not None
-    assert "LICENSE" in concluded_prov
-
-
-def test_resolve_license_concluded_no_license_file_present() -> None:
-    """A declared value with nothing in the directory to compare against
-    yields no second opinion, not a spurious conflict."""
-    with tempfile.TemporaryDirectory() as d:
-        concluded, concluded_prov = resolve_license_concluded(True, Path(d))
-    assert concluded is None
-    assert concluded_prov is None
+    assert merged_fallback.locked_dependency_hashes == {"bar": LockedHash("a" * 64)}

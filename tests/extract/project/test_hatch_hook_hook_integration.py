@@ -12,6 +12,8 @@ See also: test_hatch_hook_hook_basic.py for lifecycle/creator/fragment
 unit tests.
 """
 
+# pylint: disable=protected-access
+
 from __future__ import annotations
 
 import json
@@ -23,14 +25,15 @@ from unittest.mock import patch
 import pytest
 import rfc8785
 
+from tests.provenance_helpers import statement_entries
+
 from ..conftest import (
     PYPROJECT_WITH_PRETTY,
     make_hook,
+    staged_sbom,
     write_pyproject,
     write_pyproject_with_pitloom_config,
 )
-
-pytest.importorskip("hatchling", reason="hatchling is required for hook tests")
 
 
 def test_hook_with_sampleproject_fixture() -> None:
@@ -48,12 +51,14 @@ def test_hook_with_sampleproject_fixture() -> None:
     build_data: dict[str, Any] = {}
     hook.initialize("standard", build_data)
 
-    assert hook._sbom_staging_path is not None
-    data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+    staged = staged_sbom(build_data)
+
+    assert staged is not None
+    data = json.loads(staged.read_text(encoding="utf-8"))
     graph = data["@graph"]
     pkg_names = [e.get("name") for e in graph if e.get("type") == "software_Package"]
-    # metadata_from_hatchling() uses core.raw_name (the un-normalized name),
-    # not Hatchling's PEP-503-normalized core.name, so the package name here
+    # metadata_from_hatchling() uses core.raw_name (the un-normalised name),
+    # not Hatchling's PEP-503-normalised core.name, so the package name here
     # is "sampleproject_hatchling" -- exactly the spelling written in
     # pyproject.toml's [project] name -- matching what the CLI (read_pyproject)
     # would report for the same project.
@@ -64,11 +69,22 @@ def test_hook_with_sampleproject_fixture() -> None:
     hook.finalize("standard", build_data, "")
 
 
-def test_hook_bundled_binary_produces_phantom_dependency() -> None:
-    """A wheel containing an auditwheel-style bundled .so (under a
-    <package>.libs/ directory) must produce a phantom-dependency
+@pytest.mark.parametrize(
+    ("directory", "edge"),
+    [
+        ("testpkg.libs", ("LifecycleScopedRelationship", "dependsOn", "runtime")),
+        ("testpkg/native", ("Relationship", "contains", None)),
+    ],
+    ids=["vendoring-directory", "suffix-alone"],
+)
+def test_hook_bundled_binary_produces_phantom_dependency(
+    directory: str, edge: tuple[str, str, str | None]
+) -> None:
+    """A wheel containing a bundled .so must produce a phantom-dependency
     software_Package in the SBOM graph, via find_phantom_dependencies()
-    wired into _build_document_model()."""
+    wired into pitloom.plugins._hatch_document.build_document_model():
+    a dependency under an auditwheel-style <package>.libs/ directory,
+    content of the project elsewhere (ruled 2026-12-23)."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         write_pyproject_with_pitloom_config(
@@ -78,8 +94,8 @@ def test_hook_bundled_binary_produces_phantom_dependency() -> None:
         )
         (tmp_path / "testpkg").mkdir()
         (tmp_path / "testpkg" / "__init__.py").write_text("", encoding="utf-8")
-        (tmp_path / "testpkg.libs").mkdir()
-        (tmp_path / "testpkg.libs" / "libfoo-abc123.so").write_bytes(
+        (tmp_path / directory).mkdir()
+        (tmp_path / directory / "libfoo-abc123.so").write_bytes(
             b"\x7fELF fake binary content"
         )
 
@@ -87,26 +103,28 @@ def test_hook_bundled_binary_produces_phantom_dependency() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        data = json.loads(staged.read_text(encoding="utf-8"))
         graph = data["@graph"]
 
         packages = [e for e in graph if e.get("type") == "software_Package"]
         phantom_pkg = next(p for p in packages if p["name"] == "libfoo-abc123")
-        assert phantom_pkg["comment"].startswith(
-            "Metadata provenance: package: Phantom dependency"
+        assert phantom_pkg["comment"].startswith("Metadata provenance/2: name: ")
+        # Only a vendoring tool's directory gives a bundled-library claim.
+        assert ("Technique: bundled-library" in phantom_pkg["comment"]) is (
+            edge[1] == "dependsOn"
         )
 
         main_package = next(p for p in packages if p["name"] == "testpkg")
-        relationships = [e for e in graph if e.get("type") == "Relationship"]
-        depends_on = [
-            r
-            for r in relationships
-            if r["relationshipType"] == "dependsOn"
-            and r["from"] == main_package["spdxId"]
-            and phantom_pkg["spdxId"] in r["to"]
+        edges = [
+            (e["type"], e["relationshipType"], e.get("scope"))
+            for e in graph
+            if e.get("from") == main_package["spdxId"]
+            and phantom_pkg["spdxId"] in e.get("to", [])
         ]
-        assert len(depends_on) == 1
+        assert edges == [edge]
 
         hook.finalize("standard", build_data, "")
 
@@ -145,8 +163,10 @@ def test_hook_enrichment_produces_dataset_and_annotation() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        data = json.loads(staged.read_text(encoding="utf-8"))
         graph = data["@graph"]
 
         ds_pkgs = [e for e in graph if e.get("type") == "dataset_DatasetPackage"]
@@ -193,8 +213,10 @@ def test_hook_no_enrichment_by_default() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        data = json.loads(staged.read_text(encoding="utf-8"))
         graph = data["@graph"]
 
         assert not [e for e in graph if e.get("type") == "dataset_DatasetPackage"]
@@ -206,8 +228,8 @@ def test_hook_honours_provenance_format_annotation() -> None:
     """The build hook must thread [tool.pitloom.provenance] format/schema
     through to the assembler -- with format = "annotation", the staged SBOM
     carries provenance as Core Annotation elements and the main package's
-    comment is not set from provenance. The ``authors`` entry gives a
-    high-signal (inferred copyright) field under the default minimal detail --
+    comment is not set from provenance. The ``LICENSE`` notice gives a
+    high-signal (copyright found) field under the default minimal detail --
     trivial name/version reads from the build backend are dropped."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -230,12 +252,15 @@ format = "annotation"
 """,
         )
 
+        (tmp_path / "LICENSE").write_text("Copyright (c) 2024 Jane Doe\n")
         hook = make_hook(tmp, {})
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        data = json.loads(staged.read_text(encoding="utf-8"))
         graph = data["@graph"]
 
         main_package = next(
@@ -252,8 +277,8 @@ format = "annotation"
         assert len(main_annotations) == 1
         assert main_annotations[0]["contentType"] == "application/json"
         statement = json.loads(main_annotations[0]["statement"])
-        # Minimal keeps the inferred copyright, drops trivial name/version.
-        assert set(statement["fields"]) == {"copyright_text"}
+        # Minimal keeps the copyright found (a method), drops name/version.
+        assert set(statement_entries(statement)) == {"copyright_text"}
 
         hook.finalize("standard", build_data, "")
 
@@ -281,12 +306,14 @@ def test_hook_uses_hatchling_resolved_dynamic_version() -> None:
     build_data: dict[str, Any] = {}
     hook.initialize("standard", build_data)
 
-    assert hook._sbom_staging_path is not None
-    data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+    staged = staged_sbom(build_data)
+
+    assert staged is not None
+    data = json.loads(staged.read_text(encoding="utf-8"))
     graph = data["@graph"]
     packages = [e for e in graph if e.get("type") == "software_Package"]
     # metadata_from_hatchling() uses core.raw_name, so the package name is
-    # "sampleproject_hatchling_dynver" -- the un-normalized spelling written
+    # "sampleproject_hatchling_dynver" -- the un-normalised spelling written
     # in pyproject.toml's [project] name -- while the PURL is still
     # PEP-503-canonicalized (build_pypi_purl -> canonicalize_name()).
     (main_pkg,) = [
@@ -310,7 +337,7 @@ def test_hook_skips_non_wheel_target() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is None
+        assert staged_sbom(build_data) is None
         assert hook._staging_dir is None
         assert "sbom_files" not in build_data
 
@@ -325,11 +352,11 @@ def test_hook_initialize_raises_for_old_hatchling() -> None:
         build_data: dict[str, Any] = {}
         with (
             patch("pitloom.plugins.hatch._pkg_version", return_value="1.27.0"),
-            pytest.raises(RuntimeError, match="too old for PEP 770 SBOM embedding"),
+            pytest.raises(ValueError, match="1.27.0 cannot embed an SBOM"),
         ):
             hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is None
+        assert staged_sbom(build_data) is None
         assert hook._staging_dir is None
 
 
@@ -345,7 +372,7 @@ def test_hook_skips_hatchling_check_for_non_wheel_target() -> None:
         with patch("pitloom.plugins.hatch._pkg_version", return_value="1.27.0"):
             hook.initialize("standard", build_data)  # must not raise
 
-        assert hook._sbom_staging_path is None
+        assert staged_sbom(build_data) is None
 
 
 def test_hook_invalid_config_raises_before_io() -> None:
@@ -354,11 +381,14 @@ def test_hook_invalid_config_raises_before_io() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         hook = make_hook(tmp, {"enabled": "yes"})
         build_data: dict[str, Any] = {}
-        with pytest.raises(ValueError, match="'enabled' must be a boolean"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[tool.hatch.build.hooks.pitloom\] enabled: must be true or false",
+        ):
             hook.initialize("standard", build_data)
 
         assert hook._staging_dir is None
-        assert hook._sbom_staging_path is None
+        assert staged_sbom(build_data) is None
 
 
 def test_hook_sbom_is_compact_despite_pretty_config() -> None:
@@ -376,8 +406,10 @@ def test_hook_sbom_is_compact_despite_pretty_config() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        raw = hook._sbom_staging_path.read_bytes()
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        raw = staged.read_bytes()
 
         # Must be byte-for-byte identical to RFC 8785 canonical form.
         data = json.loads(raw)

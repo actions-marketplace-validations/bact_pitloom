@@ -10,18 +10,26 @@ cascade (:mod:`pitloom.extract.lock.cascade`).
 
 See also: test_pipfile.py for the sibling extractor this module's
 exact-pin validation is shared with (``single_exact_pin()`` in
-``_common.py``); test_cascade.py for the cascade
+``common.py``); test_cascade.py for the cascade
 mechanism's own tests.
 """
 
+import json
 import logging
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from pitloom.extract.lock.requirements import extract_pinned_requirements_dependencies
+from pitloom.core.lock_origin import LockOrigin, lock_provenance
+from pitloom.extract.lock.requirements import (
+    _join_continuation_lines,
+    extract_pinned_requirements_dependencies,
+)
 from pitloom.extract.project import read_project
+from tests.extract.lock.lock_lines_shared import said, said_once
 
 REAL_WORLD_LOCKS = (
     Path(__file__).parent.parent.parent
@@ -126,8 +134,7 @@ def test_duplicate_name_conflicting_versions_disqualifies_whole_file(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "conflicting versions" in caplog.text
-        assert "requests" in caplog.text
+        said(caplog, "lock-entry-conflict", "FILE=requirements.txt", "PACKAGE=requests")
 
 
 def test_duplicate_name_different_casing_same_version_collapsed() -> None:
@@ -155,7 +162,7 @@ def test_duplicate_name_different_casing_conflicting_versions_disqualifies_whole
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "conflicting versions" in caplog.text
+        said(caplog, "lock-entry-conflict", "FILE=requirements.txt", "PACKAGE=Flask")
 
 
 def test_undecodable_file_returns_none_and_warns(
@@ -169,7 +176,7 @@ def test_undecodable_file_returns_none_and_warns(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "Failed to parse" in caplog.text
+        said(caplog, "file-unreadable/not-utf8", "FILE=requirements.txt")
 
 
 def test_three_way_duplicate_conflicting_versions_disqualifies_whole_file(
@@ -185,7 +192,7 @@ def test_three_way_duplicate_conflicting_versions_disqualifies_whole_file(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "conflicting versions" in caplog.text
+        said(caplog, "lock-entry-conflict", "PACKAGE=requests", "'2.33.0'")
 
 
 def test_utf8_bom_does_not_disqualify_the_file() -> None:
@@ -229,27 +236,6 @@ def test_dangling_continuation_at_end_of_file_still_joined() -> None:
         assert result == ["requests==2.31.0"]
 
 
-def test_hash_annotated_continuation_still_disqualifies_whole_file(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Joining a continuation doesn't make ``--hash=...`` tokens valid
-    PEP 508 syntax -- a pip-compile ``--generate-hashes`` file stays
-    unsupported, now failing for the right reason instead of on the raw
-    backslash."""
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        _write_requirements(
-            tmp_path,
-            "requests==2.31.0 \\\n    --hash=sha256:aaaa\n",
-        )
-
-        with caplog.at_level(logging.WARNING):
-            result = extract_pinned_requirements_dependencies(tmp_path)
-
-        assert result is None
-        assert "malformed requirement line" in caplog.text
-
-
 def test_unpinned_bare_name_disqualifies_whole_file(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -261,7 +247,12 @@ def test_unpinned_bare_name_disqualifies_whole_file(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "isn't pinned to a single exact version" in caplog.text
+        said(
+            caplog,
+            "lock-entry-unsupported",
+            "FILE=requirements.txt",
+            "not one exact version",
+        )
 
 
 @pytest.mark.parametrize(
@@ -278,7 +269,12 @@ def test_ranged_specifier_disqualifies_whole_file(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "isn't pinned to a single exact version" in caplog.text
+        said(
+            caplog,
+            "lock-entry-unsupported",
+            "FILE=requirements.txt",
+            "not one exact version",
+        )
 
 
 def test_prefix_match_specifier_disqualifies_whole_file(
@@ -292,7 +288,12 @@ def test_prefix_match_specifier_disqualifies_whole_file(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "isn't pinned to a single exact version" in caplog.text
+        said(
+            caplog,
+            "lock-entry-unsupported",
+            "FILE=requirements.txt",
+            "not one exact version",
+        )
 
 
 @pytest.mark.parametrize(
@@ -305,11 +306,9 @@ def test_prefix_match_specifier_disqualifies_whole_file(
 def test_url_requirement_disqualifies_whole_file_even_when_tag_shaped(
     url_line: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Regression for the explicit design question: a URL requirement
-    that merely *looks* like it points at a tagged release must not be
-    treated as an exact version pin -- PEP 508 direct references carry
-    no normalized version at all, and nothing guarantees a tag/filename
-    round-trips to a real PEP 440 version. See the module docstring."""
+    """A URL requirement that merely *looks* like a tagged release is not an
+    exact version pin: PEP 508 direct references carry no normalised version.
+    See the module docstring."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         _write_requirements(tmp_path, f"idna==3.7\n{url_line}\n")
@@ -318,7 +317,8 @@ def test_url_requirement_disqualifies_whole_file_even_when_tag_shaped(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "direct URL reference" in caplog.text
+        said(caplog, "lock-entry-unsupported", "LINE=2", "name is a direct reference")
+        assert "https://" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -336,7 +336,7 @@ def test_option_line_disqualifies_whole_file(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "isn't fully pinned" in caplog.text
+        said(caplog, "lock-entry-unsupported", "LINE=2", "pip option")
 
 
 @pytest.mark.parametrize(
@@ -363,7 +363,7 @@ def test_option_line_with_credentials_redacts_line_in_log(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "--extra-index-url" in caplog.text
+        said(caplog, "lock-entry-unsupported", "pip option '--extra-index-url'")
         assert "secret_token" not in caplog.text
         assert "user" not in caplog.text
 
@@ -384,7 +384,7 @@ def test_malformed_url_with_credentials_redacts_credentials_in_log(
 
         assert result is None
         assert "secret_pass" not in caplog.text
-        assert "://***:***@" in caplog.text
+        said(caplog, "lock-entry-unsupported", "LINE=1", "a URL or path")
 
 
 def test_arbitrary_equality_operator_preserved_in_requirements(tmp_path: Path) -> None:
@@ -393,13 +393,12 @@ def test_arbitrary_equality_operator_preserved_in_requirements(tmp_path: Path) -
     assert result == ["custom-pkg===2021.01.01-legacy"]
 
 
-def test_bare_url_and_legacy_vcs_syntax_disqualify_as_malformed(
+def test_bare_url_and_legacy_vcs_syntax_is_unsupported(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A bare URL (no ``name @`` prefix) or legacy ``git+...#egg=name``
-    syntax isn't valid PEP 508 -- ``packaging.requirements.Requirement``
-    itself rejects both, which this extractor treats the same as any
-    other malformed line: disqualifying, not silently skipped."""
+    syntax is what pip accepts and no pin: disqualifying, and not called
+    malformed."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         _write_requirements(
@@ -411,7 +410,7 @@ def test_bare_url_and_legacy_vcs_syntax_disqualify_as_malformed(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "malformed requirement line" in caplog.text
+        said(caplog, "lock-entry-unsupported", "LINE=2", "a URL or path")
 
 
 def test_malformed_requirement_line_disqualifies_whole_file(
@@ -425,7 +424,7 @@ def test_malformed_requirement_line_disqualifies_whole_file(
             result = extract_pinned_requirements_dependencies(tmp_path)
 
         assert result is None
-        assert "malformed requirement line" in caplog.text
+        said(caplog, "lock-entry-malformed", "LINE=2", "not a PEP 508 requirement")
 
 
 def test_first_disqualifying_line_named_in_warning(
@@ -438,32 +437,18 @@ def test_first_disqualifying_line_named_in_warning(
         with caplog.at_level(logging.WARNING):
             extract_pinned_requirements_dependencies(tmp_path)
 
-        assert ":2:" in caplog.text
+        said_once(
+            caplog, "lock-entry-unsupported", "FILE=requirements.txt LINE=2", "requests"
+        )
         assert "urllib3" not in caplog.text
-
-
-def test_unreadable_file_returns_none_and_warns(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        req_dir = tmp_path / "requirements.txt"
-        req_dir.mkdir()  # a directory named requirements.txt: read_text() fails
-
-        with caplog.at_level(logging.WARNING):
-            result = extract_pinned_requirements_dependencies(tmp_path)
-
-        assert result is None
-        assert "Failed to parse" in caplog.text
 
 
 # --- read_project() cascade integration -------------------------------
 
 
 def test_read_project_populates_locked_dependencies_from_setup_py_only() -> None:
-    """Regression: pinned requirements.txt, like Pipfile.lock, predates
-    PEP 621 almost entirely -- the cascade must reach it via
-    read_project()'s setup.py-only dispatch path too."""
+    """Pinned requirements.txt, like Pipfile.lock, pairs with a bare setup.py:
+    the cascade reaches it via read_project()'s setup.py-only dispatch path."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         (tmp_path / "setup.py").write_text(
@@ -475,9 +460,8 @@ def test_read_project_populates_locked_dependencies_from_setup_py_only() -> None
         metadata, _config, _path = read_project(tmp_path)
 
         assert metadata.locked_dependencies == ["requests==2.31.0"]
-        assert metadata.provenance["locked_dependencies"] == (
-            "Source: requirements.txt | Method: pinned_requirements"
-        )
+        origin = LockOrigin("requirements.txt", "pinned_requirements")
+        assert metadata.provenance["locked_dependencies"] == lock_provenance(origin)
 
 
 def test_read_project_pipfile_lock_takes_priority_over_requirements_txt() -> None:
@@ -499,9 +483,8 @@ def test_read_project_pipfile_lock_takes_priority_over_requirements_txt() -> Non
         metadata, _config, _path = read_project(tmp_path)
 
         assert metadata.locked_dependencies == ["httpx==0.27.0"]
-        assert metadata.provenance["locked_dependencies"] == (
-            "Source: Pipfile.lock | Method: resolved_lockfile"
-        )
+        origin = LockOrigin("Pipfile.lock", "resolved_lockfile")
+        assert metadata.provenance["locked_dependencies"] == lock_provenance(origin)
 
 
 # --- real-world fixtures -------------------------------------------------
@@ -520,4 +503,73 @@ def test_real_world_home_assistant_core_rejects_partially_pinned_file(
 
     assert metadata.locked_dependencies == []
     assert "locked_dependencies" not in metadata.provenance
-    assert "option '-c' means this file isn't fully pinned" in caplog.text
+    said(caplog, "lock-entry-unsupported", "FILE=requirements.txt", "pip option '-c'")
+
+
+@pytest.mark.parametrize(
+    ("text", "pins"),
+    [
+        ("# note \\\nrequests==2.0\nidna==3.0\n", ["requests==2.0", "idna==3.0"]),
+        ("  # indented \\\nrequests==2.0\n", ["requests==2.0"]),
+        ("foo==1.\\\n0\n", ["foo==1.0"]),
+        ("foo\\\n==\\\n1.0\nidna==3.0\n", ["foo==1.0", "idna==3.0"]),
+        ("foo==1.0 \\  \n; python_version>'3'\n", ["foo==1.0"]),
+        ("fo\\\no==1.0\n", ["foo==1.0"]),
+        ("foo==1.0 \\\n# comment\nidna==3.0\n", ["foo==1.0", "idna==3.0"]),
+        ("foo==1.0 # trailing \\\nidna==3.0\n", ["foo==1.0"]),
+    ],
+    ids=[
+        "comment-ending-in-backslash",
+        "indented-comment",
+        "no-space-join",
+        "three-line-chain",
+        "space-after-backslash",
+        "name-split",
+        "comment-ends-continuation",
+        "trailing-comment-still-continues",
+    ],
+)
+def test_continuation_follows_pip(text: str, pins: list[str]) -> None:
+    """pip joins pieces with nothing between them and never continues a
+    comment line, so a comment ending in a backslash does not swallow the
+    pin after it. (A trailing comment on a requirement still continues, so
+    the next line is part of the comment, as in pip.)"""
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_requirements(Path(tmp), text)
+        assert extract_pinned_requirements_dependencies(Path(tmp)) == pins
+
+
+_PIP_JOIN_LINES = """
+import json, sys
+try:
+    from pip._internal.req.req_file import join_lines
+except ImportError:
+    sys.exit(3)
+text = sys.stdin.read()
+joined = join_lines(enumerate(text.splitlines(), start=1))
+print(json.dumps([t.strip() for _, t in joined]))
+"""
+
+
+def test_continuation_matches_pips_own_join_lines() -> None:
+    """Drift guard: the logical lines are pip's (its ``join_lines`` is a
+    private helper, so the test skips if it moves)."""
+    text = (
+        "# note \\\nrequests==2.0\nfoo==1.\\\n0\nfo\\\no==1.0\n"
+        "a==1 \\\n# c\nb==2\n  # indented \\\nidna==3.0\nlast==1 \\"
+    )
+    # A subprocess: importing pip makes setuptools' distutils shim replace
+    # distutils, which breaks setuptools for later tests in this process.
+    run = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", _PIP_JOIN_LINES],
+        input=text,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if run.returncode == 3:  # pragma: no cover
+        pytest.skip("pip's join_lines is not importable")
+    assert run.returncode == 0, run.stderr
+    # pylint: disable-next=protected-access
+    ours = [t.strip() for _, t in _join_continuation_lines(text)]
+    assert ours == json.loads(run.stdout)

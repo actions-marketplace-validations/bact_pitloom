@@ -1,6 +1,6 @@
 ---
 Created: 2026-03-24
-Last-Modified: 2026-09-01
+Last-Modified: 2026-12-03
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -14,7 +14,9 @@ wheel file discovery below stays a static-config read (never executes
 `loom wheel`/`embed-wheel`'s build-stage path; [poetry-support.md](poetry-support.md)
 for the sibling Poetry backend's wheel-file discovery, which delegates
 to poetry-core's own builder instead of hand-rolling static-config
-resolution the way this file's setuptools discovery has to.
+resolution the way this file's setuptools discovery has to;
+[setuptools-config-followups.md](../design/setuptools-config-followups.md)
+for open `setup.cfg` directive gaps.
 
 ## Motivation
 
@@ -29,11 +31,14 @@ initial setuptools support added in the `setuptools-support` branch.
 | File | Role |
 | :--- | :--- |
 | `src/pitloom/extract/project/setuptools.py` | Extraction facade and backend detection |
+| `src/pitloom/extract/project/_setuptools_options.py` | `setup.py`/`setup.cfg` options merged as setuptools merges them; builds the `ProjectMetadata` |
+| `src/pitloom/extract/project/_setuptools_conflicts.py` | Records where the two files state different real values |
+| `src/pitloom/extract/project/_field_agreement.py` | When two sources agree on a field, and the one conflict-recording rule (shared with `_installed_reconcile.py`) |
 | `src/pitloom/extract/project/setuptools_cfg.py` | `setup.cfg` metadata and `[tool:pitloom]` parser (split from `setuptools.py`) |
 | `src/pitloom/extract/project/setuptools_py.py` | `setup.py` AST metadata parser (split from `setuptools.py`) |
 | `src/pitloom/extract/project/reader.py` | Shared resolver (`read_project()`) used by both the CLI and `generate_project_sbom()` |
 | `src/pitloom/cli/` | CLI updated to accept projects without `pyproject.toml` (originally in `__main__.py`, since split into `cli/` -- see `cli-test-coverage-roadmap.md`) |
-| `tests/extract/project/test_setuptools_cfg.py`, `test_setuptools_cfg_backend.py`, `test_setuptools_cfg_config.py`, `test_setuptools_py.py`, `test_setuptools_integration.py` | Unit and integration tests (originally `tests/test_setuptools.py`, later split into these modular suites -- see `cli-test-coverage-roadmap.md`) |
+| `tests/extract/project/test_setuptools_cfg.py`, `test_setuptools_cfg_backend.py`, `test_setuptools_cfg_config.py`, `test_setuptools_py.py`, `test_setuptools_integration.py` | Unit and integration tests |
 | `tests/fixtures/projects/sampleproject-setuptools/` | Transitional-layout fixture project |
 | `src/pitloom/core/_models_wheel.py` | Backend-dispatch facade for wheel file discovery (`get_wheel_files()`), shared per-file hashing/header loop |
 | `src/pitloom/core/_models_wheel_setuptools.py` | Setuptools wheel file discovery -- static config only, see below |
@@ -111,7 +116,7 @@ setup(
 )
 ```
 
-**What is silently skipped:**
+**What is skipped (with a `WARNING:` naming the keyword):**
 
 ```python
 setup(
@@ -122,24 +127,141 @@ setup(
 ```
 
 Skipping non-literal values is intentional: it avoids executing untrusted
-code and keeps the extractor predictable.  Affected fields are left `None`
-or empty in `ProjectMetadata`.
+code and keeps the extractor predictable.  A skipped keyword is not an
+option: `setup.cfg`'s value is used.  A `setup.py` without a literal `name=`
+is still read (its other keywords count; name from `setup.cfg`).
 
-`setup.py` has no Pitloom configuration section; `read_setup_py` always
-returns a default `PitloomConfig()`.
+`read_setup_py_options()` returns the options as
+`SetupOption(value, source, given, declared)`; `given` is setuptools' own
+test (truthiness of the raw value, of the normalised one for `version` and
+`install_requires`) and decides whether a keyword overrides `setup.cfg`.
+A `**` unpacking in `setup()` is not read, with a `WARNING:`.  `setup.py` has no Pitloom configuration section;
+`read_setup_py` always returns a default `PitloomConfig()`.
 
 ### `read_setuptools(project_dir)`
 
-Orchestrates both extractors and merges their results with
-`setup.cfg` taking precedence over `setup.py`.  Returns the `PitloomConfig`
-from `setup.cfg` if available, otherwise a default instance.
+Reads both files' options (`read_setup_cfg_options`,
+`read_setup_py_options`), merges them with `build_setuptools_project()` and
+records conflicts with `record_setuptools_conflicts()`; see
+[Precedence](#precedence).  Returns the `PitloomConfig` from `setup.cfg`
+(read only when `setup.cfg` names the project), else a default instance.
+A nameless `setup.cfg` still contributes its options.  `FileNotFoundError`
+when neither file names the project.  An unparseable `setup.py` beside a
+`setup.cfg` that names the project gives one `WARNING:` and `setup.cfg` is
+read alone.
 
-### `merge_metadata(primary, secondary)`
+## Precedence
 
-Field-by-field merge: for each attribute, the primary value is used when
-non-empty/truthy; otherwise the secondary value fills the gap.  The primary
-`name` is always kept.  Provenance dicts are merged with primary entries
-overriding secondary on key conflicts.
+setuptools applies the `setup()` keywords first, then `setup.cfg`
+(`setuptools/config/setupcfg.py`, `ConfigHandler.__setitem__`): a
+`setup.cfg` option is applied only when the keyword's current value is
+falsy ("Already inhabited. Skipping."). So, per option:
+
+- `author`/`author_email` and `url`/`project_urls` are separate options;
+- a list replaces the other, never joins it;
+- `""`, `[]`, `{}`, `None` defer to `setup.cfg`; `"  "`, `"UNKNOWN"`,
+  `"NONE"` count as given;
+- `version` and `install_requires` are normalised first
+  (`Distribution.__init__`): `version=0` is `"0"`, given;
+  `install_requires=["# x"]` is `[]`, not given;
+- name: `setup.py`'s literal, else `setup.cfg`'s.
+
+Measured with real setuptools 84 builds (`prepare_metadata_for_build_wheel`;
+`Version` 0.0.0 where unset):
+
+| Case | `setup.py` | `setup.cfg` | setuptools METADATA | Pitloom |
+| :--- | :--- | :--- | :--- | :--- |
+| Whitespace string | `description="  "` | `description = From cfg` | `Summary: "  "` | stripped: no value, so `setup.cfg`'s |
+| `None` | `license=None` | `license = MIT` | `License: MIT` | same |
+| Author per field | `author="Py A"` | `author = Cfg A`, `author_email = cfg@x.org` | `Author: Py A`, `Author-email: cfg@x.org` | same |
+| URLs apart | `url="https://py.example"` | `project_urls` Source | `Home-page` and `Project-URL` both | same |
+| Empty name | `name=""` | `name = cfgname` | `Name: cfgname` | same |
+| Empty list | `install_requires=[]` | `install_requires = requests` | `Requires-Dist: requests` | same |
+| `"NONE"` | `license="NONE"` | `license = MIT` | `License: NONE` | same |
+| Placeholder | `license="UNKNOWN"` | `license = MIT` | `License: UNKNOWN` | `MIT` (difference b) |
+| Field vs classifier | `license="MIT"` | classifier BSD | `License: MIT` and the classifier | MIT; the field beats a classifier; conflict recorded |
+| Classifier vs field | classifier MIT | `license = Apache-2.0` | `License: Apache-2.0` and the classifier | Apache-2.0; conflict recorded |
+| Version | `version="2.0"` | `version = 1.0` | `Version: 2.0` | 2.0; `setup.cfg`'s as a conflict |
+| `python_requires` | `""` | `>=3.9` | `Requires-Python: >=3.9` | same |
+| Empty dict | `project_urls={}` | `project_urls` Doc | `Project-URL: Doc` | same |
+| `[DEFAULT]` | none | `[DEFAULT] license = MIT` | `License: MIT` | inherited, same |
+
+Accepted differences from setuptools:
+
+- (a) `setup.py` is read, never run: a non-literal value is ignored with a
+  `WARNING:` and `setup.cfg`'s is used. So is a value Pitloom does not read:
+  a type setuptools rejects (`version=True`, `classifiers='x'`) or converts
+  (`url=1`, `project_urls={'a': 1}`, a nested `install_requires` list). A
+  version number is converted as setuptools does (`version=1.5` ->
+  `"1.5"`), and requirements are read line by line as setuptools reads
+  them (`requirement_lines`: a string split into lines, ` #` comments
+  dropped, `\` continuations joined; a one-line `setup.cfg` value split on
+  `;`); a `setup.cfg` `file:` directive is not (follow-up below).
+- (b) A placeholder licence (`UNKNOWN`/`NOASSERTION`) in `setup()` gives
+  way to the licence classifier kept (`setup.py`'s replace `setup.cfg`'s),
+  else to the `setup.cfg` `license` it overrode
+  (`resolve_setuptools_licence`); `NONE` is a statement. A `setup.cfg`
+  placeholder gives way as in setuptools. `setup(license='UNKNOWN',
+  classifiers=[<no licence>])` keeps `UNKNOWN` over a `setup.cfg` licence
+  classifier, as the wheel does: the classifiers were replaced.
+- (c) A whitespace-only `setup()` string is ignored with a `WARNING:` and
+  `setup.cfg`'s is used: setuptools keeps the blank, which states nothing
+  (and for `name` fails the build).
+- (d) When `setup.py` overrides a different real name (PEP 503), licence,
+  version or `python_requires`, Pitloom keeps `setup.py`'s and records the other as a
+  conflict Annotation (one declared licence, not two), with one `WARNING:
+  <dir>: setup.py and setup.cfg disagree on <field> (setup.py ...,
+  setup.cfg ...) -- keeping <file>'s`, one per field. For the licence a
+  real field beats a classifier in either file, so `setup.cfg`'s `license`
+  can beat a `setup.py` classifier; a `setup()` placeholder gives way to
+  `setup.py`'s own classifier first. Equality is PEP 440 / licence equivalence
+  (`_field_agreement.values_agree`).
+- (e) In-tree installed metadata (`.egg-info`/`.dist-info`) disagreeing
+  too adds to the conflict record instead of replacing it
+  (`_installed_reconcile.py`).
+
+Only directory surfaces (`loom project`, `generate <dir>`,
+`generate_project_sbom()`) read the two files; sdist and wheel surfaces read
+the metadata setuptools wrote, so they agree except for (a)-(c).
+
+Rejected:
+
+- Merging at the `ProjectMetadata` level with `merge_project_metadata()`:
+  its name is always the primary's and a falsy value with provenance is
+  authoritative, the opposite of setuptools (`""` defers there).
+- Joining lists (`keywords`, `install_requires`): setuptools replaces.
+- Executing `setup.py` for exact values: out of scope (untrusted code).
+
+## Out-of-scope follow-ups
+
+- An sdist without `PKG-INFO` ignores `setup.cfg`/`setup.py`.
+- `pyproject.toml` `dynamic` fields supplied by `setup.py`/`setup.cfg`.
+- `[project]` vs `[tool.poetry]` precedence (the other merged pair).
+- Resolving module constants for `setup(name=NAME)`.
+- First-match `setup()` call: an earlier `logger.setup()` wins.
+- `setup(license_expression=...)` (setuptools' current spelling, written as
+  `License-Expression`) is not read from `setup.py`.
+- `setup.cfg` `install_requires = file: requirements.txt`: setuptools
+  reads the file, Pitloom keeps the text.
+- A `setup()` string's trailing whitespace: setuptools keeps it in
+  `Summary`, Pitloom strips both ends.
+- `keywords = a b`: setuptools keeps one string, Pitloom splits on
+  whitespace and commas.
+- `[tool:pitloom]` is ignored when only `setup.py` names the project.
+- `apply_in_package_license` treats a weak licence as stated.
+- A real-world sdist parity test (directory vs sdist vs wheel).
+- A non-empty value only inherited from `setup.cfg` `[DEFAULT]` has no
+  provenance for the presence-gated fields (`install_requires`,
+  `keywords`, `python_requires`, authors, urls); gate on "declared or
+  value".
+- `setup.cfg` spellings setuptools accepts and Pitloom ignores: dashed
+  keys (`author-email`, `home-page`, `python-requires`,
+  `install-requires`, `long-description`), the aliases `home_page` and
+  `classifier`, and setuptools' first-wins order of `summary` and
+  `description`.
+- A project can carry two `field: "license"` conflict Annotations: the
+  `setup.py`/`setup.cfg` one and the declared-vs-detected one; each is a
+  separate disagreement, told apart by its candidates' sources.
 
 ## Wheel file discovery (`_models_wheel_setuptools.discover()`)
 
@@ -171,7 +293,7 @@ target project directory (`_chdir`, run under `_models_wheel.py`'s
 `_DiscoveryLock` in exclusive write mode -- a multi-reader/single-writer
 lock, not a plain `threading.Lock`, so this setuptools call is kept from
 overlapping any other backend's concurrent `discover()` call, including
-Hatchling's, without needlessly serializing two Hatchling-only calls
+Hatchling's, without needlessly serialising two Hatchling-only calls
 against each other): `[tool.setuptools.dynamic]`/`attr:`
 resolution can import the target project's own modules, and running
 that import from the wrong cwd risks resolving it against an
@@ -188,7 +310,9 @@ real `egg_info` command invocation -- redirected via the command's own
 `egg_base` option to a `tempfile.TemporaryDirectory()` so the project
 directory is never mutated by what is meant to be a read-only
 discovery pass (verified by a regression test asserting no `.egg-info`
-artifact is left behind).
+artefact is left behind). What the manifest step writes on stderr
+(`warning: no files found matching ...`) is relayed as `DEBUG:` lines, an
+`error:` line as a `WARNING:` (`core/_models_wheel_setuptools_relay.py`).
 
 **No static config at all** -- a `pyproject.toml` with only
 `[build-system]` (no `[project]`, no `[tool.setuptools]`) and no
@@ -217,28 +341,29 @@ into the distribution path); now correctly reports `mypkg/__init__.py`.
 
 Multiple metadata sources may coexist in a single project (common during
 migration to pyproject.toml).  Resolution happens in `read_project()` in
-`src/pitloom/extract/project.py`, the single entry point used by both the
+`src/pitloom/extract/project/reader.py`, the single entry point used by both the
 CLI and `generate_project_sbom()`'s default parsing path:
 
-1. If `pyproject.toml` exists at all (existence check only -- regardless of
-   whether it has a `[project]` section), it is the sole metadata source,
-   via `read_pyproject()`. `setup.cfg`/`setup.py` are not consulted, even if
-   present -- there is no cross-source field merge at this level.
+1. If `pyproject.toml` exists, `read_pyproject()` reads it. `setup.cfg`/
+   `setup.py` are not consulted, unless the result has no `name` (no usable
+   `[project]` table and no `[tool.poetry]` fallback, e.g. a `[build-system]`-only
+   file) and `setup.cfg` or `setup.py` exists: then `read_setuptools()`'s
+   metadata is primary, with a `WARNING:` naming the fallback. The
+   pyproject-side `locked_dependencies` and provenance carry over when the
+   setuptools side has none (`merge_project_metadata()`).
 2. Otherwise, if `setup.cfg` and/or `setup.py` exist, `read_setuptools()` is
-   used as the sole source (this is where `merge_metadata` applies -- see
-   below -- but only between `setup.cfg` and `setup.py`, not `pyproject.toml`).
+   used as the sole source (the merge of [Precedence](#precedence) applies
+   only between `setup.cfg` and `setup.py`).
 3. If none of the three files exist, `FileNotFoundError` is raised.
 
 **Why pyproject.toml wins:** PEP 517 and PEP 621 designate `[project]` in
 `pyproject.toml` as the canonical metadata location.  Setuptools itself gives
 `pyproject.toml` precedence over `setup.cfg` when both are present.
 
-**Known limitation:** a transitional project with `[build-system]`-only
-`pyproject.toml` plus real metadata in `setup.cfg` (see the fixture project
-below) does not currently get its `setup.cfg` metadata merged in -- step 1
-above takes `pyproject.toml`'s (mostly empty) metadata as-is. Field-level
-merging across `pyproject.toml` and `setup.cfg` is a possible future
-enhancement, not yet implemented.
+**Known limitation:** a `pyproject.toml` that has a `name` but leaves other
+fields to `setup.cfg` does not get those fields merged in. Field-level merging
+across `pyproject.toml` and `setup.cfg` is not implemented; the fallback above
+applies only when `pyproject.toml` gives no name.
 
 ## Provenance tracking
 
@@ -252,9 +377,23 @@ version      -> "Source: src/mypkg/__init__.py | Method: attr_directive"
 authors      -> "Source: setup.py | Field: setup(author=...)"
 ```
 
-When fields are filled by `merge_metadata`, the higher-priority provenance
-entry wins; the lower-priority entry is preserved only where the higher
-source had no value.
+Provenance follows the option that won: a `setup.cfg` value used because the
+`setup()` keyword was empty carries `setup.cfg`'s label; an overridden real
+value is kept as a conflict candidate. A field built from two options from
+different files (`author` from `setup.py`, `author_email` from `setup.cfg`;
+`url` and `project_urls`) names both, `setup.py` first, comma-separated in
+one string (`_joint_source`):
+
+```text
+authors -> "Source: setup.py, setup.cfg | Field: setup(author=...), metadata.author/author_email"
+```
+
+Rejected: brackets (`Source: [setup.py, setup.cfg]` reads as a JSON array
+but is a string), a JSON list for `source` (changes the `pitloom/1` field
+type for every reader), per-part keys (`author_email`, `project_urls`: keys
+no other producer writes), a `Method:` marker (says merged, not from where).
+Every name in the source is a manifest, so `minimal` detail still hides it
+(`_is_high_signal`).
 
 ## Fixture project
 
@@ -280,27 +419,26 @@ in `setup.cfg`.
 
 | Limitation | Notes |
 | :--- | :--- |
-| Dynamic `setup.py` values | Variables, function calls, `f`-strings are skipped; affected fields are `None`. |
-| `attr:` with complex paths | Only `module.ATTR` (two-part) is resolved; deeper paths (e.g., `pkg.sub.module.ATTR`) fall back to `None`. |
-| Multiple authors in `setup.cfg` | `author` / `author_email` yield at most one entry; setuptools supports comma-separated lists but pitloom does not yet parse them. |
-| Optional / extras dependencies | `[options.extras_require]` is not extracted. |
+| Dynamic `setup.py` values | Variables, function calls, `f`-strings are skipped with a `WARNING:`; `setup.cfg`'s value, else `None`. |
+| Multiple authors in `setup.cfg` | `author_email` is cut on `,`/`;` (one author per address); `author` (names) is cut only next to an address, so `author = Ann, Bob` is one author with an `INFO:`. See [extras-parity.md](extras-parity.md). |
 | Wheel file discovery, no static config | A setuptools project with no `[project]`/`[tool.setuptools]` in `pyproject.toml` and no `setup.cfg` (packages only resolvable via imperative `setup.py`) returns an empty file list -- the facade skips the Hatchling-based heuristic entirely for this case (logged warning), since it's guaranteed to fail Hatchling's own discovery too; same static-only boundary as metadata extraction. |
 | Build-time dynamic metadata | `version` set via Git tags, `importlib.metadata`, or other runtime mechanisms is not resolved statically.  See [working-docs/design/metadata-sources.md](../design/metadata-sources.md) for the planned PEP 517 approach. |
-| Wheel file discovery, `setup.py` overrides packaging imperatively | A project can look statically resolvable (a `setup.cfg`/zero-config auto-discovery finds *something*) while its real `setup.py` also passes `packages`/`package_data`/etc. imperatively -- silently dropping files (real-world boto3) or including spurious ones (real-world cffi's implicit-namespace-package guess for a non-package `src/c/` dir). Neither is fixable without executing `setup.py` (out of scope), so `discover()` AST-scans `setup.py` for these argument names and logs a `WARNING:` when present, rather than staying silent. See [backend-file-discovery-validation.md](backend-file-discovery-validation.md#findings). |
+| Wheel file discovery, `setup.py` overrides packaging imperatively | A project can look statically resolvable (a `setup.cfg`/zero-config auto-discovery finds *something*) while its real `setup.py` also passes `packages`/`package_data`/etc. imperatively -- silently dropping files (real-world boto3) or including spurious ones (real-world cffi's implicit-namespace-package guess for a non-package `src/c/` dir). Neither is fixable without executing `setup.py` (out of scope), so `discover()` AST-scans `setup.py` for these argument names and logs a `WARNING:` when present, rather than staying silent. See [backend-file-discovery-validation-setuptools.md](backend-file-discovery-validation-setuptools.md#findings). |
 
 ## Real-world validation
 
 `discover()` is checked against real PyPI packages, not just the
 synthetic fixtures under `tests/fixtures/projects/` -- method, the
 current 10-package results, and findings now live in
-[backend-file-discovery-validation.md](backend-file-discovery-validation.md)
+[backend-file-discovery-validation-setuptools.md](backend-file-discovery-validation-setuptools.md)
 (shared with the Hatchling backend's own validation).
 
 ## Planned enhancements
 
-- **`attr:` with deep module paths** (e.g., `pkg.sub.module.ATTR`).
-- **Multiple authors** from comma-separated `setup.cfg` `author` fields.
-- **`[options.extras_require]`** extraction.
 - **PEP 517 `prepare_metadata_for_build_wheel`** as an opt-in higher-priority
-  source for dynamic metadata.  See
+  source for dynamic metadata (not built).  See
   [working-docs/design/metadata-sources.md](../design/metadata-sources.md).
+
+`attr:` with deep module paths (`pkg.sub.module.ATTR`) and
+`[options.extras_require]` are built (`_setup_cfg_directives.py`,
+`_setuptools_options.py`).

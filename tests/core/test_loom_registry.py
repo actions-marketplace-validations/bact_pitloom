@@ -8,31 +8,29 @@
 See also:
 - :mod:`tests.core.test_loom` for loom.run() basics and dataset lineage.
 - :mod:`tests.core.test_loom_creators` for creators and tools handling.
+
+See also: test_loom_registry_set_model.py (repeated set_model calls).
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from pitloom import loom
-from pitloom.ids import EntityEntry, FileEntry, IdRegistry
+from pitloom.id_registry import DATASET_PACKAGE_TYPE, FILE_TYPE
+from tests.core._loom_registry_shared import (
+    _EXISTING_FILE,
+    _sha256_of,
+)
+from tests.hash_helpers import file_hashes_json
+from tests.registry_helpers import make_registry
 
 from .conftest import _relationships
-
-# An existing on-disk file, stable across the test run, used as a stand-in
-# "dataset" so add_dataset()'s "name is an existing file" branch engages.
-_EXISTING_FILE = "pyproject.toml"
-
-
-def _sha256_of(path: str) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def test_loom_dataset_gets_verified_using_hash_when_file_exists() -> None:
@@ -46,9 +44,9 @@ def test_loom_dataset_gets_verified_using_hash_when_file_exists() -> None:
         graph = json.loads(output_file.read_text())["@graph"]
         datasets = [e for e in graph if e["type"] == "dataset_DatasetPackage"]
         (ds,) = [d for d in datasets if d["name"] == _EXISTING_FILE]
-        (hash_obj,) = ds["verifiedUsing"]
-        assert hash_obj["algorithm"] == "sha256"
-        assert hash_obj["hashValue"] == _sha256_of(_EXISTING_FILE)
+        assert ds["verifiedUsing"] == file_hashes_json(
+            Path(_EXISTING_FILE).read_bytes()
+        )
 
 
 def test_loom_dataset_without_existing_file_has_no_hash() -> None:
@@ -65,25 +63,27 @@ def test_loom_dataset_without_existing_file_has_no_hash() -> None:
 
 
 def test_loom_registry_id_reuse_for_dataset_and_model() -> None:
-    """A dataset/model already registered gets the registry's spdxId."""
+    """A dataset, its file and the model already registered get the
+    registry's spdxIds, each under its own type."""
     namespace = "https://spdx.org/spdxdocs/test-proj-fixed"
-    registry = IdRegistry(
+    registry = make_registry(
+        {
+            (FILE_TYPE, _EXISTING_FILE): (
+                f"{namespace}#File-1",
+                _sha256_of(_EXISTING_FILE),
+            ),
+            (DATASET_PACKAGE_TYPE, _EXISTING_FILE): (
+                f"{namespace}#DatasetPackage-1",
+                None,
+            ),
+            ("ai_AIPackage", "registered-model"): (f"{namespace}#AIPackage-1", None),
+        },
         namespace=namespace,
-        files={
-            _EXISTING_FILE: FileEntry(
-                spdx_id=f"{namespace}#File-1", sha256=_sha256_of(_EXISTING_FILE)
-            )
-        },
-        entities={
-            "registered-model": EntityEntry(
-                type="ai_AIPackage", spdx_id=f"{namespace}#AIPackage-1"
-            )
-        },
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
         output_file = Path(tmpdir) / "frag.json"
-        with loom.run(output_file, registry=registry):
+        with loom.run(output_file, id_registry=registry):
             loom.set_model("registered-model")
             loom.add_dataset(_EXISTING_FILE)
 
@@ -91,7 +91,13 @@ def test_loom_registry_id_reuse_for_dataset_and_model() -> None:
         (model,) = [e for e in graph if e["type"] == "ai_AIPackage"]
         assert model["spdxId"] == f"{namespace}#AIPackage-1"
         (ds,) = [e for e in graph if e["type"] == "dataset_DatasetPackage"]
-        assert ds["spdxId"] == f"{namespace}#File-1"
+        assert ds["spdxId"] == f"{namespace}#DatasetPackage-1"
+        (data_file,) = [
+            e
+            for e in graph
+            if e["type"] == "software_File" and e["name"] == _EXISTING_FILE
+        ]
+        assert data_file["spdxId"] == f"{namespace}#File-1"
 
 
 def test_loom_registry_hash_mismatch_warns_and_mints_new_id(
@@ -99,26 +105,22 @@ def test_loom_registry_hash_mismatch_warns_and_mints_new_id(
 ) -> None:
     """A registry entry with non-matching recorded hash is treated as unregistered."""
     namespace = "https://spdx.org/spdxdocs/test-proj-fixed"
-    registry = IdRegistry(
+    registry = make_registry(
+        {(FILE_TYPE, _EXISTING_FILE): (f"{namespace}#File-1", "0" * 64)},  # wrong
         namespace=namespace,
-        files={
-            _EXISTING_FILE: FileEntry(
-                spdx_id=f"{namespace}#File-1",
-                sha256="0" * 64,  # deliberately wrong
-            )
-        },
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
         output_file = Path(tmpdir) / "frag.json"
         with caplog.at_level(logging.WARNING, logger="pitloom.loom"):
-            with loom.run(output_file, registry=registry):
+            with loom.run(output_file, id_registry=registry):
                 loom.set_model("test-model")
                 loom.add_dataset(_EXISTING_FILE)
 
         graph = json.loads(output_file.read_text())["@graph"]
-        (ds,) = [e for e in graph if e["type"] == "dataset_DatasetPackage"]
-        assert ds["spdxId"] != f"{namespace}#File-1"
+        files = [e for e in graph if e.get("name") == _EXISTING_FILE]
+        assert {e["type"] for e in files} == {"software_File", "dataset_DatasetPackage"}
+        assert f"{namespace}#File-1" not in {e["spdxId"] for e in files}
         assert any("no longer matches" in r.message for r in caplog.records)
 
 
@@ -218,20 +220,3 @@ def test_loom_output_dataset_only_run_gets_generates_edge_to_outputs() -> None:
         rels = _relationships(graph)
         (generates,) = [r for r in rels if r.get("relationshipType") == "generates"]
         assert generates["to"] == [ds["spdxId"]]
-
-
-def test_loom_repl_caller_gets_no_script_file() -> None:
-    """When caller cannot be resolved to a script file, no script File is emitted."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        output_file = Path(tmpdir) / "frag.json"
-        with patch(
-            "pitloom._loom_active_run._get_caller_script_path", return_value=None
-        ):
-            with loom.run(output_file):
-                loom.set_model("test-model")
-                loom.add_dataset(_EXISTING_FILE)
-
-        graph = json.loads(output_file.read_text())["@graph"]
-        assert not [e for e in graph if e["type"] == "software_File"]
-        rels = _relationships(graph)
-        assert not [r for r in rels if r.get("relationshipType") == "generates"]

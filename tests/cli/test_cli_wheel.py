@@ -16,9 +16,14 @@ import pytest
 import rfc8785
 
 from pitloom import __main__
+from pitloom.__about__ import __version__
 from pitloom.cli.commands import wheel as mod_wheel
-from pitloom.ids import IdRegistry
+from pitloom.cli.commands._embed_wheel_batch import report_embed_result
+from pitloom.core.project import ProjectMetadata
+from pitloom.id_registry import IdRegistry
+from pitloom.logging_config import configure_logging
 from tests.assemble.conftest import _make_dummy_wheel
+from tests.kv_helpers import info_kv, kv_stdout, sbom_output_path
 from tests.warning_helpers import count_naming, stderr_warnings
 
 FIXTURE_DIR = Path(__file__).parent.parent / "fixtures"
@@ -37,73 +42,23 @@ def _make_wheel(tmp_path: Path, name: str, version: str) -> Path:
     return wheel_path
 
 
-def test_analyze_wheel_dispatches_to_wheel_path(
+def test_wheel_command_dispatches_with_its_options(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """`loom wheel foo.whl` must dispatch to generate_wheel_sbom(),
-    not the AI-model or Hugging Face paths."""
+    """`loom wheel foo.whl` dispatches to generate_wheel_sbom(), not the
+    AI-model or Hugging Face paths, and forwards
+    --max-source-metadata-bytes like every generate-family command."""
     monkeypatch.chdir(tmp_path)
     wheel_path = _make_wheel(tmp_path, "pkg", "1.0.0")
     captured: dict[str, object] = {}
 
-    def _fake_generate_analyzed_sbom(
-        wheel_path_arg: Path,
-        output_path: object = None,
-        creation_metadata: object = None,
-        pretty: bool = False,
-        describe_relationship: bool = False,
-        registry: object = None,
-        offline: bool = False,
-        provenance: object = None,
-        **kwargs: object,
-    ) -> str:
-        _ = (creation_metadata, pretty, describe_relationship, registry, offline)
-        captured["wheel_path"] = wheel_path_arg
-        captured["output_path"] = output_path
-        return "{}"
+    def _fake_generate(
+        wheel_path_arg: Path, **kwargs: object
+    ) -> tuple[str, ProjectMetadata]:
+        captured.update(kwargs, wheel_path=wheel_path_arg)
+        return "{}", ProjectMetadata(name="pkg")
 
-    monkeypatch.setattr(mod_wheel, "generate_wheel_sbom", _fake_generate_analyzed_sbom)
-    monkeypatch.setattr(sys, "argv", ["loom", "wheel", str(wheel_path)])
-
-    assert __main__.main() == 0
-    assert captured["wheel_path"] == wheel_path.resolve()
-
-
-def test_wheel_command_wires_max_source_metadata_bytes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """`loom wheel --max-source-metadata-bytes N` must reach
-    generate_wheel_sbom() -- a regression test for a call site that was
-    missed when this flag was added to every other generate-family
-    command."""
-    monkeypatch.chdir(tmp_path)
-    wheel_path = _make_wheel(tmp_path, "pkg", "1.0.0")
-    captured: dict[str, object] = {}
-
-    def _fake_generate_analyzed_sbom(
-        wheel_path_arg: Path,
-        output_path: object = None,
-        creation_metadata: object = None,
-        pretty: bool = False,
-        describe_relationship: bool = False,
-        registry: object = None,
-        offline: bool = False,
-        max_source_metadata_bytes: object = None,
-        **kwargs: object,
-    ) -> str:
-        _ = (
-            wheel_path_arg,
-            output_path,
-            creation_metadata,
-            pretty,
-            describe_relationship,
-            registry,
-            offline,
-        )
-        captured["max_source_metadata_bytes"] = max_source_metadata_bytes
-        return "{}"
-
-    monkeypatch.setattr(mod_wheel, "generate_wheel_sbom", _fake_generate_analyzed_sbom)
+    monkeypatch.setattr(mod_wheel, "generate_wheel_sbom_with_metadata", _fake_generate)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -111,6 +66,7 @@ def test_wheel_command_wires_max_source_metadata_bytes(
     )
 
     assert __main__.main() == 0
+    assert captured["wheel_path"] == wheel_path.resolve()
     assert captured["max_source_metadata_bytes"] == 5000
 
 
@@ -121,41 +77,92 @@ def test_wheel_command_nonexistent_and_verbose(
     monkeypatch.setattr(sys, "argv", ["loom", "wheel", str(tmp_path / "missing.whl")])
     assert __main__.main() == 1
     err = capsys.readouterr().err
-    assert "ERROR: wheel file not found" in err
+    assert "ERROR: loom wheel: wheel file not found" in err
 
     # Verbose mode on valid wheel
     wheel_path = _make_wheel(tmp_path, "pkg_v", "1.0.0")
-    monkeypatch.setattr(mod_wheel, "generate_wheel_sbom", lambda *a, **k: "{}")
+    monkeypatch.setattr(
+        mod_wheel,
+        "generate_wheel_sbom_with_metadata",
+        lambda *a, **k: ("{}", ProjectMetadata(name="pkg_v")),
+    )
     monkeypatch.setattr(sys, "argv", ["loom", "wheel", "-v", str(wheel_path)])
     assert __main__.main() == 0
-    out = capsys.readouterr().out
-    assert "Pitloom version" in out
-    assert "Wheel file" in out
+    captured = capsys.readouterr()
+    verbose = info_kv(captured.err)
+    assert verbose["PITLOOM_VERSION"] == __version__
+    assert verbose["WHEEL_FILE"] == str(wheel_path)
+    assert sbom_output_path(captured.out) == verbose["OUTPUT_PATH"]
 
 
 def test_report_embed_result(capsys: pytest.CaptureFixture[str]) -> None:
-    """_report_embed_result prints the confirmation to stdout (this
-    command's primary result output) and the two INFO: side-effect lines
-    to stderr, matching every other INFO:/WARNING:/ERROR: line."""
-    from pitloom.cli.commands.embed_wheel import _report_embed_result
-    from pitloom.logging_config import configure_logging
-
-    # The two side-effect lines go through logging (see CLAUDE.md's "CLI
+    """report_embed_result prints one WHEEL=/SBOM= data line to stdout and
+    one coded INFO: line per side effect to stderr (a stale SBOM removed, a
+    signature removed, the entry date floored), matching every other
+    INFO:/WARNING:/ERROR: line."""
+    # The side-effect lines go through logging (see AGENTS.md's "CLI
     # output" section), unlike the confirmation line above them -- calling
     # this function directly, without going through __main__.main(), skips
     # the configure_logging() call that normally wires INFO: up to stderr.
     configure_logging()
 
-    _report_embed_result(
+    report_embed_result(
         "sbom.spdx.json",
         "pkg.whl",
-        ("old_sbom.spdx.json",),
+        ("old_sbom.spdx.json", "pkg-1.0.dist-info/RECORD.jws"),
         timestamp_floored=True,
     )
     captured = capsys.readouterr()
-    assert "embedded sbom.spdx.json into pkg.whl" in captured.out
-    assert "removed stale SBOM old_sbom.spdx.json" in captured.err
-    assert "timestamp was before 1980" in captured.err
+    assert kv_stdout(captured.out) == [{"WHEEL": "pkg.whl", "SBOM": "sbom.spdx.json"}]
+    stale, signature, floored = captured.err.splitlines()
+    assert stale.startswith("INFO: ARCHIVE='pkg.whl' ENTRY='old_sbom.spdx.json': ")
+    assert stale.endswith("; removed [wheel-sbom-conflict/held]")
+    assert signature.startswith(
+        "INFO: ARCHIVE='pkg.whl' ENTRY='pkg-1.0.dist-info/RECORD.jws': "
+    )
+    assert signature.endswith("re-sign the wheel [wheel-unusable/signed]")
+    assert floored.startswith("INFO: ARCHIVE='pkg.whl': SBOM entry dated 1980-01-01")
+    assert floored.endswith("[datetime-not-recordable]")
+
+
+def test_report_embed_result_escapes_control_characters(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging()
+    report_embed_result(
+        "sboms/ev\x1b[31mil\n x.json", "p\x1bkg.whl", ("o\x1bld.json",), True
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out.count("\n") == 1 and "\x1b" not in captured.out
+    assert "\\x1b[31mil" in captured.out
+    lines = captured.err.splitlines()
+    assert len(lines) == 2 and all(
+        line.startswith("INFO: ARCHIVE='p") for line in lines
+    )
+    assert "\x1b" not in captured.err and "\\x1b" in captured.err
+
+
+def test_embed_wheel_prints_one_clean_line_for_a_hostile_metadata_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wheel = tmp_path / "pkg-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as zf:
+        zf.writestr(
+            "pkg-1.0.dist-info/METADATA", "Name: ev\x1b[31mil\n x\nVersion: 1.0\n"
+        )
+        zf.writestr("pkg-1.0.dist-info/RECORD", "")
+    monkeypatch.setattr(sys, "argv", ["loom", "embed-wheel", str(wheel)])
+
+    assert __main__.main() == 0
+
+    out = capsys.readouterr().out
+    assert out.splitlines() == [
+        "WHEEL=pkg-1.0-py3-none-any.whl "
+        "SBOM=pkg-1.0.dist-info/sboms/ev_[31mil__x-1.0.spdx3.json"
+    ]
 
 
 def _embedded(wheel: Path) -> bytes:
@@ -178,8 +185,8 @@ def test_wheel_embed_embeds_the_canonical_sbom_embed_wheel_does(
     registry = tmp_path / "ids.json"
     IdRegistry(namespace="https://example.org/ns", path=registry).save()
     seeded = registry.read_bytes()
-    flags = ["--pretty", "--describe-relationship", "--update-registry"]
-    argv = ["wheel", str(wheel), "--embed", "--registry", str(registry), *flags]
+    flags = ["--pretty", "--describe-relationship", "--update-id-registry"]
+    argv = ["wheel", str(wheel), "--embed", "--id-registry", str(registry), *flags]
     output = tmp_path / "copy.json"
     if with_output:
         argv += ["-o", str(output)]

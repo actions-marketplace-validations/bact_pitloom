@@ -1,6 +1,6 @@
 ---
 Created: 2026-08-11
-Last-Modified: 2026-09-21
+Last-Modified: 2026-12-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -8,10 +8,19 @@ SPDX-License-Identifier: CC0-1.0
 
 # Command line
 
-Use this when you want a one-off SBOM from a terminal, a Makefile target,
-or any shell script. The console script is installed under two names,
-`loom` and `pitloom` -- pick whichever reads better; they run the same
-tool.
+Use this when you want a one-off SBOM from a terminal, a Makefile target, or
+any shell script. The console script is installed as `loom` and `pitloom`;
+they run the same tool.
+
+See also: [Command line flags](cli-flags.md) for the shared flags,
+[SBOM from a Git URL](git-urls.md) for `loom project <url>` and
+`loom model <url>`,
+[SBOM from a PyPI URL](pypi-urls.md) for `loom wheel <url>`,
+`loom project <url>` and `loom generate <url>` on a PyPI project page,
+[Wheel SBOMs and PEP 770 embedding](wheel-sbom.md),
+[SBOM fragments](fragments.md) and [Loom ID registry](id-registry.md), which
+hold the `embed-wheel`, `verify-wheel`, `validate-wheel`, `merge`, `fragment`
+and `id` subcommands.
 
 ## Quick guide
 
@@ -20,549 +29,472 @@ pip install pitloom
 loom project .     # SBOM for the Python project in the current dir
 ```
 
-`loom -h` shows the full option list.
+`loom -h` lists the subcommands; `loom <command> -h` lists its options.
 
 ## Installation
 
 ```bash
 pip install pitloom
-```
-
-Install with AI model metadata extraction support:
-
-```bash
-pip install "pitloom[ai]"
-```
-
-Install with extra content type detection:
-
-```bash
-pip install "pitloom[content-type]"
-```
-
-Install with SPDX 3 schema/SHACL validation support (`loom fragment
-validate`, `loom validate-wheel`):
-
-```bash
-pip install "pitloom[validate]"
+pip install "pitloom[ai]"            # AI model metadata extraction
+pip install "pitloom[content-type]"  # content type detection (magika)
+pip install "pitloom[validate]"      # SPDX 3 schema/SHACL validation (loom fragment validate, loom validate-wheel)
 ```
 
 ## Usage details
 
 ### Generate an SBOM
 
-Generate a **Source SBOM** for a Python project in the current directory:
+Generate a **Source SBOM** for a Python project (default: the current
+directory):
 
 ```bash
 loom project .
 loom project /path/to/project -o sbom.spdx3.json
+loom project https://gitlab.com/group/project   # a Git URL: see below
 ```
 
-> **Limitation:** the per-file inventory (file list and hashes)
-> is backend-aware and accurate for Flit-core, PDM-backend, Poetry,
-> Hatchling, setuptools, and uv_build
-> (uv_build needs the [`--allow-build` flag](allow-build.md)).
-> Other backends (e.g. maturin, scikit-build-core, meson-python)
-> fall back to a heuristic and log a `WARNING:`.
+A target that is the `http` or `https` URL of a Git repository, or of one of its
+web pages (a branch, tag or commit and a folder may be named), is fetched
+shallowly into a temporary directory and read as a project; `loom generate` takes
+the same URL. `loom project` reads only a project: a folder with AI model files
+and no project is refused with a hint to use `loom model <url>` or `loom
+generate <url>` ([below](#generate-an-sbom)). The repository is untrusted: its own `[tool.pitloom]` is ignored
+(`--config FILE` applies) and its own build-time code is not run. `--offline` is an
+error for it. Every redirect or change of the URL is an `INFO:` naming both URLs; a
+redirect from `https` to `http`, or a URL refused or not followed, is a `WARNING:` or `ERROR:`. See
+[SBOM from a Git URL](git-urls.md) for the URL forms, the platforms checked and
+the messages.
+
+> **Limitation:** the per-file inventory (file list and hashes) is
+> backend-aware and accurate for Flit-core, PDM-backend, Poetry, Hatchling,
+> setuptools and uv_build (uv_build needs [`--allow-build`](allow-build.md)).
+> A `pyproject.toml` declaring no `build-backend` is read as setuptools, as
+> PEP 517 build frontends build it.
+> Other backends (maturin, scikit-build-core, meson-python, ...) fall back to
+> a heuristic and log a `WARNING:`.
 
 If a lock file (`pylock.toml`, `uv.lock`, `poetry.lock`, `pdm.lock`,
-`Pipfile.lock`, or a fully pinned `requirements.txt`) is present next
-to `pyproject.toml` (or `setup.py`, for `Pipfile.lock`/`requirements.txt`),
-its resolved transitive dependencies are added to the Source SBOM's
-dependency list too -- see
-[Dependency sources and precedence](dependency-sources.md) for which
-one wins when more than one is present, and what counts as "resolved"
-for each. On by default; pass `--no-use-lockfile` (or set
-`[tool.pitloom] use-lockfile = false`) to fall back to direct dependencies
-and environment introspection only.
+`Pipfile.lock`, or a fully pinned `requirements.txt`) sits next to
+`pyproject.toml` (or `setup.py`, for `Pipfile.lock`/`requirements.txt`), its
+resolved transitive dependencies join the dependency list. This is on by
+default; `--no-use-lockfile` (or `[tool.pitloom] use-lockfile = false`) falls
+back to direct dependencies and environment introspection. See [Dependency
+sources and precedence](dependency-sources.md) for which lock file wins and
+what counts as "resolved".
 
-Generate an **Analyzed SBOM** from a pre-built wheel (extracting bundled
-binaries as phantom dependencies):
+Generate an **Analyzed SBOM** from a built wheel (a bundled native library
+becomes a package, a [phantom dependency](dependency-sources.md) or content):
 
 ```bash
 loom wheel path/to/mypackage-1.0.0-py3-none-any.whl -o sbom.spdx3.json
 ```
 
-### Embed an SBOM into a wheel (PEP 770)
-
-Generate and embed an SPDX 3 SBOM directly into one or more built `.whl`
-files (writing to `.dist-info/sboms/` and updating `.dist-info/RECORD`):
-
-```bash
-loom embed-wheel dist/*.whl --project-dir .
-```
-
-`--project-dir` rescans the source project so the SBOM can carry project
-metadata (dependencies, license, AI models). It is never inferred from
-the current directory -- pass it explicitly, even when the shell is
-already sitting in the project root, since the current directory may not
-be the wheel's own project.
-
-Without `--project-dir` (and without `--sbom`, below), `embed-wheel`
-still embeds a standalone-wheel SBOM built from the wheel's own contents
-alone -- no project directory scan, so no AI-model enrichment and no
-`[tool.pitloom]` beyond an explicit `--config`:
+Or give the URL of a **PyPI project or release page**: Pitloom downloads the
+wheel that fits the running Python and platform, checks its SHA-256 against the
+one PyPI declares, and reads it as a local wheel:
 
 ```bash
-loom embed-wheel dist/mypackage-1.0.0-py3-none-any.whl
+loom wheel https://pypi.org/project/demo/1.0/ -o sbom.spdx3.json    # that release's wheel
+loom project https://pypi.org/project/demo/1.0/                     # that release's sdist
+loom generate https://pypi.org/project/demo/ -o sbom.spdx3.json     # latest release, wheel
+loom wheel https://pypi.org/project/huge/1.0/ --max-download-bytes 2147483648
 ```
 
-With `--project-dir`, the file list and hashes always come from the
-wheel itself, so they're accurate regardless of build backend. What can
-still be affected by the Source SBOM limitation above is `--content-type`
-and `--extract-file-header`, for any backend still on the Hatchling-based
-fallback (see above): that per-file enrichment can silently fail to
-attach to any file (falls back to no content-type/header data for it,
-not a wrong one).
+`loom wheel` and `loom generate` read the wheel (an Analyzed SBOM, which
+depends on where it is built); `loom project` reads the sdist (a Source SBOM).
+No command falls back to the other kind. The file is untrusted: nothing in it
+is run, its own `[tool.pitloom]` is ignored (`--config FILE` applies),
+`--offline` is an error and `--embed` is refused. See [SBOM from a PyPI
+URL](pypi-urls.md).
 
-Or inject an existing pre-generated SBOM into built wheels:
+To embed SBOMs in wheels, check them, or recompute a package hash, see
+[Wheel SBOMs and PEP 770 embedding](wheel-sbom.md).
 
-```bash
-loom embed-wheel dist/*.whl --sbom sbom.spdx3.json
-```
-
-`sbom.spdx3.json`'s declared subject name/version (PEP 503/440-normalised)
-is cross-checked against the target wheel's own `.dist-info/METADATA`
-*before* anything is written: a mismatch is an `ERROR:` that aborts the
-embed (exit 1, nothing written); pass `--allow-mismatch` to downgrade it
-to a `WARNING:` and embed anyway (useful for CI/automation that wants
-best-effort embedding). A Pitloom-generated SBOM (no `--sbom`) is never
-checked -- it's built from the same wheel metadata, so it can't diverge.
-
-`--sbom-basename NAME` overrides the embedded file's basename (default:
-derived from the wheel's own name/version, `<name>-<version>.spdx3.json`).
-`-o`/`--output` names the modified wheel's own output path and is
-rejected with an `ERROR:` when more than one wheel is passed -- ambiguous
-without a per-wheel naming scheme; omit it to modify each wheel in place.
-
-Check a wheel's embedded SBOM is at the correct PEP 770 location
-(`.dist-info/sboms/`), uses its format's recommended extension, and its
-declared subject name/version (PEP 503/440-normalised) match the wheel's
-own `.dist-info/METADATA`:
-
-```bash
-loom verify-wheel dist/*.whl
-loom verify-wheel dist/mypackage-1.0.0-py3-none-any.whl --sbom-filename mypackage-1.0.0.spdx3.json
-loom verify-wheel dist/*.whl --fail-on-mismatch
-```
-
-A missing SBOM is an `ERROR:` (exit 1); a present-but-non-conventional
-extension is a `WARNING:` only -- not fatal, still exit 0. Multiple
-`sboms/` entries need `--sbom-filename` to pick one, else it's an
-`ERROR:`. A name/version mismatch is a `WARNING:` by default (exit 0);
-pass `--fail-on-mismatch` to make it an `ERROR:` (exit 1) instead. When
-the SBOM's subject name/version can't be extracted at all (unsupported
-format, or SPDX3 with an unexpected graph shape), the cross-check is
-skipped with a `WARNING:` naming why, regardless of `--fail-on-mismatch`.
-
-Validate a wheel's embedded SBOM content against its format's schema and
-SHACL rules (currently SPDX3 JSON-LD only, via the same `spdx3-validate`
-library used by [`loom fragment validate`](#validate-fragments) --
-needs `pip install "pitloom[validate]"`):
-
-```bash
-loom validate-wheel dist/*.whl
-```
-
-An embedded file in an unrecognised format prints a `WARNING:` and skips
-validation (exit 0) rather than failing -- unsupported isn't the same as
-invalid. `embed-wheel` itself takes `--verify`/`--validate` as convenience
-flags that run these same checks against the wheel just embedded:
-
-```bash
-loom embed-wheel dist/*.whl --project-dir . --verify --validate
-```
-
-Embedding and the post-embed check are independent steps -- a `--verify`/
-`--validate` failure is reported and affects the exit code, but the
-embed itself isn't rolled back.
-
-Or use `--embed` directly on `loom wheel`:
-
-```bash
-loom wheel dist/mypackage-1.0.0-py3-none-any.whl --embed
-```
-
-It embeds the same kind of SBOM `embed-wheel` does: RFC 8785 canonical
-JSON, no relationship descriptions, no registry update -- so `--pretty`,
-`--describe-relationship` and `--update-registry` warn and have no
-effect, and `-o FILE` writes a copy of exactly what was embedded.
-
-Generate a **Deployed SBOM** reflecting the exact installed environment
-graph:
+Generate a **Deployed SBOM** of the [active environment](metadata-provenance-dependencies.md#a-package-of-an-environment), which an `INFO:` line names (under `uvx` or `pipx`, activate yours first):
 
 ```bash
 loom env -o env.spdx3.json
 ```
 
-Generate an **Analyzed SBOM** for a single AI model file, without a Python
-project directory. Supported local formats: GGUF, ONNX, Safetensors,
-PyTorch (`.pt`/`.pth`), Keras, HDF5, NumPy, fastText -- see [AI model
-formats](ai-model-formats.md) for the full extension/install-extra table:
+Generate an **Analyzed SBOM** for a single AI model file (a Python project
+is not needed, and one beside the file is not read; also a folder that holds
+exactly one model file). Supported formats: GGUF, ONNX, Safetensors, PyTorch
+(`.pt`/`.pth`, PT2 `.pt2`), Keras, HDF5, NumPy, fastText,
+CRFsuite, TensorFlow Lite, Core ML `.mlmodel`; see [AI model formats](ai-model-formats.md) for extensions and
+install extras:
 
 ```bash
 loom model path/to/model.safetensors -o model.spdx3.json
 loom model path/to/model.gguf --pretty
+loom model path/to/models/      # a folder with one model file
+loom model path/to/tiny.mlpackage   # a directory that is a model
 ```
 
-Or pass a Hugging Face Hub URL or model ID directly -- no local file
-required (needs `pip install pitloom[huggingface_hub]`):
+A file is read as a model by its content, not only its suffix (a GGUF file
+named `x.dat` is GGUF, for `loom model` and `loom generate` alike); a folder
+is read non-recursively, by suffix, and holds one model file: several are an
+error (`several AI model files`; name one file) and none is a path that is
+not a model. A folder that is itself a model directory (a Core ML
+`.mlpackage`, a TensorFlow SavedModel) is that model, listed by its files
+and hashes (and an `.mlpackage` read); so is a file of a format Pitloom
+recognises and has no reader for. See [AI model formats](ai-model-formats.md#how-a-file-is-recognised)
+and [formats recognised with no reader](ai-model-formats-unread.md).
+
+A model file, or a folder holding one, in a **Git repository** is read the same
+way from its web address (a `blob`, `raw` or `tree` page, or the repository):
+
+```bash
+loom model https://github.com/owner/repo/blob/main/models/m.keras
+loom generate https://gitlab.com/group/project/-/tree/main/models -o model.spdx3.json
+```
+
+The repository is fetched shallowly into a temporary directory; the SBOM is
+written to `-o` or the current directory, never into it. `--offline` is an
+error. fastText, GGUF, HDF5, ONNX and PyTorch `.pt`/`.pth` files are listed with
+name, format, hash and what the [files beside it](ai-model-formats-companion-files.md)
+state (nothing of them for GGUF), with one `INFO:`: their readers open the file with
+a C/C++ library (fastText, HDF5, ONNX), parse a pickle (PyTorch) or run a loop a
+crafted file can make very slow or very large (GGUF). Keras, Safetensors, NumPy,
+CRFsuite and PT2 files are read in full; TensorFlow Lite and Core ML `.mlmodel`
+files are memory-mapped and their weights are not parsed. Clone the
+repository and run `loom
+model <file>` on a file you trust to read the others. The same formats are
+gated in a project from a Git URL (`loom project <url>`, or `loom generate` on
+a folder with a project): each model file in its build file list is listed by
+the same rule, with one `INFO:` per SBOM; `loom project <dir>` on the clone
+reads them in full. A Git LFS pointer is an error. See [SBOM from a Git URL](git-urls.md#model-files).
+
+A model whose read fails (truncated, a bound exceeded, a missing extra) is
+still written as a format-only entry, with one `WARNING:` and exit 0, as a
+project scan lists it. A file that is not a model (empty, an unknown format, a
+header contradicting the suffix, or a Git LFS pointer, whose `ERROR:` gives
+the `oid`, the stated size and `git lfs pull`), absent or unreadable is an
+`ERROR:` and exit 1. See
+[AI model scan limits](ai-model-scan-limits.md#which-scans-apply-which-limits).
+
+Or pass a Hugging Face Hub URL or model ID, with no local file (needs `pip
+install pitloom[huggingface_hub]`). A huggingface.co or hf.co URL that names
+no model (`https://huggingface.co/a/b--c`) is
+`URL=<url>: not a valid Hugging Face URL or model ID [hf-url-invalid]`, not a
+missing model file, under `loom project` too; white space around a URL or
+ID is ignored. `loom project` given a model says
+`URL=<url>: a Hugging Face model, not a project; use 'loom model' [target-wrong-format]`:
 
 ```bash
 loom model https://huggingface.co/mistralai/Mistral-7B-v0.1
 loom model Qwen/Qwen3-235B-A22B   # bare model ID also works
 ```
 
-Or use the smart unified entrypoint, which auto-detects the target type:
+A bare ID (`owner/name`) is read as one only when no local path of that name
+exists. A model the Hub does not know, or a private one asked for without a
+token, is an `ERROR:` with no SBOM and exit 1 (`input-not-found/hub`; set
+`HF_TOKEN` or run `hf auth login` for a private model), and so is an ID that
+reads as a path (`acme/model.gguf`, or its first part a directory here) when the
+Hub gives no usable answer (offline, a timeout, an error status): give the
+model's URL. Another ID only loses what was not read, with a `WARNING:`. A URL of a one-part id, or a page of one (`https://hf.co/gpt2`,
+`https://hf.co/gpt2/tree/main`), names no owner: the Hub moved such models
+under one, so it is refused before any request (`hf-url-invalid`), as is a Hub
+URL with a `.` or `..` path part. See [Hugging Face Hub
+models](ai-model-formats-hugging-face.md#hugging-face-hub-models).
+
+A Hugging Face **Space**, **dataset** or **kernel** is a Git repository, not a
+model: give its URL to `loom project` ([SBOM from a Git URL](git-urls.md)), or
+to `loom model` to read a model file it holds.
+
+Or let `generate` detect the target type:
 
 ```bash
 loom generate . -o sbom.spdx3.json                           # project directory -> Source SBOM
 loom generate path/to/model.safetensors -o model.spdx3.json  # AI model asset    -> Analyzed SBOM
+loom generate path/to/models/ -o model.spdx3.json            # folder, no project, one model
 loom generate env -o env.spdx3.json                          # installed venv    -> Deployed SBOM
 ```
 
-`-o`/`--output` is required for `generate`: unlike `project`/`wheel`/
-`model`/`env`, which each know their target type and so have an obvious
-default filename, `generate` dispatches across several target types with
-no single natural default -- pass `-o` explicitly, or use the
-target-specific command for its own default.
+`generate` requires `-o`/`--output`: it dispatches across several target
+types with no single natural default filename, unlike `project`/`wheel`/
+`model`/`env`. Pass `-o`, or use the target-specific command; without it,
+`-o/--output is required: a detected target has no default file name; ... [option-missing]`.
+
+#### setuptools projects (`setup.py` and `setup.cfg`)
+
+When a directory has both, Pitloom follows setuptools' own precedence (see
+[`setupcfg.py`](https://github.com/pypa/setuptools/blob/main/setuptools/config/setupcfg.py)):
+a `setup()` keyword is used, and the same `setup.cfg` option only when the
+keyword is empty (`""`, `[]`, `{}`, `None`, an `install_requires` of only
+comments) or absent. It is decided per option (`author` and `author_email`
+apart, `url` and `project_urls` apart), and a list replaces the other, never
+joins it. The name is `setup.py`'s literal, else `setup.cfg`'s. Differences
+from setuptools:
+
+- `setup.py` is read, never run. A keyword that is not a literal
+  (`name=NAME`), is blank (`"  "`) or holds a value Pitloom does not read
+  (`url=1`) is ignored with a `WARNING:`, and `setup.cfg`'s is used.
+- A `setup.cfg` `file:` directive, and `[tool.setuptools.dynamic]`
+  `version = {file = ...}`, read a file only inside the project directory
+  and up to 1 MiB; another file is skipped with a `WARNING:`. Requirements
+  files follow [Dependency sources](dependency-sources.md#extras-and-the-optional-edge).
+- A placeholder licence (`UNKNOWN`, `NOASSERTION`) in `setup()` gives way to
+  the licence classifier kept, else to the `license` of `setup.cfg` it
+  overrode, else to a licence file at the project root; setuptools keeps
+  the placeholder. `NONE` is a statement. A
+  version of `UNKNOWN` in either file states none: the other file's is
+  used, with no conflict record; with neither, no version, and one `INFO:`
+  (once per process)
+  ([`project-version-missing`](message-codes-metadata.md#project-version-missing)).
+- A name of `UNKNOWN` (upper case, surrounding white space ignored) in
+  either file states none: the other file's name is used, with no conflict
+  record and no line; when both state `UNKNOWN`, the package is named
+  `unknown` with no PURL, as for a wheel. An `author` or `author_email` of
+  `UNKNOWN` gives way to the other file's in the same way; when both are
+  `UNKNOWN`, no author is written for that field. See
+  [How Pitloom reads a stated value](stated-values.md).
+- When `setup.py` overrides a different real name, version, licence,
+  description, author, or `Homepage` or `Source` URL of `setup.cfg`, Pitloom
+  keeps `setup.py`'s, records [the conflict](metadata-provenance-project.md#conflicts)
+  and gives one `WARNING:` per difference
+  ([how values are compared](stated-values.md#how-real-values-are-compared)).
+  A licence or `Homepage` can keep `setup.cfg`'s: a `license` field beats a
+  classifier, and a `project_urls` label beats `url`. A different
+  `python_requires` gives no record: the SBOM holds no Python requirement.
+
+Only a directory is read this way; an sdist or wheel is merged already. With
+`detail = "full"`, authors built from both files have a claim per file
+([project metadata](metadata-provenance-project.md#claims)).
 
 ### Enrich an SBOM
 
-Fill AI-model metadata gaps (license, datasets) from a local
-`README.md`/`MODEL_CARD.md`'s YAML frontmatter -- off by default, opt in
-with `--enrich` on `loom model`/`loom project`/`loom generate`, or run it
-standalone to produce a mergeable fragment:
+Fill AI-model metadata gaps (licence, datasets, base model) from a local
+`README.md`/`MODEL_CARD.md`'s YAML frontmatter (read up to 1 MiB: [Size and
+count caps](ai-model-scan-limits-caps.md#size-and-count-caps)). Off by default: opt
+in with `--enrich` on `loom model`/`project`/`generate`, or run it standalone
+to produce a mergeable fragment. The card adds:
+
+- its licence. Where the model file states another, both are declared, with a
+  [conflict record](metadata-provenance-licences.md#a-model-file-and-its-card)
+  and a `WARNING:`
+  [`license-conflict/license-file`](message-codes-licence-conflicts.md#license-conflictlicense-file);
+- its datasets, each with its `trainedOn` link;
+- each base model that the model file does not name (another spelling, a Hub
+  URL and its id, or the model itself is no addition), with its `descendantOf`
+  link and the card's `base_model_relation`. Where the two differ, both stating
+  something, each is linked, with a conflict record and a `WARNING:`
+  [`model-field-conflict/card-base-models`](message-codes-model-fields.md#model-field-conflictcard-base-models).
 
 ```bash
 loom model path/to/model.safetensors --enrich -o model.spdx3.json
 
-# Standalone: writes a fragment, doesn't generate a full SBOM
+# Standalone: writes a fragment, not a full SBOM
 loom enrich path/to/model.safetensors -o model.enrich.spdx3.json
 # When merging into a project-level (not single-model) base SBOM, add:
 loom enrich path/to/model.safetensors --project-dir . -o model.enrich.spdx3.json
 ```
 
-Register the fragment under `[tool.pitloom.fragment]` and re-run
-`loom project`/`loom generate` to merge it in.
+`--provenance-scan` also runs Cisco's Model Provenance Kit on the model's
+weights, to record which known models they match and whether that agrees
+with the declared base model: an opt-in of its own, with or without
+`--enrich`. See [Model Provenance Kit](model-provenance-kit.md).
+
+Register the fragment under `[tool.pitloom.fragment]` and re-run `loom
+project`/`loom generate` to merge it in. A relationship the fragment states
+again (the same `from`, type and `to`) amends the base SBOM's: the comments
+join on one relationship, but not for type `other` ([SBOM
+fragments](fragments.md#merge-fragments)). For an AI agent that reads README
+prose, not just frontmatter, use the `sbom-enrich` skill ([Agent
+Skills](agent-skills.md)).
 
 > **Note:** `--project-dir`'s document identity (and every spdxId in the
-> resulting SBOM) is derived from the resolved file list, so it changes
-> whenever that file list changes for the same project -- e.g. after a
-> Pitloom upgrade that changes file discovery for the project's build
-> backend (see the Source SBOM limitation above). If merging into a
-> base SBOM generated by an older Pitloom version, regenerate that base
-> SBOM first -- otherwise the fragment's element references won't match
-> the base document's ids, and the merge fails outright (see below).
+> resulting SBOM) derives from the resolved file list, so it changes whenever
+> that list changes for the same project, e.g. after a Pitloom upgrade that
+> changes file discovery for the project's build backend (see the Source SBOM
+> limitation above). When merging into a base SBOM from an older Pitloom,
+> regenerate the base first, or the fragment's element references will not
+> match the base's ids and the merge fails outright.
 >
-> The same applies to `--use-lockfile`/`--no-use-lockfile` (see
-> [Generate an SBOM](#generate-an-sbom) above): the document identity
-> also depends on whether the lock-file cascade ran. `loom enrich
-> --project-dir DIR` auto-matches *DIR*'s own `[tool.pitloom] use-lockfile`
-> config when no explicit flag is given, so only pass one here if the
-> base SBOM's own generation used an explicit CLI-flag override that
-> disagreed with that config.
+> The same applies to `--use-lockfile`/`--no-use-lockfile`: the identity also
+> depends on whether the lock-file cascade ran. `loom enrich --project-dir
+> DIR` matches *DIR*'s own `[tool.pitloom] use-lockfile` when no flag is
+> given, so pass one only if the base SBOM was generated with an explicit CLI
+> override that disagreed with that config.
 
-For prose-reading enrichment (an AI agent reading the actual README text,
-not just its frontmatter), see the [Agent Skills](agent-skills.md) page
-instead -- the `sbom-enrich` skill.
+### Merge, validate and list fragments
 
-### Merge fragments
+`loom merge`, `loom fragment validate` and `loom fragment list`: see [SBOM
+fragments](fragments.md).
 
-```bash
-loom merge .spdx3-fragments/ -o combined.spdx3.json
-```
+### Flags of the other subcommands
 
-Exits non-zero (with an `ERROR:` line, after a `WARNING:` naming each
-offending reference) if any element in the merged result references an
-id absent from the merge -- most commonly a fragment merged against a
-stale base SBOM (see the note above). Regenerate the base SBOM and
-re-run the fragment-producing step before merging again.
-
-`merge`, `fragment`, and `ids` each take only their own small flag set,
-not the common options below -- e.g. `--offline`/`-v`/`--registry`/
-`--enrich` don't apply to any of them. `merge`'s own `--pretty` also
-defaults to `True` (pretty-printed), the opposite of every other
-subcommand's compact default.
-
-### Validate fragments
-
-```bash
-loom fragment validate combined.spdx3.json
-loom fragment validate base.spdx3.json fragment.spdx3.json  # + merged-graph check
-```
-
-Checks JSON Schema and SHACL conformance via
-[`spdx3-validate`](https://pypi.org/project/spdx3-validate/)'s library
-API (requires the `validate` extra above). Works on any SPDX 3 JSON
-document, not just Pitloom's own output. Passing more than one path also
-validates the graph formed by merging them, which catches type errors
-across `ExternalMap` references -- pass `--no-merge` to skip that and
-check each document only in isolation. Non-zero exit reports every
-finding to stderr with every line `ERROR:`-tagged -- a SHACL violation's
-Severity/Source Shape/Focus Node breakdown spans several `ERROR:` lines,
-not just one.
-
-### List configured fragments
-
-```bash
-loom fragment list
-loom fragment list --project-dir path/to/project
-```
-
-Reads `[tool.pitloom.fragment]` from that directory's `pyproject.toml`
-(default: cwd) and prints one line per configured fragment:
-
-```text
-PATH=fragments/model.spdx3.json ROLE=ai_model REQUIRED=false EXISTS=true ELEMENTS=42 SHA256=match MODIFIED=2026-09-10T12:00:00+00:00
-```
-
-`ELEMENTS` is the fragment's `@graph` entry count -- `0` for valid JSON
-with no `@graph` key (a real, valid empty fragment), `-` if the file is
-missing, unreadable, or not valid JSON at all; `SHA256` is
-`-`/`unknown`/`match`/`mismatch` depending on whether a `sha256` is
-configured and, if so, whether the file could be checked -- display
-only, not yet enforced before merge.
-A missing or broken fragment logs the same `WARNING:` wording a real
-build would log for it. Exits non-zero only when a `required = true`
-fragment is missing, unreadable, or fails to parse as valid SPDX3
-JSON-LD -- the same conditions that would also fail an actual build
-(see [Merge fragments](#merge-fragments) above); a non-required missing
-fragment or a `SHA256` mismatch is informational only.
+Moved to [Command line flags](cli-flags.md#flags-of-the-other-subcommands).
 
 ### Pin ids across fragments
 
-Fragments are written by independent runs, so the same dataset or model
-would normally get a different `spdxId` in each run. Pin ids ahead of
-time, or reuse ids already present in an SBOM:
+Independent runs give the same dataset or model different `spdxId`s. Pin ids
+ahead of time, or reuse ids from an existing SBOM:
 
 ```bash
-loom ids generate data src --entity model      # pin ids before running
-loom ids import existing-sbom.spdx3.json       # or reuse ids from an SBOM
+loom id generate data src -e models/classifier.onnx -o loom-id-registry.json
+loom id import existing-sbom.spdx3.json -o loom-id-registry.json
 ```
 
-`ids generate [PATH...]` flags: `-o`/`--registry FILE` (registry file to
-update, default `loom-ids.json` under `--project-dir`), `--project-dir
-DIR`, `-e`/`--entity NAME[:TYPE]` (repeatable -- register an explicit
-entity id ahead of a run; `TYPE` defaults to `ai_AIPackage`). `ids import
-SBOM_FILE` takes only `-o`/`--registry FILE`.
+`id import` roots a new registry at `--project-dir` (default: the current
+directory), the directory the SBOM's file names are relative to; run from above
+the project without it, a later run of the project finds no file ids. `id
+generate` also takes `--namespace IRI`, `-e NAME[:TYPE]` (a file, model
+or dataset that exists below `--project-dir` is stored by its path with its
+content hash, else by name; a package is `NAME@VERSION`, one release) and
+`--max-dataset-hash-bytes BYTES` (the most
+bytes read to hash one dataset; default: the project's own
+`max-dataset-hash-bytes`, else 4 GiB), and both
+commands write only a changed registry. The file is JSON (`version: 4`); a
+version 3 or 2 file from an earlier release is an `ERROR:` (exit 1) on every
+command, left as it is: to keep its ids, delete it and run `loom id import`
+on the last SBOM made with it (`loom id generate` alone mints new ids). Format, flags and log lines:
+[Loom ID registry](id-registry.md); keys: [keys and content
+gates](id-registry-keys.md).
 
-`project`/`wheel`/`env` also auto-harvest newly-minted ids back into the
-resolved registry after each run (`--update-registry`/`--no-update-registry`,
-on by default) -- see
-[Loom IDs across fragments](https://github.com/bact/pitloom/blob/main/README.md#loom-ids-across-fragments-pitloom-ids)
-for what's excluded (`ai_AIPackage`, `dataset_DatasetPackage`) and why.
+Full reference, including the `--id-registry` precedence and automatic harvest
+of new ids (`--update-id-registry`): [Loom ID registry](id-registry.md).
 
 ## Useful flags
 
-Available on `project`/`generate`/`model`/`wheel`/`embed-wheel`/`env`
-(not `merge`/`fragment`/`ids`, see above), unless noted otherwise:
-
-- `-o FILE` / `--output FILE` -- explicit output path.
-- `--config FILE` -- read `[tool.pitloom]` from *FILE* instead of the
-  target's own `pyproject.toml`. On a project target (`project`,
-  `generate` on a project directory or sdist, `embed-wheel
-  --project-dir`), it replaces the project's own config outright, not
-  merges with it. On every other target (`wheel`, `env`, `model`,
-  `enrich`, `embed-wheel` without `--project-dir`), it is the *only*
-  config that target can ever get -- none of these read the current
-  directory or the target's own location. A relative path inside *FILE*
-  (`ids-file`, a fragment's `path`) resolves against *FILE*'s own
-  directory. A missing or invalid *FILE* is an `ERROR:`, except under
-  `embed-wheel --sbom`, where it is not read at all and only warns. The
-  replaced project config is not parsed, so `--config` also rescues a
-  project or sdist whose own `[tool.pitloom]` is invalid. See
-  [Where settings come from](configuration.md#where-settings-come-from)
-  for the full precedence table.
-- `--pretty` -- indent the JSON for human reading (default: compact).
-- `--offline` -- forbid network access (PyPI/Hugging Face lookups).
-  Not on `enrich` either.
-- `--use-lockfile` / `--no-use-lockfile` -- only on `project`/`generate` (not
-  `model`/`wheel`/`embed-wheel`/`env`, which never read a lock file) and
-  `enrich` (for `--project-dir` document identity matching, see
-  [Enrich an SBOM](#enrich-an-sbom)). On by default; see
-  [Dependency sources and precedence](dependency-sources.md).
-- `-v` / `--verbose` -- on `project`/`generate` with a project directory
-  or sdist: print the effective options and where each came from (a
-  value from an sdist's own `pyproject.toml` is labelled with the archive
-  member, e.g. `demo-1.0.0.tar.gz:pyproject.toml`).
-  `wheel`/`env`/`model`/`enrich` print only the version, target and
-  output path. `generate` on any other target and `embed-wheel` print
-  nothing more and warn that `-v` has no effect.
-- `--registry FILE` -- Loom ID registry file path, overriding the
-  auto-resolved default -- see [Pin ids across
-  fragments](#pin-ids-across-fragments). A relative path resolves
-  against the current directory on every command.
-- `--describe-relationship` / `--no-describe-relationship` -- include (or
-  suppress) human-readable text on SPDX relationships.
-- `--content-type` / `--no-content-type` -- detect each file's real
-  content type via magika/mimetypes (off by default: real per-file
-  cost). `--content-type-method {auto,magika,extension}` picks the
-  detector: `auto` tries magika and falls back to an extension guess,
-  `magika` errors immediately if the `magika` package isn't installed,
-  `extension` skips magika entirely (stdlib-only).
-
-See [Enrich an SBOM](#enrich-an-sbom) above for `--enrich`/`--no-enrich`,
-and [Building a project to discover its file list](allow-build.md) for
-`--allow-build`/`--no-build-isolation`/`--build-timeout` (only on
-`project`/`generate`/`embed-wheel`).
+The shared flags are listed in [Command line flags](cli-flags.md#useful-flags).
 
 ### Options with no effect
 
-A subcommand's parent parser offers every shared flag above to every
-target, but not every target can act on every one -- e.g. a wheel has no
-source files to scan a header from, and a wheel-embedded SBOM is always
-canonical JSON regardless of `--pretty`. Passing one that doesn't apply
-prints one `WARNING: Options: <target>: <flag> has no effect <reason>`
-and drops it, rather than silently ignoring it:
+A subcommand's parent parser offers every shared flag to every target, but not
+every target can act on every one: a wheel has no source files to scan a
+header from, and a wheel-embedded SBOM is always canonical JSON regardless of
+`--pretty`. A flag that does not apply prints one `WARNING:
+Options: <target>: <flag> has no effect <reason>` and is dropped, never silently ignored:
 
 | Target | Options that warn |
 | --- | --- |
-| project directory | — |
-| sdist archive | `--enrich`, `--extract-file-header`, `--content-type`, `--use-lockfile` |
-| wheel | `--enrich`, `--extract-file-header`, `--content-type`, `--use-lockfile` |
-| wheel --embed | `--pretty`, `--describe-relationship`, `--enrich`, `--extract-file-header`, `--content-type`, `--update-registry` |
-| installed environment | `--enrich`, `--extract-file-header`, `--content-type`, `--use-lockfile` |
-| local model file | `--extract-file-header`, `--content-type`, `--content-type-method`, `--offline`, `--use-lockfile`, `--update-registry` |
-| Hugging Face model | `--enrich`, `--extract-file-header`, `--content-type`, `--content-type-method`, `--use-lockfile`, `--registry`, `--update-registry` |
-| enrich --project-dir | `--describe-relationship`, `--extract-file-header`, `--content-type`, `--content-type-method`, `--max-source-metadata-bytes`, `--update-registry` |
-| enrich without --project-dir | `--describe-relationship`, `--extract-file-header`, `--content-type`, `--content-type-method`, `--max-source-metadata-bytes`, `--use-lockfile`, `--update-registry` |
-| embed-wheel --project-dir | `--pretty`, `--describe-relationship`, `--update-registry` |
-| embed-wheel without --project-dir | `--pretty`, `--describe-relationship`, `--enrich`, `--extract-file-header`, `--content-type`, `--update-registry` |
-| embed-wheel --sbom | `--pretty`, `--describe-relationship`, `--enrich`, `--extract-file-header`, `--content-type`, `--content-type-method`, `--max-source-metadata-bytes`, `--offline`, `--registry`, `--update-registry`, `--creator-*`, `--config`, `--project-dir` |
+| project directory | `--trust-model-files`, `--max-model-extract-bytes`, `--max-download-bytes`, `--project-dir` |
+| remote Git repository | `--provenance-scan`, `--max-model-extract-bytes`, `--project-dir` |
+| sdist archive | `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--trust-model-files`, `--max-model-extract-bytes`, `--max-download-bytes`, `--use-lockfile` |
+| wheel | `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--max-download-bytes`, `--use-lockfile` |
+| wheel --embed | `--pretty`, `--describe-relationship`, `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--max-download-bytes`, `--update-id-registry` |
+| wheel at a PyPI URL | `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--use-lockfile`, `--project-dir` |
+| sdist at a PyPI URL | `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--trust-model-files`, `--max-model-extract-bytes`, `--use-lockfile`, `--project-dir` |
+| installed environment | `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--trust-model-files`, `--max-model-extract-bytes`, `--max-download-bytes`, `--use-lockfile`, `--project-dir` |
+| local model file | `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--trust-model-files`, `--max-model-extract-bytes`, `--max-download-bytes`, `--content-type-detector`, `--license-variant`, `--read-dependency-license-files`, `--offline`, `--use-lockfile`, `--update-id-registry`, `--project-dir` |
+| model file at a Git URL | `--provenance-scan`, `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--max-model-extract-bytes`, `--content-type-detector`, `--license-variant`, `--read-dependency-license-files`, `--use-lockfile`, `--update-id-registry`, `--project-dir` |
+| Hugging Face model | `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--trust-model-files`, `--max-model-extract-bytes`, `--content-type-detector`, `--license-variant`, `--read-dependency-license-files`, `--use-lockfile`, `--id-registry`, `--update-id-registry`, `--project-dir` |
+| enrich --project-dir | `--describe-relationship`, `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--trust-model-files`, `--max-model-extract-bytes`, `--max-download-bytes`, `--content-type-detector`, `--license-variant`, `--read-dependency-license-files`, `--max-source-metadata-bytes`, `--offline`, `--update-id-registry` |
+| enrich without --project-dir | `--describe-relationship`, `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--trust-model-files`, `--max-model-extract-bytes`, `--max-download-bytes`, `--content-type-detector`, `--license-variant`, `--read-dependency-license-files`, `--max-source-metadata-bytes`, `--offline`, `--use-lockfile`, `--update-id-registry` |
+| embed-wheel --project-dir | `--pretty`, `--describe-relationship`, `--trust-model-files`, `--max-model-extract-bytes`, `--max-download-bytes`, `--update-id-registry` |
+| embed-wheel without --project-dir | `--pretty`, `--describe-relationship`, `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--max-download-bytes`, `--update-id-registry` |
+| Hatchling build hook | `--describe-relationship`, `--update-id-registry` |
+| embed-wheel --sbom | `--pretty`, `--describe-relationship`, `--enrich`, `--provenance-scan`, `--extract-file-header`, `--content-type`, `--scan-model-usage`, `--trust-model-files`, `--max-model-extract-bytes`, `--max-download-bytes`, `--content-type-detector`, `--license-variant`, `--read-dependency-license-files`, `--max-source-metadata-bytes`, `--offline`, `--id-registry`, `--update-id-registry`, `--creator-*`, `--config`, `--project-dir` |
 
-Each `--flag` above also covers its `--no-flag` boolean-negation form
-where one exists (e.g. `--no-enrich`, `--no-pretty`); the warning names
-both spellings, e.g. `--enrich/--no-enrich`.
+Each `--flag` also covers its `--no-flag` form where one exists (e.g.
+`--no-enrich`); the warning names both, e.g. `--enrich/--no-enrich`.
 
-`--describe-relationship` warning on `embed-wheel`/`enrich` is a current
-decision, not a permanent one -- it may change in a future release.
-`--use-lockfile` is offered only by `project`, `generate` and `enrich`;
-the rows list it for the targets those commands (or the library's
-`use_lockfile=`) can reach without a lock-file cascade.
-`--allow-build`/`--no-build-isolation`/`--build-timeout` have their own,
-separate no-effect warning -- see [Building a project to discover its
-file list](allow-build.md).
+The `Hatchling build hook` row is not a command: the hook reads
+`[tool.pitloom]`, not flags, so a key set to `true` there is noted with one
+`INFO:` naming the key (`tool.pitloom.describe-relationship`), not a warning.
+`false` agrees with what the hook does and is not noted. Every command whose row
+lists one of those two flags does the same for its key in the configuration it
+reads, unless the flag is given too (that has its own warning). Other keys these
+surfaces cannot act on (`pretty`, and `use-lockfile` in the hook) are not noted.
 
-Every subcommand that writes an SBOM (`project`, `model`, `env`, `wheel`,
-`embed-wheel`) prints `PITLOOM_SBOM_OUTPUT_PATH=<path>` to stdout after
-writing it -- the resolved path, including when a command's own
-default-naming logic picked it rather than an explicit `-o`. Scripts and
-CI can parse this line instead of re-deriving the default-naming logic
-themselves.
+`--offline` on a local model file (`model`, `enrich`) warns only without
+`--provenance-scan` (the only network use there); `model`'s run record has it.
 
-## Building a project to discover its file list (`--allow-build`)
+The `--describe-relationship` warning on `embed-wheel`/`enrich` is a current
+decision, not a permanent one. `--use-lockfile` is offered only by `project`,
+`generate` and `enrich`; the rows list it for the targets those commands (or
+the library's `use_lockfile=`) can reach without a lock-file cascade.
+These warn when what they act on is not there: `--update-id-registry` (an ID
+registry), `embed-wheel --allow-mismatch` (`--sbom`), `id generate
+--max-dataset-hash-bytes` (a dataset given by `-e`). [The build
+flags](allow-build.md) have their own warning.
 
-`--allow-build` (with `--no-build-isolation` and `--build-timeout`) opts
-`project`/`generate`/`embed-wheel` into invoking the target project's own
-PEP 517 build backend to discover its real file list, instead of
-Pitloom's default static read -- a security-relevant, off-by-default
-decision with no `[tool.pitloom]` config-file equivalent. See [Building a
-project to discover its file list](allow-build.md) for the full
-security rationale, the flags, `--build-timeout`'s duration grammar, and
-signal-handling behaviour (Ctrl-C/SIGTERM/SIGHUP/SIGKILL) during a build.
+### Output
+
+Stdout is data only (`--help`/`--version` aside), one `KEY=VALUE` record a
+line; counts, hints and `-v` go to stderr as `INFO:`. A written SBOM prints
+`PITLOOM_SBOM_OUTPUT_PATH=<path>`; embed prints `WHEEL=<w> SBOM=<arcname>`.
+With `-o -` stdout is the SBOM alone (`loom project . -o - | jq .`): no path
+line, and the embed record is an `INFO:` line. Others: `verify-wheel`
+`WHEEL=<w> STATUS=ok|failed`; `validate-wheel` `WHEEL=<w>
+STATUS=valid|skipped|failed`; `fragment validate` `FILE=<f> STATUS=valid`
+(only when every check passed, the merged one included);
+`fragment list` one `PATH=<p> DESCRIBES=...` line per fragment ([SBOM
+fragments](fragments-list.md)); `id`
+`PITLOOM_ID_REGISTRY_PATH=<path>`. A
+value with a non-printable character (tab, NBSP, ZWJ) prints quoted,
+ASCII-escaped. A catalogued stderr line ends in a stable `[code]`: see
+[Messages and codes](messages.md).
+
+### Default output file names
+
+Without `-o`, an SBOM is written to the current directory:
+
+| Command | File name |
+| --- | --- |
+| `project` (also a Git or PyPI URL) | `<name>-<version>.spdx3.json`; `<name>.spdx3.json` when the project has no version; `sbom.spdx3.json` when it has no name or version, or the result is not a safe file name (`con`). A character no file name may hold (a path separator, `:`, `"<>\|?*`, a control character, whitespace) becomes `_`. `[tool.pitloom] sbom-basename` replaces the base name. |
+| `wheel` (also a PyPI URL) | `<wheel file name>.spdx3.json`, e.g. `demo-1.0-py3-none-any.whl.spdx3.json`; with `--embed`, no file unless `-o` is given |
+| `model` | `<model file name>.spdx3.json`; for a Hugging Face model, the last segment of its ID plus `.spdx3.json` |
+| `enrich` | `<model file name>.enrich.spdx3.json` |
+| `env` | `deployed-environment.spdx3.json` |
+| `merge` | `merged.spdx3.json` |
+| `generate` | none: `-o` is required |
 
 ## Debugging
 
-`--debug` is global -- unlike the flags above, it works before *any*
-subcommand, including `merge`/`fragment`/`ids`:
+`--debug` is global: unlike the [shared flags](cli-flags.md#useful-flags),
+it works before *any* subcommand, including `merge`/`fragment`/`id`:
 
 ```bash
 loom --debug project .
 ```
 
-Surfaces `DEBUG:`-level diagnostics on stderr (e.g. why a metadata
-extraction step was skipped) that are otherwise suppressed. Setting the
-`PITLOOM_DEBUG` environment variable (`1`/`true`/`yes`/`on`,
-case-insensitive) has the same effect and also covers entry points that
-don't parse this flag themselves: the Hatchling build hook and every
+It surfaces `DEBUG:`-level diagnostics on stderr (e.g. why a metadata
+extraction step was skipped). Setting the `PITLOOM_DEBUG` environment variable
+(`1`/`true`/`yes`/`on`, case-insensitive) has the same effect and also covers
+entry points that do not parse this flag: the Hatchling build hook and every
 public library-API function (`generate_project_sbom()`, etc.).
 
 `--no-debug` overrides an ambient `PITLOOM_DEBUG=1` back off for this
-invocation -- useful when it's set globally (a shell profile, CI) and a
-specific invocation should stay quiet. Omitting `--debug` entirely
-(neither flag given) leaves `PITLOOM_DEBUG` as found, ambient or not.
-Under the hood, `--no-debug` sets `PITLOOM_DEBUG=0` in the process
-environment for the rest of the run; this only looks scoped to "one
-run" because the CLI process exits afterward. A script embedding
-Pitloom's library API and calling it more than once in one long-lived
-process should not rely on `--no-debug`/`apply_debug_override(False)`
-to reset itself between calls -- see `apply_debug_override()`'s
-docstring in `pitloom/logging_config.py`.
+invocation, useful when it is set globally (a shell profile, CI). Omitting
+both flags leaves `PITLOOM_DEBUG` as found. `--no-debug` sets
+`PITLOOM_DEBUG=0` in the process environment for the rest of the run, which
+looks scoped to one run only because the CLI process then exits. A script
+calling the library API repeatedly in one long-lived process should not rely
+on `--no-debug`/`apply_debug_override(False)` to reset between calls; see
+`apply_debug_override()`'s docstring in `pitloom/logging_config.py`.
+
+Ctrl-C ends any command with one `ERROR: loom <command>: interrupted
+[interrupted]` line and exit status 130. With `--debug` (or `PITLOOM_DEBUG`) the
+traceback follows, showing where it was interrupted: useful for a stuck run.
 
 ## Configuration
 
-See [Configuration](configuration.md) for the full reference -- every
-`[tool.pitloom]` setting, its default, and its CLI/Action/API mapping.
-The sections below walk through the two settings with the most nuance.
+See [Configuration](configuration.md) for every `[tool.pitloom]` setting;
+the creator, creation and provenance flags are in [Command line
+flags](cli-flags.md#configuration).
 
 ### Creator and creation metadata
 
-These flags apply to project, AI model, and Hugging Face SBOM generation
-alike. `--creator-name` is repeatable -- each occurrence starts a new
-creator, in order; `--creator-type` (`person` default, `organization`,
-`software-agent`, `agent`) and `--creator-email` set the type/email of the
-*most recently named* creator. `--creation-tool` records *what* produced
-it (default `"Pitloom"`, also repeatable; `--no-creation-tool` to omit);
-`--creation-comment`/`--creation-datetime` set free-text provenance and an
-ISO 8601 timestamp:
-
-```bash
-loom project . --creator-name "Alice" --creator-email "alice@example.com"
-loom project . --creator-name "Acme Corp" --creator-type organization
-loom project . --creation-datetime "2026-01-15T10:00:00Z" --creation-comment "CI run #123"
-```
-
-The same fields can be set in `pyproject.toml` under
-`[[tool.pitloom.creator]]` / `[[tool.pitloom.creation-tool]]` (CLI flags
-take precedence, replacing the whole list rather than merging):
-
-```toml
-[[tool.pitloom.creator]]
-name = "Alice"
-email = "alice@example.com"
-type = "person"       # or "organization", "software-agent", "agent"
-
-[[tool.pitloom.creation-tool]]
-name = "MyCompany SBOM Wrapper"
-
-[tool.pitloom.creation]
-creation-datetime = "2026-01-15T10:00:00Z"
-creation-comment = "Generated in CI pipeline #123"
-```
-
-See [Creation metadata](creation-metadata.md) for what these fields record
-and why.
+Moved to [Command line flags](cli-flags.md#creator-and-creation-metadata).
 
 ### Metadata provenance
 
-Controlled by `[tool.pitloom.provenance]` in `pyproject.toml`:
-
-```toml
-[tool.pitloom.provenance]
-format = "both"                    # "annotation" | "comment" | "both" (default)
-detail = "minimal"                 # "minimal" (default) | "full"
-preserve-source-metadata = "auto"  # "auto" (default) | "always" | "never"
-max-source-metadata-bytes = 0      # 0 (default, unlimited) | a byte budget
-```
-
-`max-source-metadata-bytes` also has a `--max-source-metadata-bytes BYTES`
-CLI flag -- an operational override for the byte cap without editing
-`pyproject.toml`, unlike every other key above.
-
-See [Metadata provenance](metadata-provenance.md) for what each setting
-does and worked examples.
+Moved to [Command line flags](cli-flags.md#metadata-provenance).
 
 ## See also
 
+- [Command line flags](cli-flags.md) -- the shared flags, the flags of the
+  other subcommands, and the creator and provenance flags.
+- [Wheel SBOMs and PEP 770 embedding](wheel-sbom.md) -- `embed-wheel`,
+  `verify-wheel`, `validate-wheel`, the package hash.
 - [Building a project to discover its file list](allow-build.md) -- the
-  full `--allow-build`/`--no-build-isolation`/`--build-timeout` reference.
-- [Dependency sources and precedence](dependency-sources.md) -- how
-  resolved lock files feed into Source SBOM dependencies.
-- [Python API](python-api.md) -- calling Pitloom from Python code instead
-  of the shell.
-- [Hatchling build hook](hatchling-build-hook.md) -- generate the SBOM
-  automatically at build time instead of a manual CLI call.
-- [GitHub Action](github-action.md) -- run the CLI as a CI step.
+  `--allow-build`/`--no-build-isolation`/`--build-timeout` reference.
+- [Dependency sources and precedence](dependency-sources.md) -- how lock
+  files feed Source SBOM dependencies.
+- [SBOM fragments](fragments.md) and [Loom ID registry](id-registry.md).
+- [Python API](python-api.md) -- the same targets from Python code.
+- [Hatchling build hook](hatchling-build-hook.md) and [GitHub
+  Action](github-action.md) -- generate SBOMs at build time or in CI.
 - [AI model formats](ai-model-formats.md) -- every format `loom model`
   supports, with install extras.

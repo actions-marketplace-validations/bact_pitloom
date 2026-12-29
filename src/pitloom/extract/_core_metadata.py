@@ -8,35 +8,123 @@
 :class:`importlib.metadata.PackageMetadata` (an installed distribution) --
 both expose the same ``__contains__``/``__getitem__``/``get_all()``
 interface.
+
+See also: :mod:`pitloom.extract._core_metadata_license` (the licence a
+Core-Metadata file states, and its entry).
 """
 
 from __future__ import annotations
 
 import email.message
+from bisect import bisect_left
+from collections.abc import Iterable, Sequence
 from importlib.metadata import PackageMetadata
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, NamedTuple
+
+from pitloom.core import claim as cm
+from pitloom.core.field_origin import located, split_claim, stated_claim, table_entry
+from pitloom.core.legacy_entry import claims_entry
+from pitloom.core.licence_list import read_list
+from pitloom.core.value_strength import overrides
+from pitloom.extract._license import classify_license
+from pitloom.extract.authors import (
+    AuthorSplit,
+    read_author_fields,
+    split_into_several,
+    warn_author_splits,
+)
 
 if TYPE_CHECKING:
     #: The two RFC 822 Core-Metadata carriers callers pass to
-    #: :func:`parse_project_urls`. A structural ``Protocol`` was tried
-    #: first and rejected: mypy's protocol-conformance check does not
-    #: reliably match a single, non-overloaded ``Protocol`` method against
-    #: these two types' real ``@overload``-ed ``get_all()`` (verified
-    #: interactively -- a minimal repro still fails even with matching
-    #: parameter names/kinds), so a plain union of the two concrete types
-    #: is used instead. Guarded by ``TYPE_CHECKING`` since
-    #: ``email.message.Message[str, str]`` is only subscriptable for a
-    #: type checker, not at runtime.
+    #: :func:`parse_project_urls`. A plain union, not a ``Protocol``: mypy
+    #: cannot match one non-overloaded method against their ``@overload``-ed
+    #: ``get_all()``. ``TYPE_CHECKING``-only since
+    #: ``email.message.Message[str, str]`` is not subscriptable at runtime.
     _MessageLike = email.message.Message[str, str] | PackageMetadata
 
 
-def _get_str(msg: _MessageLike, name: str) -> str | None:
+#: The row of :mod:`pitloom.core.licence_list` for ``License ::`` classifiers.
+CLASSIFIERS_LIST: Final = "trove-classifiers"
+
+
+def header_text(msg: _MessageLike, name: str) -> str | None:
     """Return *msg*'s value for header *name*, or ``None`` when absent --
     guards with ``in`` before ``__getitem__`` since ``PackageMetadata``'s
     ``__getitem__`` is typed to return ``str`` (not ``str | None``), i.e.
     it may raise/misbehave on a missing key rather than returning
     ``None`` the way :meth:`email.message.Message.get` does."""
     return msg[name] if name in msg else None
+
+
+def parse_core_metadata_authors(
+    msg: _MessageLike, *, quiet: bool = False, splits: list[AuthorSplit] | None = None
+) -> list[dict[str, str]]:
+    """A package's own authors from ``Author``/``Author-email``, by
+    :func:`~pitloom.extract.authors.read_author_fields`: the one reading of
+    a free-text author field on every surface. ``Author`` is one author
+    unless it holds several complete mailboxes, cut only next to an
+    address; ``Author-email`` is a list. A split
+    field warns once per key and call (unless *quiet*), or is appended to
+    *splits* when given.
+
+    A route that also has the ``pyproject.toml`` (an sdist,
+    ``embed-wheel --project-dir``) uses its declared authors instead.
+    """
+    return read_author_fields(
+        header_text(msg, "Author"),
+        header_text(msg, "Author-email"),
+        quiet=quiet,
+        splits=splits,
+    )
+
+
+#: The headers of a package's authors, in the order a location lists them.
+AUTHOR_HEADERS: Final = ("Author", "Author-email")
+
+
+def read_core_metadata_authors(
+    msg: _MessageLike, *, quiet: bool = False, splits: list[AuthorSplit] | None = None
+) -> tuple[list[dict[str, str]], bool]:
+    """:func:`parse_core_metadata_authors`, and whether a field was split
+    into several authors (its claim is then ``list-split``)."""
+    noted: list[AuthorSplit] = []
+    authors = parse_core_metadata_authors(msg, quiet=quiet, splits=noted)
+    if splits is None:
+        warn_author_splits(noted, quiet=quiet)
+    else:
+        splits.extend(noted)
+    return authors, split_into_several(noted)
+
+
+def _url_headers(
+    msg: _MessageLike,
+    *,
+    lowercase_labels: bool,
+    include_homepage: bool,
+    include_download: bool,
+) -> dict[str, tuple[str, str]]:
+    """Each URL label of *msg* with its URL and the header that gave it
+    (:func:`parse_project_urls` has the rule)."""
+    urls: dict[str, tuple[str, str]] = {}
+    if include_homepage:
+        homepage = header_text(msg, "Home-page")
+        if homepage:
+            urls["Homepage"] = (homepage, "Home-page")
+    if include_download:
+        download = header_text(msg, "Download-URL")
+        if download:
+            urls["Download"] = (download, "Download-URL")
+    for entry in msg.get_all("Project-URL") or []:
+        if "," not in entry:
+            continue
+        label, url = (part.strip() for part in entry.split(",", 1))
+        label = label.lower() if lowercase_labels else label
+        # An empty or placeholder URL never replaces one stated before.
+        held = urls.get(label)
+        if overrides("url", url, None if held is None else held[0]):
+            urls[label] = (url, "Project-URL")
+    return urls
 
 
 def parse_project_urls(
@@ -50,31 +138,228 @@ def parse_project_urls(
     own query string can legally contain commas) plus optionally legacy
     ``Home-page``/``Download-URL``. ``Project-URL`` always wins on a key
     collision with ``Home-page``, matching every existing call site's net
-    behavior regardless of which order they used to achieve it.
+    behaviour.
 
-    Parameters preserve each existing call site's own tested behavior --
-    see each call site for which flags it needs; this function
-    intentionally stays parametrized rather than one-size-fits-all so no
-    site's behavior changes silently.
+    The flags let each call site keep its own behaviour; none changes
+    silently.
 
     A malformed ``Project-URL`` entry (no comma) is silently dropped --
-    matches every existing call site's behavior, not a deviation worth a
+    matches every existing call site's behaviour, not a deviation worth a
     ``WARNING:``.
     """
-    urls: dict[str, str] = {}
-    if include_homepage:
-        homepage = _get_str(msg, "Home-page")
-        if homepage:
-            urls["Homepage"] = homepage
-    if include_download:
-        download = _get_str(msg, "Download-URL")
-        if download:
-            urls["Download"] = download
-    for entry in msg.get_all("Project-URL") or []:
-        if "," in entry:
-            label, url = entry.split(",", 1)
-            label = label.strip()
-            if lowercase_labels:
-                label = label.lower()
-            urls[label] = url.strip()
-    return urls
+    found = _url_headers(
+        msg,
+        lowercase_labels=lowercase_labels,
+        include_homepage=include_homepage,
+        include_download=include_download,
+    )
+    return {label: url for label, (url, _) in found.items()}
+
+
+#: The one ``License ::`` classifier that is a category in the trove list,
+#: not a licence: left out even alone, as if absent.
+_CATEGORY_CLASSIFIER = "License :: OSI Approved"
+
+
+def stated_licence_classifiers(classifiers: Iterable[object]) -> tuple[str, ...]:
+    """The ``License ::`` classifiers in *classifiers*, sorted, no repeats,
+    without a trove parent of another one (``License :: OSI Approved`` next
+    to ``License :: OSI Approved :: MIT License`` is a category, not a
+    licence) and without :data:`_CATEGORY_CLASSIFIER`. A non-string entry
+    (a malformed PyPI record) is no classifier."""
+    found = {
+        c
+        for c in classifiers
+        if isinstance(c, str)
+        and c.startswith("License ::")
+        and c != _CATEGORY_CLASSIFIER
+    }
+    ordered = sorted(found)
+
+    def is_parent(one: str) -> bool:
+        first = bisect_left(ordered, f"{one} ::")
+        return first < len(ordered) and ordered[first].startswith(f"{one} ::")
+
+    return tuple(one for one in ordered if not is_parent(one))
+
+
+def _classifier_names(classifiers: Iterable[str]) -> list[str]:
+    """The licence names the ``License ::`` classifiers give, in classifier
+    order (sorted), no repeats, blanks left out."""
+    names = (c.rsplit("::", maxsplit=1)[-1].strip() for c in classifiers)
+    return [n for n in dict.fromkeys(names) if n]
+
+
+def licence_classifier_names(classifiers: Iterable[object]) -> list[str]:
+    """The licence names the ``License ::`` classifiers in *classifiers*
+    give (categories and trove parents left out), sorted, no repeats: more
+    than one is several licences."""
+    return _classifier_names(stated_licence_classifiers(classifiers))
+
+
+def license_from_classifiers(classifiers: Iterable[str]) -> str | None:
+    """The licence the ``License ::`` trove classifiers state, or ``None``:
+    one licence name as written; several, their names as one text
+    (:attr:`~pitloom.core.licence_list.ListedLicences.text`), in sorted
+    classifier order so a build tool's reordering changes nothing. That text
+    only holds the place of the list:
+    :func:`~pitloom.extract._license_root.read_root_licences` reads each."""
+    names = licence_classifier_names(classifiers)
+    if not names:
+        return None
+    return read_list(CLASSIFIERS_LIST, names).text
+
+
+def first_license(candidates: Sequence[str | None]) -> int | None:
+    """The index of the licence to record from *candidates*, in priority
+    order: the first that states one, except that ``NOASSERTION``/``UNKNOWN``
+    is weak and gives way to any later one (``NONE`` is a statement). The
+    first weak one when no other states a licence; ``None`` when none states
+    any (absent, blank). The one weak-cascade rule for a package's own
+    licence fields and classifiers, on every surface."""
+    weak: int | None = None
+    for index, value in enumerate(candidates):
+        classified = classify_license(value, warn=False)
+        if classified is None:
+            continue
+        if classified.kind != "noassertion":
+            return index
+        if weak is None:
+            weak = index
+    return weak
+
+
+def license_cascade(
+    fields: Sequence[str | None], classifiers: Iterable[str]
+) -> tuple[int | None, str | None]:
+    """``(index, licence)`` of the licence to record from *fields* (in
+    priority order) and then the ``License ::`` *classifiers*, by
+    :func:`first_license`; index ``len(fields)`` is the classifier. ``(None,
+    None)`` when none states a licence. The one cascade for a package's own
+    licence and for a dependency's record."""
+    classifiers = list(classifiers)  # read twice: a generator would be spent
+    candidates = [*fields, license_from_classifiers(classifiers)]
+    index = first_license(candidates)
+    if index is None:
+        return None, None
+    licence = candidates[index]
+    return index, licence
+
+
+def license_or_classifier(
+    primary: str | None, classifiers: Iterable[str]
+) -> tuple[str | None, bool]:
+    """``(licence, from_classifier)``: *primary*, then a ``License ::``
+    classifier, by :func:`license_cascade`; *primary* as given when neither
+    states a licence."""
+    index, licence = license_cascade([primary], classifiers)
+    if index is None:
+        return primary, False
+    return licence, index == 1
+
+
+class CoreMetadataSource(NamedTuple):
+    """A Core-Metadata file read: *file* (``PKG-INFO``, ``METADATA``) inside
+    *container* (the archive, the ``.egg-info``/``.dist-info`` folder), the
+    label and container of a claim (rule 7 of the claim model's source
+    page); and *legacy_label* and *legacy_container*, as the entries of a
+    licence name it until their step converts them (``sdist PKG-INFO`` and
+    the archive; the folder and the file)."""
+
+    file: str
+    container: str
+    legacy_label: str
+    legacy_container: str
+
+    def at(self, location: str | tuple[str, ...] | None) -> cm.SourceRef:
+        """The file at *location* (its header), as a claim names it."""
+        return cm.SourceRef(
+            label=self.file,
+            kind=cm.KIND_CORE_METADATA,
+            location=location,
+            container=self.container,
+        )
+
+
+def archive_metadata_source(
+    file: str, container: str, legacy_label: str
+) -> CoreMetadataSource:
+    """The Core-Metadata *file* of an archive (an sdist's ``PKG-INFO``, a
+    wheel's ``METADATA``), named *container* (the canonical name its own
+    metadata gives, :mod:`pitloom.core.wheel_canonical_name`, else the
+    kind word) by its claims and, with *legacy_label*, by the entries not
+    converted yet."""
+    return CoreMetadataSource(file, container, legacy_label, container)
+
+
+def folder_metadata_source(file: str, folder: str) -> CoreMetadataSource:
+    """The Core-Metadata *file* of the metadata folder *folder*
+    (``<name>.egg-info``) beside a project."""
+    return CoreMetadataSource(file, folder, folder, file)
+
+
+#: The header each field is read from. ``urls`` (``Home-page`` and
+#: ``Project-URL``) and ``authors`` (``Author`` and ``Author-email``) have
+#: several: :func:`core_metadata_urls_entry`,
+#: :func:`core_metadata_authors_entry`.
+CORE_METADATA_HEADERS: Final = MappingProxyType(
+    {
+        "name": "Name",
+        "version": "Version",
+        "description": "Summary",
+        "requires_python": "Requires-Python",
+        "keywords": "Keywords",
+        "dependencies": "Requires-Dist",
+    }
+)
+
+
+def core_metadata_claim(field: str, source: CoreMetadataSource) -> cm.Claim:
+    """The claim that the Core-Metadata *source* states *field*, located at
+    its header (:data:`CORE_METADATA_HEADERS`)."""
+    return stated_claim(field, source.at(CORE_METADATA_HEADERS.get(field)))
+
+
+def core_metadata_entry(field: str, source: CoreMetadataSource) -> str:
+    """The entry of *field* as the Core-Metadata *source* states it, in the
+    claim form (:func:`core_metadata_claim`)."""
+    return claims_entry(core_metadata_claim(field, source))
+
+
+def core_metadata_authors_entry(
+    msg: _MessageLike, source: CoreMetadataSource, *, split: bool
+) -> str:
+    """The entry of the authors *msg* states: one claim of *source* at the
+    author headers that hold a value (a list for both), ``list-split``
+    when *split* (a field was split into several authors)."""
+    headers = located(h for h in AUTHOR_HEADERS if header_text(msg, h))
+    claim = stated_claim("authors", source.at(headers))
+    if split:
+        claim = split_claim(claim)
+    return claims_entry(claim)
+
+
+def core_metadata_urls_entry(
+    msg: _MessageLike,
+    source: CoreMetadataSource,
+    *,
+    include_homepage: bool = True,
+    include_download: bool = False,
+) -> str:
+    """The entry of the URLs *msg* states, as :func:`parse_project_urls`
+    reads them with the same flags: a claim per label, at the header that
+    gave it (``Home-page``, ``Project-URL``)."""
+    found = _url_headers(
+        msg,
+        lowercase_labels=False,
+        include_homepage=include_homepage,
+        include_download=include_download,
+    )
+    table = stated_claim("urls", source.at("Project-URL"))
+    return table_entry(
+        table,
+        (
+            (label, stated_claim("urls", source.at(header)))
+            for label, (_, header) in found.items()
+        ),
+    )

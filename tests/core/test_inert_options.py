@@ -10,6 +10,8 @@ See also: :mod:`tests.cli.test_cli_option_reach` (every CLI option reaches
 the library or warns, end to end).
 """
 
+# pylint: disable=protected-access
+
 from __future__ import annotations
 
 import argparse
@@ -19,10 +21,11 @@ from pathlib import Path
 
 import pytest
 
-from pitloom import assemble
+from pitloom import _embed_generate, assemble
 from pitloom.cli.options_config import run_options
 from pitloom.cli.parser import _build_parser
 from pitloom.core import inert_options
+from pitloom.core._config_types import AssembleOptions
 from pitloom.core.config import PitloomConfig
 from pitloom.core.inert_options import (
     INERT,
@@ -38,16 +41,21 @@ _SECTION = "### Options with no effect"
 #: docs/cli.md row label -> target kind.
 _ROW_KINDS = {
     "project directory": inert_options.PROJECT,
+    "remote Git repository": inert_options.GIT,
     "sdist archive": inert_options.SDIST,
     "wheel": inert_options.WHEEL,
+    "wheel at a PyPI URL": inert_options.PYPI_WHEEL,
+    "sdist at a PyPI URL": inert_options.PYPI_SDIST,
     "installed environment": inert_options.ENV,
     "local model file": inert_options.MODEL_FILE,
+    "model file at a Git URL": inert_options.GIT_MODEL,
     "Hugging Face model": inert_options.HF,
     "enrich --project-dir": inert_options.ENRICH,
     "enrich without --project-dir": inert_options.ENRICH_STANDALONE,
     "embed-wheel --project-dir": inert_options.EMBED_PROJECT,
     "embed-wheel without --project-dir": inert_options.EMBED_STANDALONE,
     "embed-wheel --sbom": inert_options.EMBED_SBOM,
+    "Hatchling build hook": inert_options.HOOK,
     # The same embedded SBOM, and warnings, as embed-wheel without a project.
     "wheel --embed": inert_options.EMBED_STANDALONE,
 }
@@ -62,6 +70,8 @@ def documented_rows() -> dict[str, list[str]]:
     for line in section.splitlines()[1:]:
         if line.startswith("#"):
             break
+        if not line.startswith("|"):  # prose may hold a shell pipe
+            continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if len(cells) != 2 or cells[0] in ("Target", "") or set(cells[0]) <= {"-"}:
             continue
@@ -96,9 +106,7 @@ def test_every_kind_has_a_docs_row() -> None:
 def _subcommand(name: str) -> argparse.ArgumentParser:
     """The real parser of subcommand *name*."""
     parser = _build_parser()
-    # pylint: disable-next=protected-access
     for action in parser._actions:
-        # pylint: disable-next=protected-access
         if isinstance(action, argparse._SubParsersAction):
             parser_: argparse.ArgumentParser = action.choices[name]
             return parser_
@@ -113,7 +121,6 @@ def test_every_warned_flag_exists_on_the_cli() -> None:
     options = {
         name: {
             option
-            # pylint: disable-next=protected-access
             for action in _subcommand(command)._actions
             for option in action.option_strings
         }
@@ -198,7 +205,7 @@ def test_forward_settles_a_declared_dropped_option_once(
             inert_options.WHEEL, "w", _callee, {"enrich": False, "pretty": None}
         )
     assert forwarded == {"pretty": None}
-    assert count_naming(logged_warnings(caplog), "--enrich") == 1
+    assert count_naming(logged_warnings(caplog), "enrich") == 1
 
 
 def test_forward_passes_everything_to_a_var_keyword_callee(
@@ -249,7 +256,8 @@ def test_settle_warning_order_does_not_follow_the_mapping_order(
         runs.append(logged_warnings(caplog))
     assert runs[0] == runs[1]
     assert len(runs[0]) == len(params) > 1
-    expected = [flag for param, flag in PARAM_TO_FLAG.items() if param in params]
+    # In flag-table order, each named as the library names it.
+    expected = [param for param in PARAM_TO_FLAG if param in params]
     assert [w.split(": ")[2].split(" has no effect")[0] for w in runs[0]] == expected
 
 
@@ -262,8 +270,12 @@ _PAIRINGS = [
     (inert_options.HF, "generate_model_sbom"),
     (inert_options.MODEL_FILE, "generate_model_sbom"),
     (inert_options.ENRICH, "enrich_model"),
+    (inert_options.GIT, "generate_git_sbom"),
+    (inert_options.GIT_MODEL, "generate_model_sbom"),
+    (inert_options.PROJECT, "generate_project_sbom"),
+    (inert_options.SDIST, "generate_project_sbom"),
 ]
-_NOT_OPTIONS = {"target", "project_target", "build_options"}
+_NOT_OPTIONS = {"target", "project_target", "build_options", "check_url"}
 
 
 def _generate_options() -> list[str]:
@@ -311,12 +323,19 @@ def _cli_options(argv: list[str]) -> list[str]:
 #: Each real caller of ``forward_options()``: the options it can give, with
 #: the kind and delegate it settles them against.
 _CALLERS = [
-    *(("generate()", kind, callee) for kind, callee in _PAIRINGS[:4]),
+    *(
+        ("generate()", kind, callee)
+        for kind, callee in _PAIRINGS
+        if kind != inert_options.ENRICH
+    ),
     ("loom wheel", inert_options.WHEEL, "generate_wheel_sbom"),
     ("loom env", inert_options.ENV, "generate_env_sbom"),
     ("loom model", inert_options.MODEL_FILE, "generate_model_sbom"),
     ("loom model", inert_options.HF, "generate_model_sbom"),
+    ("loom model", inert_options.GIT_MODEL, "generate_model_sbom"),
     ("loom enrich", inert_options.ENRICH, "enrich_model"),
+    ("loom project", inert_options.PROJECT, "generate_project_sbom"),
+    ("loom project", inert_options.SDIST, "generate_project_sbom"),
 ]
 
 
@@ -324,7 +343,13 @@ def _caller_options(caller: str) -> list[str]:
     if caller == "generate()":
         return _generate_options()
     command = caller.split()[1]
-    targets = {"wheel": ["x.whl"], "env": [], "model": ["m.onnx"], "enrich": ["m.onnx"]}
+    targets = {
+        "wheel": ["x.whl"],
+        "env": [],
+        "model": ["m.onnx"],
+        "enrich": ["m.onnx"],
+        "project": ["."],
+    }
     return _cli_options([command, *targets[command]])
 
 
@@ -340,7 +365,12 @@ def test_every_option_reaches_or_is_declared_inert(
     accepted by the delegate or declared inert for its kind -- never the
     wiring-bug ``ValueError`` -- and each inert one warns exactly once."""
     callee = getattr(assemble, callee_name)
-    options = dict.fromkeys(_caller_options(caller), object())
+    options: dict[str, object] = dict.fromkeys(_caller_options(caller), object())
+    options["pitloom_config"] = PitloomConfig()
+    if kind == inert_options.GIT_MODEL:
+        # The fetch consumes them (one lifts the clone's gate, the other
+        # caps it); the model delegate never sees them.
+        del options["trust_model_files"], options["max_download_bytes"]
     assert len(options) > 5  # non-vacuous
     with caplog.at_level("WARNING"):
         forwarded = forward_options(kind, "t", callee, options)
@@ -349,13 +379,72 @@ def test_every_option_reaches_or_is_declared_inert(
     warned = logged_warnings(caplog)
     assert len(warned) == len(set(options) - accepted)
     for param in set(options) - accepted:
-        assert count_naming(warned, PARAM_TO_FLAG[param].split("/")[0]) == 1, param
+        # A library call: each named by its parameter.
+        assert count_naming(warned, param) == 1, param
 
 
 def test_generate_options_cover_every_cli_option() -> None:
     """``loom generate`` passes every shared CLI option to ``generate()``,
-    and ``generate()`` hands a project target all of them unfiltered."""
+    and a project target takes all but the wheel-only cap, which both of
+    its kinds declare inert."""
     cli_options = set(_cli_options(["generate", "."]))
     assert cli_options <= set(_generate_options())
     project_params = set(inspect.signature(assemble.generate_project_sbom).parameters)
-    assert set(_generate_options()) <= project_params
+    assert set(_generate_options()) - project_params == {"max_model_extract_bytes"}
+    for kind in (inert_options.PROJECT, inert_options.SDIST):
+        assert "max_model_extract_bytes" in inert_options.INERT[kind]
+
+
+#: Options a delegate accepts and settles itself (warning through
+#: ``settle_inert`` before it acts), so they are declared for the kind
+#: without being stale. Every other accepted option must not be declared.
+_SETTLES_ITSELF = {
+    "generate_model_sbom": {
+        "offline",
+        "enrich",
+        "id_registry",
+        "max_download_bytes",
+        "provenance_scan",
+    },
+    "generate_project_sbom": {
+        *inert_options.INERT[inert_options.SDIST],
+        *inert_options.INERT[inert_options.PROJECT],
+    }
+    - {"max_model_extract_bytes"},
+    "generate_wheel_sbom": {"max_download_bytes"},
+    "enrich_model": {"offline", "use_lockfile"},
+}
+
+
+@pytest.mark.parametrize(
+    ("kind", "callee_name"), _PAIRINGS, ids=[f"{k}-{c}" for k, c in _PAIRINGS]
+)
+def test_no_option_is_both_declared_inert_and_accepted(
+    kind: str, callee_name: str
+) -> None:
+    """A row for an option its delegate accepts is stale (the parameter was
+    added and the row kept): the delegate would act on the option while
+    the caller warns it has no effect."""
+    accepted = set(inspect.signature(getattr(assemble, callee_name)).parameters)
+    settled = _SETTLES_ITSELF.get(callee_name, set())
+    assert settled <= accepted  # non-vacuous: the exclusion names real parameters
+    assert not (set(inert_options.INERT[kind]) & accepted) - settled
+
+
+def test_the_standalone_embed_builder_reads_no_declared_inert_option() -> None:
+    """``embed_wheel_sbom(overrides=...)`` accepts every override and settles
+    the inert ones away; what the builder then reads from the resolved config
+    must not be a declared one."""
+    source = inspect.getsource(_embed_generate._build_sbom_standalone_wheel)
+    read = set(re.findall(r"\bcfg\.(\w+)", source))
+    read |= set(AssembleOptions.__annotations__)  # cfg.assemble_options
+    assert {"scan_model_usage", "max_model_extract_bytes"} <= read  # non-vacuous
+    assert not read & set(inert_options.INERT[inert_options.EMBED_STANDALONE])
+
+
+def test_trust_model_files_with_a_project_dir_says_why() -> None:
+    """``embed-wheel --project-dir`` reads its models from the project; the
+    reason must not claim the target reads no wheel."""
+    reason = INERT[inert_options.EMBED_PROJECT]["trust_model_files"]
+    assert "{project_dir}" in reason
+    assert "not the wheel" in reason

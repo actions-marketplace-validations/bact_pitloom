@@ -10,120 +10,73 @@ See also:
 - :mod:`pitloom._wheel_sbom_location` for locating an *already*-embedded
   SBOM (read-only, shared with `verify-wheel`/`validate-wheel`) -- this
   module is about *writing* a new one.
+- :mod:`pitloom._embed_wheel_checks` for the refusals run before the embed.
+- :mod:`pitloom._embed_wheel_record` for the ``RECORD`` and entry timestamp.
 """
 
 from __future__ import annotations
 
-import base64
-import csv
+import contextlib
 import dataclasses
-import hashlib
-import io
-import json
+import logging
 import os
 import shutil
 import tempfile
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
+from pitloom._embed_stale import stale_sboms
+from pitloom._embed_wheel_checks import (
+    RECORD_SIGNATURES,
+    refuse_unembeddable,
+    validate_sbom_filename,
+)
+from pitloom._embed_wheel_record import (
+    calculate_record_hash,
+    checked_creation_datetime,
+    read_record,
+    resolve_zip_timestamp,
+    update_record_lines,
+)
+from pitloom._sbom_document import embedded_extension
+from pitloom._sbom_file_hashes import wheel_hash_before_embed
+from pitloom._sbom_io import coded_write
 from pitloom._wheel_sbom_location import (
-    _find_dist_info_prefix,
-    _open_wheel_zip,
+    find_dist_info_prefix,
     read_wheel_name_version,
 )
-from pitloom.core.creation import resolve_source_date_epoch
-from pitloom.core.file_names import is_plain_file_name
+from pitloom.core.bool_arguments import checked_bools
+from pitloom.core.document import stated_name
+from pitloom.core.file_hash import sha256_digest
+from pitloom.core.file_names import (
+    default_sbom_basename,
+    escape_file_name_part,
+    holds_no_credential,
+)
+from pitloom.core.wheel_dist_info import (
+    MAX_NAME_CHARS,
+    RefusingReader,
+    open_wheel_zip,
+    refuse_unreadable,
+    require_wheel_file,
+    wheel_members,
+)
 from pitloom.export.spdx3_json import SPDX3_JSONLD_EXTENSION
 from pitloom.logging_config import configure_logging
+from pitloom.messages import emit
+from pitloom.messages.build import FILE_UNWRITABLE_MODE
+from pitloom.messages.config import (
+    Parameter,
+    invalid_type,
+    invalid_value,
+    require_path_argument,
+)
+from pitloom.messages.wheel_sboms import say_entry_date_ceiled, warn_wheel_hash
+
+log = logging.getLogger(__name__)
 
 _DEFAULT_FILE_ATTR = 0o644 << 16
-_ZIP_EPOCH_FLOOR = datetime(1980, 1, 1, tzinfo=timezone.utc)
-
-
-def _resolve_zip_timestamp(
-    fallback: tuple[int, int, int, int, int, int] | None = None,
-) -> tuple[tuple[int, int, int, int, int, int], bool]:
-    """Resolve entry timestamp respecting SOURCE_DATE_EPOCH if set."""
-    epoch_dt = resolve_source_date_epoch()
-    if epoch_dt is not None:
-        clamped = max(epoch_dt, _ZIP_EPOCH_FLOOR)
-        return (
-            (
-                clamped.year,
-                clamped.month,
-                clamped.day,
-                clamped.hour,
-                clamped.minute,
-                clamped.second,
-            ),
-            clamped != epoch_dt,
-        )
-    if fallback is not None:
-        if fallback[0] >= 1980:
-            return fallback, False
-        return (1980, 1, 1, 0, 0, 0), True
-    now = datetime.now(timezone.utc)
-    return (now.year, now.month, now.day, now.hour, now.minute, now.second), False
-
-
-def _calculate_record_hash(content: bytes) -> str:
-    """Compute base64url SHA-256 digest without trailing padding (PEP 376)."""
-    digest = hashlib.sha256(content).digest()
-    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-
-
-def _looks_like_pitloom_sbom(content: bytes) -> bool:
-    """Check whether an SPDX 3 JSON-LD payload was created by Pitloom."""
-    try:
-        doc = json.loads(content)
-    except (ValueError, UnicodeDecodeError):
-        return False
-    graph = doc.get("@graph") if isinstance(doc, dict) else None
-    if not isinstance(graph, list):
-        return False
-    return any(
-        isinstance(node, dict)
-        and node.get("type") in ("Tool", "SoftwareAgent")
-        and node.get("name") == "Pitloom"
-        for node in graph
-    )
-
-
-def _update_record_lines(
-    record_text: str,
-    sbom_arcname: str,
-    sbom_hash: str,
-    sbom_size: int,
-    dist_info_prefix: str,
-    stale_arcnames: frozenset[str] = frozenset(),
-) -> str:
-    """Update or insert the SBOM entry in RECORD and ensure RECORD,, is intact."""
-    rows: list[list[str]] = []
-    reader = csv.reader(io.StringIO(record_text))
-    found_sbom = False
-    record_arcname = f"{dist_info_prefix}RECORD"
-
-    for row in reader:
-        if not row:
-            continue
-        if row[0] == sbom_arcname:
-            rows.append([sbom_arcname, f"sha256={sbom_hash}", str(sbom_size)])
-            found_sbom = True
-        elif row[0] == record_arcname or row[0] in stale_arcnames:
-            continue
-        else:
-            rows.append(row)
-
-    if not found_sbom:
-        rows.append([sbom_arcname, f"sha256={sbom_hash}", str(sbom_size)])
-
-    rows.append([record_arcname, "", ""])
-
-    out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\n")
-    writer.writerows(rows)
-    return out.getvalue()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -138,18 +91,35 @@ class _EmbedPlan:
     timestamp_floored: bool
 
 
-def _validate_sbom_filename(filename: str) -> None:
-    """Guard against path traversal in an embedded SBOM filename (CWE-22)."""
-    if not is_plain_file_name(filename):
-        raise ValueError(f"Invalid SBOM filename: {filename!r}")
-
-
-def _derive_wheel_sbom_filename(zf: zipfile.ZipFile, dist_info: str) -> str:
-    """Derive default SBOM filename from wheel METADATA."""
-    meta_name, meta_version = read_wheel_name_version(zf, dist_info)
-    if meta_name and meta_version:
-        return f"{meta_name}-{meta_version}{SPDX3_JSONLD_EXTENSION}"
-    prefix = dist_info.rstrip("/").removesuffix(".dist-info")
+def _derive_wheel_sbom_filename(
+    zf: zipfile.ZipFile,
+    dist_info: str,
+    identity: tuple[str | None, str | None] | None = None,
+    members: list[tuple[str, zipfile.ZipInfo]] | None = None,
+) -> str:
+    """Derive default SBOM filename from wheel METADATA, or from *identity*,
+    the name and version a caller already read from it (no second read, so
+    no second warning). Control characters, whitespace, ``/``, ``\\`` and
+    ``:`` are replaced in name and version
+    (:func:`pitloom.core.file_names.escape_file_name_part`). Where the name
+    would exceed ``MAX_NAME_CHARS`` characters (no file system installs
+    it), the ``.dist-info`` directory's name is used, as with no name/version
+    (a blank name or the legacy ``UNKNOWN`` is none:
+    :func:`~pitloom.core.document.stated_name`), or with one that holds a
+    credential (:func:`~pitloom.core.file_names.holds_no_credential`);
+    ``sbom`` where that name holds one too."""
+    if identity is None:
+        identity = read_wheel_name_version(zf, dist_info, members=members)
+    meta_name, meta_version = identity or (None, None)
+    usable = holds_no_credential(meta_name) and holds_no_credential(meta_version)
+    if meta_name and meta_version and stated_name(meta_name) and usable:
+        derived = (
+            f"{default_sbom_basename(meta_name, meta_version)}{SPDX3_JSONLD_EXTENSION}"
+        )
+        if len(derived) <= MAX_NAME_CHARS:
+            return derived
+    folder = dist_info.rstrip("/").removesuffix(".dist-info")
+    prefix = escape_file_name_part(folder) if holds_no_credential(folder) else ""
     return (
         f"{prefix}{SPDX3_JSONLD_EXTENSION}"
         if prefix
@@ -157,56 +127,69 @@ def _derive_wheel_sbom_filename(zf: zipfile.ZipFile, dist_info: str) -> str:
     )
 
 
+# One keyword more than the ratchet: the name a message gives the wheel.
+# pylint: disable-next=too-many-arguments
 def _plan_embed(
     original_zf: zipfile.ZipFile,
     dist_info: str,
+    members: list[tuple[str, zipfile.ZipInfo]],
     sbom_filename: str | None,
     sbom_bytes: bytes,
+    identity: tuple[str | None, str | None] | None = None,
+    *,
+    archive: str,
+    created: datetime | None = None,
 ) -> _EmbedPlan:
-    """Resolve target arcname, updated RECORD, and timestamp for an embed."""
+    """Resolve target arcname, updated RECORD, and timestamp for an embed.
+
+    *members* are the wheel's
+    :func:`~pitloom.core.wheel_dist_info.wheel_members`. The caller has run
+    :func:`~pitloom._embed_wheel_checks.refuse_unembeddable`: there is a
+    ``RECORD``, and the rewrite matches raw names, so a non-conforming
+    ``.dist-info`` name would leave the old ``RECORD`` or SBOM beside its
+    replacement. *archive* is the wheel's file name as the caller was given
+    it, which a message names it by; *created* the creation date the run pins.
+
+    Raises:
+        ValueError: ``RECORD`` is not UTF-8.
+    """
+    members_by_name = dict(members)
     target_name = (
         sbom_filename
         if sbom_filename is not None
-        else _derive_wheel_sbom_filename(original_zf, dist_info)
+        else _derive_wheel_sbom_filename(
+            original_zf, dist_info, identity, members
+        ).removesuffix(SPDX3_JSONLD_EXTENSION)
+        + embedded_extension(sbom_bytes)
     )
-    _validate_sbom_filename(target_name)
+    validate_sbom_filename(target_name)
     sbom_arcname = f"{dist_info}sboms/{target_name}"
     record_arcname = f"{dist_info}RECORD"
-    sboms_prefix = f"{dist_info}sboms/"
-    stale_arcnames = frozenset(
-        name
-        for name in original_zf.namelist()
-        if name.startswith(sboms_prefix)
-        and name.endswith(SPDX3_JSONLD_EXTENSION)
-        and name != sbom_arcname
-        and _looks_like_pitloom_sbom(original_zf.read(name))
-    )
-
-    record_info = None
-    for info in original_zf.infolist():
-        if info.filename == record_arcname:
-            record_info = info
-            break
-
-    old_record_text = (
-        original_zf.read(record_arcname).decode("utf-8") if record_info else ""
-    )
-    new_record_text = _update_record_lines(
-        old_record_text,
+    stale_arcnames = stale_sboms(
+        original_zf, members_by_name, dist_info, sbom_arcname, identity, archive=archive
+    ) | {
+        f"{dist_info}{signature}"
+        for signature in RECORD_SIGNATURES
+        if f"{dist_info}{signature}" in members_by_name
+    }
+    record_info = members_by_name[record_arcname]
+    new_record = update_record_lines(
+        read_record(original_zf, record_info, archive),
         sbom_arcname,
-        _calculate_record_hash(sbom_bytes),
+        calculate_record_hash(sbom_bytes),
         len(sbom_bytes),
         dist_info,
         stale_arcnames,
-    )
-
-    timestamp, timestamp_floored = _resolve_zip_timestamp(
-        record_info.date_time if record_info else None
-    )
+    ).encode("utf-8")
+    timestamp, timestamp_floored = resolve_zip_timestamp(record_info.date_time, created)
+    if timestamp_floored and timestamp[0] > 2000:
+        # Clamped to the ZIP ceiling, not raised to the 1980 floor.
+        say_entry_date_ceiled(log, archive)
+        timestamp_floored = False
     return _EmbedPlan(
         sbom_arcname=sbom_arcname,
         record_arcname=record_arcname,
-        new_record_bytes=new_record_text.encode("utf-8"),
+        new_record_bytes=new_record,
         stale_arcnames=stale_arcnames,
         timestamp=timestamp,
         timestamp_floored=timestamp_floored,
@@ -223,13 +206,19 @@ def _rewrite_wheel_archive(
     record_bytes: bytes,
     timestamp: tuple[int, int, int, int, int, int],
     stale_arcnames: frozenset[str] = frozenset(),
+    *,
+    name: str | None = None,
 ) -> Path:
-    """Write updated entries to a temporary file."""
-    temp_dir = wheel_path.parent
+    """Write updated entries to a temporary file next to *wheel_path*.
+
+    *name* is the wheel's file name as the caller gave it, where *wheel_path*
+    is the resolved file: what the refusals and the temporary file name use.
+    """
+    name = wheel_path.name if name is None else name
     with tempfile.NamedTemporaryFile(
-        dir=temp_dir,
+        dir=wheel_path.parent,
         delete=False,
-        prefix=f"{wheel_path.stem}.",
+        prefix=f"{Path(name).stem}.",
         suffix=".tmp",
     ) as temp_file:
         temp_path = Path(temp_file.name)
@@ -243,8 +232,13 @@ def _rewrite_wheel_archive(
                     continue
                 if info.filename in stale_arcnames:
                     continue
-                with original_zf.open(info, "r") as src, new_zf.open(info, "w") as dst:
-                    shutil.copyfileobj(src, dst)
+                with refuse_unreadable(name, info.orig_filename):
+                    source = original_zf.open(info, "r")
+                with source, new_zf.open(info, "w") as dst:
+                    shutil.copyfileobj(
+                        RefusingReader(source, name, info.orig_filename),
+                        dst,
+                    )
 
             sbom_info = zipfile.ZipInfo(sbom_arcname, date_time=timestamp)
             sbom_info.compress_type = zipfile.ZIP_DEFLATED
@@ -257,70 +251,151 @@ def _rewrite_wheel_archive(
             new_zf.writestr(rec_info, record_bytes)
 
         return temp_path
-    except Exception:
-        if temp_path.exists():
-            temp_path.unlink()
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp_path.unlink(missing_ok=True)
         raise
 
 
+def _restore_mode(wheel_path: Path, mode: int, name: str) -> None:
+    """Give the rewritten *wheel_path* the *mode* it had; one that cannot be
+    set is a ``WARNING:`` naming the wheel *name*."""
+    try:
+        os.chmod(wheel_path, mode)
+    except OSError as exc:
+        emit(log, FILE_UNWRITABLE_MODE, logging.WARNING, file=name, failure=exc)
+
+
+@checked_bools
 def embed_sbom_in_wheel(
     wheel_path: Path | str,
     sbom_content: str | bytes,
     *,
     sbom_filename: str | None = None,
+    identity: tuple[str | None, str | None] | None = None,
+    allow_signed_wheel: bool = False,
+    creation_datetime: str | None = None,
 ) -> tuple[Path, str, tuple[str, ...], bool]:
     """Embed an SPDX 3 SBOM into a built wheel archive (PEP 770).
 
+    A wheel carrying ``RECORD.jws``/``RECORD.p7s`` is refused unless
+    *allow_signed_wheel*: the embed rewrites ``RECORD``, so the signature
+    would no longer verify, and it is removed (the removed names are in the
+    result, as for a stale SBOM).
+
+    *identity* is the wheel's declared (name, version), where the caller has
+    already read them from its ``METADATA``: the default file name is made
+    from it, and ``METADATA`` is not read, or warned about, again.
+
+    *creation_datetime* (ISO 8601) is the pinned creation date of the SBOM,
+    where there is one: the date of the ZIP entries written, before
+    ``SOURCE_DATE_EPOCH``. With neither, they keep the date of the wheel's
+    ``RECORD``. The SBOM's own ``created`` is never read or changed.
+
+    An SBOM that states the SHA-256 of the wheel file, as one made with
+    :func:`~pitloom.assemble.generate_wheel_sbom` does, is embedded with a
+    ``WARNING:`` (``wheel-sbom-conflict``): the embed changes the file.
+    :func:`~pitloom.embed.embed_wheel_sbom` makes one without it.
+
+    Returns:
+        ``(wheel path, SBOM arcname in the wheel, arcnames removed, floored)``:
+        the removed names are stale SBOMs and signature files; *floored* is
+        true when the ZIP entry timestamp was raised to 1980-01-01, the
+        earliest a ZIP can hold.
+
     Raises:
-        FileNotFoundError: *wheel_path* doesn't exist.
-        ValueError: *sbom_content* is empty, or the wheel's content is bad
-            (not a valid ZIP, or missing/ambiguous ``.dist-info`` -- see
-            :func:`pitloom._wheel_sbom_location._open_wheel_zip`).
-        OSError: An environment problem opening *wheel_path* (permission
-            denied, a transient I/O error) -- kept as its own exception
-            type, not folded into ``ValueError`` (see
-            :func:`pitloom._wheel_sbom_location._open_wheel_zip`).
+        pitloom.messages.CodedTypeError: An argument is of the wrong type
+            (a path that is no ``str`` or ``os.PathLike``, a ``bool``
+            that is not one): ``option-invalid``, before anything is read.
+        FileNotFoundError: Nothing is at *wheel_path*, or not a regular
+            file (``input-not-found``, carrying the code).
+        ValueError: *sbom_content* is empty or white space only, or
+            *creation_datetime* no ISO 8601 datetime (``option-invalid``), or
+            the wheel's content is bad (missing/ambiguous ``.dist-info``), or
+            the wheel is refused
+            (:class:`~pitloom.core.wheel_dist_info.WheelRefused`): not a ZIP
+            archive, a member cannot be read (damaged, encrypted,
+            unsupported, badly named), two members have one name or one
+            holds a NUL, or a member of its own ``.dist-info`` has a
+            non-conforming name, or it has no ``RECORD``, or it is signed and
+            not *allow_signed_wheel*.
+            The wheel is left as it was.
+        pitloom.messages.CodedValueError: *wheel_path* cannot be looked at
+            (``file-unreadable``: a directory on its way refuses search).
+        pitloom.messages.CodedOSError: The system refused the write of the
+            new wheel (no write permission on its directory, a full disk):
+            ``file-unwritable``, the wheel named by its file name; or a read
+            of a member (an I/O error): ``file-unreadable``. The wheel is
+            left as it was.
+        OSError: An environment problem opening the file itself (its own
+            permissions, a transient I/O error) -- kept as its own
+            exception type, not folded into ``ValueError``.
     """
     configure_logging()
+    require_path_argument(wheel_path, "wheel_path")
+    if sbom_filename is not None:
+        validate_sbom_filename(sbom_filename)
+    created = checked_creation_datetime(creation_datetime)
+    require_wheel_file(wheel_path)
     wheel_obj = Path(wheel_path).resolve()
-    if not wheel_obj.exists():
-        raise FileNotFoundError(f"Wheel file not found: {wheel_obj}")
 
+    if not isinstance(sbom_content, (str, bytes)):
+        raise invalid_type(Parameter("sbom_content"), "sbom-content", sbom_content)
     sbom_bytes = (
         sbom_content.encode("utf-8") if isinstance(sbom_content, str) else sbom_content
     )
     if not sbom_bytes.strip():
-        raise ValueError("SBOM content cannot be empty")
+        raise invalid_value(Parameter("sbom_content"), "sbom-content", got=sbom_content)
 
     orig_mode = wheel_obj.stat().st_mode if wheel_obj.exists() else None
 
-    with _open_wheel_zip(wheel_obj) as original_zf:
-        dist_info = _find_dist_info_prefix(original_zf, wheel_obj)
-        plan = _plan_embed(original_zf, dist_info, sbom_filename, sbom_bytes)
-        temp_path = _rewrite_wheel_archive(
-            wheel_obj,
+    # Every use of the file name (which ``.dist-info`` is the wheel's own, what
+    # a refusal names) is of the name as given; the resolved path, which a
+    # symlink points elsewhere, is for the directory and the write only.
+    named = Path(wheel_path).absolute()
+    with open_wheel_zip(wheel_obj, name=named) as original_zf:
+        members = wheel_members(original_zf, named.name)
+        dist_info = find_dist_info_prefix(original_zf, named, members=members)
+        refuse_unembeddable(named.name, dist_info, members, allow_signed_wheel)
+        plan = _plan_embed(
             original_zf,
-            plan.sbom_arcname,
+            dist_info,
+            members,
+            sbom_filename,
             sbom_bytes,
-            plan.record_arcname,
-            plan.new_record_bytes,
-            plan.timestamp,
-            plan.stale_arcnames,
+            identity,
+            archive=named.name,
+            created=created,
         )
+        # Asked before the embed changes the file; said once that has succeeded.
+        wheel_hash = wheel_hash_before_embed(sbom_bytes, sha256_digest(wheel_obj).hex())
+        with coded_write(named.name):
+            temp_path = _rewrite_wheel_archive(
+                wheel_obj,
+                original_zf,
+                plan.sbom_arcname,
+                sbom_bytes,
+                plan.record_arcname,
+                plan.new_record_bytes,
+                plan.timestamp,
+                plan.stale_arcnames,
+                name=named.name,
+            )
 
     try:
-        os.replace(temp_path, wheel_obj)
+        with coded_write(named.name):
+            os.replace(temp_path, wheel_obj)
         if orig_mode is not None:
-            try:
-                os.chmod(wheel_obj, orig_mode)
-            except OSError:
-                pass
+            _restore_mode(wheel_obj, orig_mode, named.name)
     finally:
         if temp_path.exists():
             temp_path.unlink()
 
+    if wheel_hash is not None:
+        warn_wheel_hash(log, named.name, wheel_hash)
+
     return (
-        wheel_obj,
+        named,  # as given: later steps judge its name
         plan.sbom_arcname,
         tuple(sorted(plan.stale_arcnames)),
         plan.timestamp_floored,

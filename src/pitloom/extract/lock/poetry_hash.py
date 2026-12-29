@@ -38,29 +38,49 @@ from packaging.utils import (
     parse_sdist_filename,
     parse_wheel_filename,
 )
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
-from pitloom.extract.lock._common import (
-    has_required_top_level_table,
-    load_lock_toml,
-    normalize_distribution_name,
-    normalize_distribution_version,
-    version_key,
-)
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.locked_hash import HashCandidate, LockedHash
+from pitloom.core.pep440 import parse_version
 from pitloom.extract.lock._hash import (
     index_packages_by_name_and_version,
     resolve_locked_hashes,
     sha256_file_entry_candidates,
 )
+from pitloom.extract.lock.common import (
+    has_required_top_level_table,
+    load_lock_toml,
+    version_key,
+)
 
-__all__ = ["extract_poetry_lock_hashes"]
+__all__ = [
+    "extract_poetry_lock_hashes",
+    "normalize_distribution_name",
+    "normalize_distribution_version",
+]
+
+
+def normalize_distribution_name(name: str) -> str:
+    """Normalise a package distribution name per PEP 427 / PEP 625:
+    canonicalize per PEP 503 (lowercasing, runs of ``[-_.]+`` replaced with
+    a single hyphen), then replace all hyphens with underscores -- the form
+    a wheel or sdist filename carries."""
+    return canonicalize_name(name).replace("-", "_")
+
+
+def normalize_distribution_version(version: str) -> str:
+    """Normalise a version string for artifact filenames per PEP 427 / PEP 625:
+    replace local version ``+`` with ``_``."""
+    return version.replace("+", "_")
 
 
 def _parse_wheel(filename: str) -> Version | None:
     try:
         _name, ver, _build, _tags = parse_wheel_filename(filename)
         return ver
-    except (InvalidWheelFilename, ValueError):
+    except (InvalidWheelFilename, ValueError) as exc:
+        reraise_internal(exc)
         return None
 
 
@@ -68,23 +88,23 @@ def _parse_sdist(filename: str) -> Version | None:
     try:
         _name, ver = parse_sdist_filename(filename)
         return ver
-    except (InvalidSdistFilename, ValueError):
-        pass
+    except (InvalidSdistFilename, ValueError) as exc:
+        reraise_internal(exc)
     for ext in (".tar.bz2", ".tgz", ".tar.xz"):
         if filename.endswith(ext):
             normalized = filename[: -len(ext)] + ".tar.gz"
             try:
                 _name, ver = parse_sdist_filename(normalized)
                 return ver
-            except (InvalidSdistFilename, ValueError):
-                pass
+            except (InvalidSdistFilename, ValueError) as exc:
+                reraise_internal(exc)
     return None
 
 
 def _parse_artifact_version(filename: str, expected_version: str) -> Version | None:
     """Attempt to parse a wheel or sdist version from *filename*, supporting
     historical sdist extensions (.tar.bz2, etc.) and PEP 427/625 local version
-    '+' to '_' normalization."""
+    '+' to '_' normalisation."""
     if ver := _parse_wheel(filename):
         return ver
     if ver := _parse_sdist(filename):
@@ -121,25 +141,22 @@ def _filename_matches_version(
     """
     if not isinstance(filename, str):
         return False
-    try:
-        target_ver = Version(expected_version)
-    except InvalidVersion:
-        target_ver = None
+    target_ver = parse_version(expected_version)
     if target_ver is not None:
         parsed_ver = _parse_artifact_version(filename, expected_version)
         if parsed_ver is not None:
             return parsed_ver == target_ver
     # Fallback: plain substring match for non-PEP-440 or unparseable
     # filenames. When canon_name is available, anchor after the
-    # normalized package name prefix to avoid matching version-like
+    # normalised package name prefix to avoid matching version-like
     # substrings inside the package name itself.
     lower_expected = expected_version.lower()
     lower_normalized = normalize_distribution_version(lower_expected)
     lower_fn = filename.lower()
     if canon_name is not None:
-        # PEP 427/625 filenames use the normalized (underscored) name,
-        # but legacy pre-PEP 625 sdists commonly used the canonical name
-        # with hyphens (e.g. pytest-cov-2.8.1.tar.gz) or dots.
+        # PEP 427/625 filenames use the normalised (underscored) name;
+        # pre-PEP 625 sdists often use the canonical name with hyphens
+        # (e.g. pytest-cov-2.8.1.tar.gz) or dots.
         norm_name = normalize_distribution_name(canon_name)
         prefixes = (f"{norm_name}-", f"{canon_name.lower()}-")
         matched_prefix = next((p for p in prefixes if lower_fn.startswith(p)), None)
@@ -165,27 +182,30 @@ def _filename_matches_version(
     )
 
 
-def _legacy_metadata_files_by_canonical_name(
+def _legacy_candidates_by_canonical_name(
     data: dict[str, Any],
-) -> dict[str, list[object]]:
-    """Index the top-level ``[metadata.files]`` table (Poetry lock-version
-    1.x) by PEP 503-canonicalized package name -- absent entirely on a
-    2.1+ lock, where every package's own ``files`` field is used instead.
+) -> dict[str, list[HashCandidate]]:
+    """Index the SHA-256 candidates of the top-level ``[metadata.files]``
+    table (Poetry lock-version 1.x) by PEP 503-canonicalized package name --
+    absent entirely on a 2.1+ lock, where every package's own ``files``
+    field is used instead.
     """
     metadata = data.get("metadata")
     files_table = metadata.get("files") if isinstance(metadata, dict) else None
     if not isinstance(files_table, dict):
         return {}
-    files_by_name: dict[str, list[object]] = {}
+    found: dict[str, list[HashCandidate]] = {}
     for name, entries in files_table.items():
         if isinstance(name, str) and isinstance(entries, list):
-            files_by_name.setdefault(canonicalize_name(name), []).extend(entries)
-    return files_by_name
+            found.setdefault(canonicalize_name(name), []).extend(
+                sha256_file_entry_candidates(entries, ("metadata", "files", name))
+            )
+    return found
 
 
 def extract_poetry_lock_hashes(
     project_dir: Path, locked_dependencies: list[str]
-) -> dict[str, str] | None:
+) -> dict[str, LockedHash] | None:
     """Read ``poetry.lock`` next to ``pyproject.toml`` and return a hex
     SHA-256 digest per PEP 503-canonicalized package name, for exactly the
     entries of *locked_dependencies* (the already-resolved output of
@@ -208,22 +228,19 @@ def extract_poetry_lock_hashes(
         return None
 
     index = index_packages_by_name_and_version(packages)
-    legacy_files_by_name = _legacy_metadata_files_by_canonical_name(data)
+    legacy = _legacy_candidates_by_canonical_name(data)
 
-    def _lookup_candidates(
-        canon_name: str, version: str
-    ) -> list[tuple[str | None, str]]:
-        candidates: list[tuple[str | None, str]] = []
-        for pkg in index.get((canon_name, version_key(version)), []):
-            candidates.extend(sha256_file_entry_candidates(pkg.get("files")))
+    def _lookup_candidates(canon_name: str, version: str) -> list[HashCandidate]:
+        candidates: list[HashCandidate] = []
+        for place, pkg in index.get((canon_name, version_key(version)), []):
+            where = ("package", place, "files")
+            candidates.extend(sha256_file_entry_candidates(pkg.get("files"), where))
         if not candidates:
             candidates = [
                 c
-                for c in sha256_file_entry_candidates(
-                    legacy_files_by_name.get(canon_name)
-                )
-                if _filename_matches_version(c[0], version, canon_name=canon_name)
+                for c in legacy.get(canon_name, [])
+                if _filename_matches_version(c.file, version, canon_name=canon_name)
             ]
         return candidates
 
-    return resolve_locked_hashes(locked_dependencies, _lookup_candidates)
+    return resolve_locked_hashes(locked_dependencies, _lookup_candidates, "poetry.lock")

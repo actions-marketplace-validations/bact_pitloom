@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: CC0-1.0
+
+# What the review found and nobody has settled yet, most serious first. An
+# entry with `seen` is one a run shows. Each item is one difference, whole: the
+# scenario, the surfaces, the key and the text, as the report gives them. It is
+# known; any other is new, and a crash or a secret always is. An item that its
+# run does not show any more is reported as gone, so take it out.
+# One without `seen` is read by a person: the expectation follows the page, and
+# the page or the wording is what is in question.

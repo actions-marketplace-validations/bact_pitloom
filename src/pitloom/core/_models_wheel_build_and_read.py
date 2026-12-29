@@ -29,8 +29,8 @@ Every other backend discovery module deliberately avoids this (Flit's
 AST-only version scan, PDM's ``WheelBuilder``/``Context``-not-``.build()``
 avoidance).
 
-See also: ``working-docs/design/non-hatchling-file-discovery.md``
-(Track A/B split, "build-and-read" as roadmap item #4) and
+See also: ``working-docs/implementation/non-hatchling-file-discovery.md``
+(Track A/B split, the build-and-read mechanism) and
 ``working-docs/implementation/allow-build-timeout.md`` (subprocess
 design, traps, rejected paths).
 """
@@ -39,89 +39,98 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 import shutil
 import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from pitloom.core._models_wheel_build_subprocess import (
     BuildTimeoutError,
     run_build_subprocess,
 )
-from pitloom.core._models_wheel_types import (
-    BUILD_LOG_PREFIX,
-    IncludedFile,
-    is_dist_info_path,
-    to_posix_distribution_path,
+from pitloom.core._models_wheel_types import IncludedFile, is_dist_info_path
+from pitloom.core.archive_member_names import zip_file_members
+from pitloom.core.build_signals import BUILD_ACTIVITY, TerminationGuard
+from pitloom.core.internal_error import InternalError
+from pitloom.core.optional_libraries import BUILD
+from pitloom.core.temp_dirs import (
+    one_shot,
+    registered_temp_dir,
+    rmtree_quietly,
+    warn_if_left_behind,
 )
-from pitloom.core.build_signals import TerminationGuard
+from pitloom.messages import BUILD_FRAME, code_of, emit
+from pitloom.messages.build import (
+    BUILD_EMPTY_WHEEL_LINE,
+    BUILD_FAILED,
+    BUILD_TIMEOUT,
+    BUILD_UNUSABLE_LINE,
+    BuildFailedError,
+    timeout_line,
+)
+from pitloom.messages.models import LIBRARY_MISSING, LIBRARY_MISSING_WARNING_LINE
+from pitloom.messages.wheels import MEMBER_OUTSIDE, warn_archive_member
 
 log = logging.getLogger(__name__)
+
+# The frame's text, as the lines not yet catalogued and the DEBUG lines
+# start.
+_PREFIX = BUILD_FRAME.render({})
 
 
 def _extract_wheel_to_included_files(
     wheel_path: Path, extract_dir: Path
 ) -> list[IncludedFile]:
     """Extract *wheel_path*'s real, non-``.dist-info`` entries into
-    *extract_dir*, returning ordinary :class:`IncludedFile` pairs -- the
-    same shape every static discoverer already produces, so the shared
+    *extract_dir*, returning :class:`IncludedFile` entries marked ``built``
+    -- the same shape every static discoverer already produces, so the shared
     per-file loop in :mod:`pitloom.core._models_wheel` (hashing,
     header/content-type scanning) needs no special-casing for this
     mechanism.
 
-    ``.dist-info/*`` is excluded even though it's genuinely present in
-    this real, already-built wheel -- every other backend's
-    ``IncludedFile`` list represents pre-build *source* files only, and
-    ``.dist-info`` is a build-generated artifact with no source-stage
-    equivalent (see CLAUDE.md's "stage-scoped helpers" principle);
-    including it here would make this mechanism's Source-SBOM file list
-    diverge in kind from every other backend's for no benefit --
-    ``embed-wheel``'s own ``_merge_file_extras`` already gets
-    ``.dist-info`` entries from ``read_wheel()`` directly, so nothing is
-    lost.
+    ``.dist-info/*`` is excluded: every other backend's ``IncludedFile``
+    list holds pre-build *source* files only, and ``.dist-info`` is a
+    build-generated artifact with no source-stage equivalent. It is not
+    payload and no SBOM lists it (see
+    :func:`pitloom.extract.wheel.payload_files`).
 
-    A wheel's own internal entries are always ``/``-separated per the ZIP
-    spec (so ``to_posix_distribution_path()`` is a safety net here, not a
-    live bug on any platform), but ``target`` (a real, on-disk path) is
-    composed via :class:`~pathlib.Path`'s own ``/`` operator, which
-    accepts a ``/``-separated string as multiple path components on
-    every platform including Windows -- never raw string concatenation.
+    Entry names go through
+    :func:`~pitloom.core.archive_member_names.zip_file_members`, the same
+    normaliser :func:`pitloom.extract.wheel.read_wheel` uses, so names match
+    across both readers on every OS. ``target`` is composed via
+    :class:`~pathlib.Path`'s own ``/`` operator, never string concatenation.
 
     Zip-slip guard: unlike every static discoverer (which only ever
-    walks real files already inside *project_dir*), this one writes
+    walks real files already inside the project directory), this one writes
     bytes to disk from a zip archive a real, external build process
-    just produced -- a ``../``-containing or absolute entry name (from
-    a buggy or malicious build backend) must never be allowed to
-    resolve outside *extract_dir* and overwrite an unrelated file
-    elsewhere on the filesystem.
+    just produced. ``zip_file_members`` already skips ``../``-containing
+    and absolute entry names; the ``resolve()`` check below is defence in
+    depth, so no entry can overwrite a file outside *extract_dir*.
     """
     resolved_extract_dir = extract_dir.resolve()
     files: list[IncludedFile] = []
     with zipfile.ZipFile(wheel_path) as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            distribution_path = to_posix_distribution_path(info.filename)
+        for distribution_path, info in zip_file_members(
+            zf, wheel_path.name, log, BUILD_FRAME
+        ):
             if is_dist_info_path(distribution_path):
                 continue
             target = extract_dir / distribution_path
             if not target.resolve().is_relative_to(resolved_extract_dir):
-                log.warning(
-                    "%s%s: wheel entry %r resolves outside "
-                    "the extraction directory -- skipped, not written to disk",
-                    BUILD_LOG_PREFIX,
-                    wheel_path,
-                    distribution_path,
+                warn_archive_member(
+                    log,
+                    MEMBER_OUTSIDE,
+                    wheel_path.name,
+                    info.orig_filename,
+                    frame=BUILD_FRAME,
                 )
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, target.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
-            files.append(
-                IncludedFile(path=str(target), distribution_path=distribution_path)
-            )
+            files.append(IncludedFile(str(target), distribution_path, built=True))
     return files
 
 
@@ -163,8 +172,10 @@ def _build_and_read_wheel(
     remove_work_dir = remove_extract_dir = _nothing_to_remove
     handed_over = False
     try:
-        with termination.hold():
-            extract_dir, remove_extract_dir = _registered_extract_dir(termination)
+        with termination.hold(BUILD_ACTIVITY):
+            extract_dir, remove_extract_dir = registered_temp_dir(
+                termination, "pitloom-build-and-read-", frame=BUILD_FRAME
+            )
             work_dir, remove_work_dir = _registered_work_dir(termination)
             wheel_path = run_build_subprocess(
                 project_dir,
@@ -176,34 +187,23 @@ def _build_and_read_wheel(
         # Not held: a signal during a long extraction must not wait for it.
         files = _extract_wheel_to_included_files(wheel_path, extract_dir)
         if not files:
-            log.warning(
-                "%s%s's real build produced a wheel with "
-                "no non-.dist-info files -- treating as a discovery "
-                "failure, not an authoritative empty result",
-                BUILD_LOG_PREFIX,
-                project_dir,
+            # A discovery failure, not an authoritative empty result.
+            emit(
+                log,
+                BUILD_FAILED,
+                logging.WARNING,
+                line=BUILD_EMPTY_WHEEL_LINE,
+                frame=BUILD_FRAME,
+                dir=project_dir,
             )
             return None
         handed_over = True
         return files, remove_extract_dir
-    except BuildTimeoutError as exc:
-        log.warning(
-            "%sbuild-and-read for %s timed out after %ds (--build-timeout) -- %s",
-            BUILD_LOG_PREFIX,
-            project_dir,
-            exc.timeout,
-            "build process tree terminated"
-            if exc.tree_terminated
-            else "could not confirm the build process tree terminated",
-        )
-        return None
+    except InternalError:
+        raise
+    # TerminationSignal and KeyboardInterrupt are no Exception: they go on.
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        log.warning(
-            "%sbuild-and-read discovery failed for %s: %s",
-            BUILD_LOG_PREFIX,
-            project_dir,
-            exc,
-        )
+        _say_failure(project_dir, exc)
         return None
     finally:
         try:
@@ -213,16 +213,45 @@ def _build_and_read_wheel(
                 remove_extract_dir()
 
 
-def _registered_extract_dir(
-    termination: TerminationGuard,
-) -> tuple[Path, Callable[[], None]]:
-    """A new extraction directory and its removal, registered with
-    *termination*. Call inside a hold, so no termination signal acts in
-    between (a Ctrl-C still can)."""
-    path = Path(tempfile.mkdtemp(prefix="pitloom-build-and-read-"))
-    remove = _one_shot(functools.partial(_remove_temp_dir, path))
-    termination.add_cleanup(remove)
-    return path, remove
+def _say_failure(project_dir: Path, exc: Exception) -> None:
+    """Say why the build of *project_dir* gave no wheel to read: *exc*'s own
+    line (``build-timeout``, ``build-failed``), ``library-missing`` (PyPA
+    build not installed) with its code, or the residue line naming *exc*."""
+    if isinstance(exc, BuildTimeoutError):
+        emit(
+            log,
+            BUILD_TIMEOUT,
+            logging.WARNING,
+            line=timeout_line(tree_terminated=exc.tree_terminated),
+            frame=BUILD_FRAME,
+            dir=project_dir,
+            duration=exc.timeout,
+        )
+    elif isinstance(exc, BuildFailedError):
+        line, said = exc.said
+        # Each value is a field's, written by it: emit takes them as keywords.
+        values: dict[str, Any] = said
+        emit(log, BUILD_FAILED, logging.WARNING, line=line, frame=BUILD_FRAME, **values)
+    elif code_of(exc) == LIBRARY_MISSING.code:
+        emit(
+            log,
+            LIBRARY_MISSING,
+            logging.WARNING,
+            line=LIBRARY_MISSING_WARNING_LINE,
+            frame=BUILD_FRAME,
+            module=BUILD.module,
+            requirement=BUILD.spec,
+        )
+    else:
+        emit(
+            log,
+            BUILD_FAILED,
+            logging.WARNING,
+            line=BUILD_UNUSABLE_LINE,
+            frame=BUILD_FRAME,
+            dir=project_dir,
+            failure=exc,
+        )
 
 
 def _registered_work_dir(
@@ -236,34 +265,13 @@ def _registered_work_dir(
     # hold a handle; a leftover is reported instead of raising.
     # pylint: disable-next=consider-using-with
     work = tempfile.TemporaryDirectory(prefix="plb-", ignore_cleanup_errors=True)
-    remove = _one_shot(functools.partial(_remove_work_dir, work))
+    remove = one_shot(functools.partial(_remove_work_dir, work))
     termination.add_cleanup(remove)
     return Path(work.name), remove
 
 
 def _nothing_to_remove() -> None:
     """Stands in for a removal until its directory exists."""
-
-
-def _one_shot(remove: Callable[[], None]) -> Callable[[], None]:
-    """*remove* (a temp directory's removal) as a cleanup callback that
-    runs it to completion once.
-
-    Idempotent, as
-    :meth:`~pitloom.core.build_signals.TerminationGuard.add_cleanup`
-    requires -- both the caller and the guard may run it. Marked done only
-    after *remove* returns, so a run cut short by the signal handler is
-    repeated by the handler's own run.
-    """
-    done = False
-
-    def cleanup() -> None:
-        nonlocal done
-        if not done:
-            remove()
-            done = True
-
-    return cleanup
 
 
 def _remove_work_dir(work: tempfile.TemporaryDirectory[str]) -> None:
@@ -276,31 +284,6 @@ def _remove_work_dir(work: tempfile.TemporaryDirectory[str]) -> None:
         # Python 3.10's cleanup() ends in RecursionError when an rmdir
         # fails (e.g. a directory still in use on Windows); a cleanup
         # callback must not raise.
-        log.debug("%swork directory cleanup failed: %r", BUILD_LOG_PREFIX, exc)
-        _rmtree_quietly(Path(work.name))
-    _warn_if_left_behind(Path(work.name))
-
-
-def _remove_temp_dir(path: Path) -> None:
-    """Remove *path*, with a ``WARNING:`` if anything survives."""
-    _rmtree_quietly(path)
-    _warn_if_left_behind(path)
-
-
-def _rmtree_quietly(path: Path) -> None:
-    """``shutil.rmtree(path, ignore_errors=True)``, which still raises
-    ``RecursionError`` on a tree deeper than the recursion limit (Python
-    3.10's rmtree recurses; the build controls its temp dir's depth)."""
-    try:
-        shutil.rmtree(path, ignore_errors=True)
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-        log.debug("%sremoving %s failed: %r", BUILD_LOG_PREFIX, path, exc)
-
-
-def _warn_if_left_behind(path: Path) -> None:
-    """``WARNING:`` when a temp directory survived its removal."""
-    # os.path.lexists, not Path.exists(): never raises (e.g. EACCES).
-    if os.path.lexists(path):
-        log.warning(
-            "%scould not fully remove temporary directory %s", BUILD_LOG_PREFIX, path
-        )
+        log.debug("%swork directory cleanup failed: %r", _PREFIX, exc)
+        rmtree_quietly(Path(work.name), frame=BUILD_FRAME)
+    warn_if_left_behind(Path(work.name), frame=BUILD_FRAME)

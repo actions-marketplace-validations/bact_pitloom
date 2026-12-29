@@ -23,14 +23,20 @@ from packaging.requirements import Requirement
 from packaging.version import InvalidVersion
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
+import pitloom.assemble.spdx3._deps_pin_checks as pin_checks_mod
 import pitloom.assemble.spdx3.deps_installed as deps_installed_mod
+from pitloom.assemble.spdx3._dep_declared_pin import (
+    _extract_exact_pin,
+    _extract_pin_from_unparseable,
+)
+from pitloom.assemble.spdx3._dep_groups import project_dependencies
 from pitloom.assemble.spdx3.deps_installed import (
     _enrich_from_installed,
-    _extract_exact_pin,
     _resolve_version,
 )
 from pitloom.assemble.spdx3.document import _prefetch_combined_release_info
 from pitloom.core.models import _clear_doc_counters, compute_doc_uuid, generate_spdx_id
+from pitloom.core.project import ProjectMetadata
 from pitloom.export.spdx3_json import Spdx3JsonExporter
 
 from .conftest import _FakeMetadata, _make_ci
@@ -51,7 +57,7 @@ def test_extract_exact_pin_rejects_wildcards_and_ranges() -> None:
     is a range, never an exact release pin -- but a genuine exact ==/===
     clause combined with another (non-wildcard) clause still fully
     determines the version (e.g. `==1.0,<=2.0` -- the `<=2.0` is
-    redundant, not conflicting) and must still be recognized as pinned,
+    redundant, not conflicting) and must still be recognised as pinned,
     per "explicit pin beats local environment"."""
     req_wild, pin_wild = _extract_exact_pin("requests==1.*")
     assert isinstance(req_wild, Requirement)
@@ -104,8 +110,8 @@ def test_resolve_version_wildcard_prefix_defers_to_locked_version(
         )
 
     assert version == "1.2.3"
-    assert note == "Version resolved: Project lock file"
-    assert "conflicts with declared exact pin" not in caplog.text
+    assert note == "lock"
+    assert "lock and declared exact pin disagree" not in caplog.text
 
 
 def test_resolve_version_pep440_equivalent_pins_emit_no_conflict_warning(
@@ -119,8 +125,8 @@ def test_resolve_version_pep440_equivalent_pins_emit_no_conflict_warning(
         )
 
     assert version == "1.0"
-    assert note is None
-    assert "conflicts with declared exact pin" not in caplog.text
+    assert note == "pin"
+    assert "lock and declared exact pin disagree" not in caplog.text
 
 
 def test_resolve_version_pep440_different_pins_emit_conflict_warning(
@@ -134,8 +140,8 @@ def test_resolve_version_pep440_different_pins_emit_conflict_warning(
         )
 
     assert version == "1.0"
-    assert note is None
-    assert "conflicts with declared exact pin '1.0'" in caplog.text
+    assert note == "pin"
+    assert "kept the declared '1.0'" in caplog.text
 
 
 def test_resolve_version_arbitrary_equality_pins_matching_and_conflict(
@@ -151,8 +157,8 @@ def test_resolve_version_arbitrary_equality_pins_matching_and_conflict(
             locked_version="2021.01.01-legacy",
         )
     assert ver_match == "2021.01.01-legacy"
-    assert note_match is None
-    assert "conflicts with declared exact pin" not in caplog.text
+    assert note_match == "pin"
+    assert "lock and declared exact pin disagree" not in caplog.text
 
     caplog.clear()
     with caplog.at_level(logging.WARNING):
@@ -162,23 +168,23 @@ def test_resolve_version_arbitrary_equality_pins_matching_and_conflict(
             locked_version="2021.01.02-legacy",
         )
     assert ver_mismatch == "2021.01.01-legacy"
-    assert note_mismatch is None
-    assert "conflicts with declared exact pin '2021.01.01-legacy'" in caplog.text
+    assert note_mismatch == "pin"
+    assert "kept the declared '2021.01.01-legacy'" in caplog.text
 
 
 def test_resolve_version_compound_specifier_with_exact_pin_wins_over_locked(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A compound specifier that embeds a genuine exact pin (e.g.
-    `foo>=1.0,==1.5`) must still be recognized as pinned -- the declared
+    `foo>=1.0,==1.5`) must still be recognised as pinned -- the declared
     pin wins over a conflicting locked_version, with a warning, the same
     as a bare `==1.5` would."""
     with caplog.at_level(logging.WARNING):
         version, note = _resolve_version("foo", "foo>=1.0,==1.5", locked_version="2.0")
 
     assert version == "1.5"
-    assert note is None
-    assert "conflicts with declared exact pin '1.5'" in caplog.text
+    assert note == "pin"
+    assert "kept the declared '1.5'" in caplog.text
 
 
 def test_resolve_version_unparseable_dep_with_locked_version_warns(
@@ -194,8 +200,8 @@ def test_resolve_version_unparseable_dep_with_locked_version_warns(
         )
 
     assert version == "9.9.9"
-    assert note == "Version resolved: Project lock file"
-    assert "couldn't be parsed" in caplog.text
+    assert note == "lock"
+    assert "not a PEP 508 requirement" in caplog.text
 
 
 def test_enrich_from_installed_skips_when_installed_version_mismatches(
@@ -281,24 +287,24 @@ def test_enrich_from_installed_accepts_matching_or_equivalent_version(
     assert dep_package.software_homePage == "https://matching.example.com"
 
 
-def test_prefetch_suppresses_conflict_warnings(
+def test_prefetch_adds_no_conflict_warning(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """During online prefetch, version resolution must not duplicate conflict
-    warnings that the later dependency emission pass will log."""
+    """The online prefetch fetches the groups' versions without resolving
+    again, so it adds nothing to the one conflict warning grouping logged."""
     monkeypatch.setattr(
         "pitloom.assemble.spdx3._document_locked_deps._prefetch_pypi_release_infos",
         lambda pairs: {},
     )
+    project = ProjectMetadata(name="main", dependencies=["requests==1.0"])
 
-    caplog.clear()
     with caplog.at_level(logging.WARNING):
-        _prefetch_combined_release_info(
-            ["requests==1.0"], [], locked_versions={"requests": "2.0.0"}
-        )
+        groups = project_dependencies(project, [], {"requests": "2.0.0"})
+        assert caplog.text.count("lock and declared exact pin disagree") == 1
+        _prefetch_combined_release_info(groups)
 
-    assert "conflicts with declared exact pin" not in caplog.text
+    assert caplog.text.count("lock and declared exact pin disagree") == 1
 
 
 def test_extract_exact_pin_unparseable_invalid_specifier_returns_none() -> None:
@@ -321,18 +327,18 @@ def test_is_exact_pin_conflict_invalid_version_in_contains() -> None:
     mock_req.specifier = MagicMock()
     mock_req.specifier.contains.side_effect = InvalidVersion("invalid version")
 
-    assert not deps_installed_mod._is_exact_pin_conflict(mock_req, "1.0", "1.0")
-    assert deps_installed_mod._is_exact_pin_conflict(mock_req, "1.0", "2.0")
+    assert not pin_checks_mod.is_exact_pin_conflict(mock_req, "1.0", "1.0")
+    assert pin_checks_mod.is_exact_pin_conflict(mock_req, "1.0", "2.0")
 
 
 def test_satisfies_constraint_req_none_or_empty_specifier() -> None:
-    """_satisfies_constraint returns True when req has no specifier (genuinely
+    """satisfies_constraint returns True when req has no specifier (genuinely
     unconstrained), but None (unknown, not satisfied) when req itself is None
     (the dependency string was unparseable, so its constraint can't be
     verified at all -- distinct from "no constraint")."""
-    assert deps_installed_mod._satisfies_constraint(None, "1.0.0") is None
+    assert pin_checks_mod.satisfies_constraint(None, "1.0.0") is None
     req_no_spec = Requirement("requests")
-    assert deps_installed_mod._satisfies_constraint(req_no_spec, "1.0.0") is True
+    assert pin_checks_mod.satisfies_constraint(req_no_spec, "1.0.0") is True
 
 
 def test_satisfies_constraint_invalid_version_returns_false() -> None:
@@ -340,9 +346,7 @@ def test_satisfies_constraint_invalid_version_returns_false() -> None:
     mock_req = MagicMock(spec=Requirement)
     mock_req.specifier = MagicMock()
     mock_req.specifier.contains.side_effect = InvalidVersion("invalid version")
-    assert not deps_installed_mod._satisfies_constraint(
-        mock_req, "not-a-pep440-version"
-    )
+    assert not pin_checks_mod.satisfies_constraint(mock_req, "not-a-pep440-version")
 
 
 def test_resolve_version_warn_false_suppresses_unsatisfied_warning(
@@ -355,8 +359,8 @@ def test_resolve_version_warn_false_suppresses_unsatisfied_warning(
             "requests", "requests>=2.0", locked_version="1.0", warn=False
         )
     assert version == "1.0"
-    assert note == "Version resolved: Project lock file"
-    assert "does not satisfy declared constraint" not in caplog.text
+    assert note == "lock"
+    assert "locked version does not satisfy the declared constraint" not in caplog.text
 
 
 def test_resolve_version_warn_true_logs_unsatisfied_warning(
@@ -369,36 +373,24 @@ def test_resolve_version_warn_true_logs_unsatisfied_warning(
             "requests", "requests>=2.0", locked_version="1.0", warn=True
         )
     assert version == "1.0"
-    assert note == "Version resolved: Project lock file"
-    assert "does not satisfy declared constraint" in caplog.text
-
-
-def test_parse_dep_name_unparseable_without_operators() -> None:
-    """_parse_dep_name returns stripped string when no operator is present."""
-    assert deps_installed_mod._parse_dep_name("  invalid package name  ") == (
-        "invalid package name"
-    )
+    assert note == "lock"
+    assert "locked version does not satisfy the declared constraint" in caplog.text
 
 
 def test_extract_pin_from_unparseable_no_exact_operators() -> None:
     """_extract_pin_from_unparseable returns None when neither == nor === is present."""
-    assert (
-        deps_installed_mod._extract_pin_from_unparseable("invalid pkg >= 1.0") is None
-    )
+    assert _extract_pin_from_unparseable("invalid pkg >= 1.0") is None
 
 
 def test_extract_pin_from_unparseable_compound_operator_without_comma() -> None:
     """Requirement containing multiple operators without commas is rejected."""
-    assert (
-        deps_installed_mod._extract_pin_from_unparseable("invalid pkg > 1.0 == 2.0")
-        is None
-    )
+    assert _extract_pin_from_unparseable("invalid pkg > 1.0 == 2.0") is None
 
 
 def test_is_exact_pin_conflict_none_req() -> None:
-    """_is_exact_pin_conflict with req=None falls back to is_same_version."""
-    assert not deps_installed_mod._is_exact_pin_conflict(None, "1.0", "1.0")
-    assert deps_installed_mod._is_exact_pin_conflict(None, "1.0", "2.0")
+    """is_exact_pin_conflict with req=None falls back to is_same_version."""
+    assert not pin_checks_mod.is_exact_pin_conflict(None, "1.0", "1.0")
+    assert pin_checks_mod.is_exact_pin_conflict(None, "1.0", "2.0")
 
 
 def test_enrich_from_installed_download_url_and_unknown_version(

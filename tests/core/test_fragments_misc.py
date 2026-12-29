@@ -10,10 +10,8 @@ See also:
   and training runs.
 """
 
-# ruff: noqa: F403, F405
 from __future__ import annotations
 
-import errno
 import json
 import logging
 from datetime import datetime, timezone
@@ -29,12 +27,16 @@ from pitloom.assemble.spdx3.fragments import (
     _add_fragment_imports,
     _add_model_sbom,
     _find_fragment_document_id,
-    _is_missing_errno,
     merge_fragments,
 )
 from pitloom.core.config import FragmentConfig
 from pitloom.export.spdx3_json import Spdx3JsonExporter
-from pitloom.ids import IdRegistry
+from pitloom.id_registry import (
+    DATASET_PACKAGE_TYPE,
+    DEFAULT_ID_REGISTRY_FILENAME,
+    FILE_TYPE,
+    IdRegistry,
+)
 
 from .conftest import (
     _by_type,
@@ -46,7 +48,7 @@ from .conftest import (
 
 
 class TestRegistryUnification:
-    """The full workflow: `ids generate` -> loom runs -> generate_project_sbom."""
+    """The full workflow: `id generate` -> loom runs -> generate_project_sbom."""
 
     @pytest.fixture()
     def merged(
@@ -56,10 +58,14 @@ class TestRegistryUnification:
         monkeypatch.chdir(tmp_path)
         _run_unify_pipeline(tmp_path)
 
-        sbom_json = generate_project_sbom(tmp_path, creation_metadata=_fixed_creation())
+        sbom_json = generate_project_sbom(
+            tmp_path,
+            creation_metadata=_fixed_creation(),
+            id_registry=tmp_path / DEFAULT_ID_REGISTRY_FILENAME,
+        )
         graph = json.loads(sbom_json).get("@graph", [])
         index = {e["spdxId"]: e for e in graph if "spdxId" in e}
-        registry = IdRegistry.load(tmp_path / "loom-ids.json")
+        registry = IdRegistry.load(tmp_path / DEFAULT_ID_REGISTRY_FILENAME)
         return graph, index, registry
 
     def test_single_ai_package_under_registry_id(
@@ -68,7 +74,10 @@ class TestRegistryUnification:
         graph, _, registry = merged
         ai_pkgs = _by_type(graph, "ai_AIPackage")
         assert len(ai_pkgs) == 1
-        assert ai_pkgs[0]["spdxId"] == registry.entities["demo-model"].spdx_id
+        assert (
+            ai_pkgs[0]["spdxId"]
+            == registry.elements[("ai_AIPackage", "demo-model")].spdx_id
+        )
 
     def test_dataset_appears_once_and_lineage_chain_connects(
         self, merged: tuple[list[dict[str, Any]], dict[str, dict[str, Any]], IdRegistry]
@@ -81,15 +90,26 @@ class TestRegistryUnification:
         assert len(by_name["data/train.txt"]) == 1
         assert len(by_name["data/raw.txt"]) == 1
 
-        train_id = registry.files["data/train.txt"].spdx_id
-        raw_id = registry.files["data/raw.txt"].spdx_id
+        train_id = registry.elements[(DATASET_PACKAGE_TYPE, "data/train.txt")].spdx_id
+        raw_id = registry.elements[(DATASET_PACKAGE_TYPE, "data/raw.txt")].spdx_id
         assert by_name["data/train.txt"][0]["spdxId"] == train_id
         assert by_name["data/raw.txt"][0]["spdxId"] == raw_id
 
         rels = _relationships(graph)
-        model_id = registry.entities["demo-model"].spdx_id
+        for package_id, name in (
+            (train_id, "data/train.txt"),
+            (raw_id, "data/raw.txt"),
+        ):
+            file_id = registry.elements[(FILE_TYPE, name)].spdx_id
+            assert any(
+                r["relationshipType"] == "contains"
+                and r["from"] == package_id
+                and r["to"] == [file_id]
+                for r in rels
+            )
+        model_id = registry.elements[("ai_AIPackage", "demo-model")].spdx_id
         assert any(
-            r["relationshipType"] == "hasInput"
+            r["relationshipType"] == "descendantOf"
             and r["from"] == train_id
             and raw_id in r["to"]
             for r in rels
@@ -113,16 +133,22 @@ class TestRegistryUnification:
         """The fragment's script File and the wheel's own File for the same
         script must be one element, and the generates edges hang off it."""
         graph, _, registry = merged
-        train_script_id = registry.files["src/fragdemo/train.py"].spdx_id
-        preprocess_script_id = registry.files["src/fragdemo/preprocess.py"].spdx_id
+        train_script_id = registry.elements[
+            (FILE_TYPE, "src/fragdemo/train.py")
+        ].spdx_id
+        preprocess_script_id = registry.elements[
+            (FILE_TYPE, "src/fragdemo/preprocess.py")
+        ].spdx_id
 
         files = _by_type(graph, "software_File")
         assert [f["spdxId"] for f in files].count(train_script_id) == 1
         assert [f["spdxId"] for f in files].count(preprocess_script_id) == 1
 
         rels = _relationships(graph)
-        model_id = registry.entities["demo-model"].spdx_id
-        train_txt_id = registry.files["data/train.txt"].spdx_id
+        model_id = registry.elements[("ai_AIPackage", "demo-model")].spdx_id
+        train_txt_id = registry.elements[
+            (DATASET_PACKAGE_TYPE, "data/train.txt")
+        ].spdx_id
         assert any(
             r["relationshipType"] == "generates"
             and r["from"] == train_script_id
@@ -154,7 +180,7 @@ class TestRegistryUnification:
         sboms = _by_type(graph, "software_Sbom")
         assert len(sboms) == 2
         assert set(docs[0]["rootElement"]) == {s["spdxId"] for s in sboms}
-        model_id = registry.entities["demo-model"].spdx_id
+        model_id = registry.elements[("ai_AIPackage", "demo-model")].spdx_id
         assert any(s["rootElement"] == [model_id] for s in sboms)
 
     def test_single_pitloom_agent_and_tool(
@@ -227,8 +253,9 @@ class TestHashFallbackUnification:
         ]
         assert len(datasets) == 1
         rels = _relationships(graph)
-        trained = [r for r in rels if r["relationshipType"] == "trainedOn"]
-        assert trained and trained[0]["to"] == [datasets[0]["spdxId"]]
+        # A used model (generated=False) is tested on its datasets.
+        tested = [r for r in rels if r["relationshipType"] == "testedOn"]
+        assert tested and tested[0]["to"] == [datasets[0]["spdxId"]]
 
     def test_different_content_stays_separate(
         self,
@@ -247,7 +274,10 @@ class TestHashFallbackUnification:
             if d["name"] == "data/train.txt"
         ]
         assert len(datasets) == 2
-        assert any("two different SHA-256" in r.message for r in caplog.records)
+        assert any(
+            "has SHA-256 " in r.message and "another of that name" in r.message
+            for r in caplog.records
+        )
 
 
 def _make_ci() -> spdx3.CreationInfo:
@@ -318,44 +348,3 @@ class TestFragmentMergeUnitBranches:
             o for o in exporter.object_set.objects if isinstance(o, spdx3.software_Sbom)
         ]
         assert not sboms
-
-
-class TestIsMissingErrno:
-    """_is_missing_errno() must classify both POSIX errno and Windows
-    winerror the way Path.exists()/is_file() do internally, so a stat()
-    failure is never misreported as "missing" on either platform."""
-
-    def test_posix_missing_errno_is_missing(self) -> None:
-        exc = FileNotFoundError(errno.ENOENT, "No such file or directory")
-        assert _is_missing_errno(exc) is True
-
-    def test_posix_permission_errno_is_not_missing(self) -> None:
-        exc = PermissionError(errno.EACCES, "Permission denied")
-        assert _is_missing_errno(exc) is False
-
-    def test_windows_missing_winerror_is_missing(self) -> None:
-        """Windows reports "not found" via winerror, not errno -- a real
-        FileNotFoundError raised on Windows carries winerror 2/3/21
-        depending on cause; 21 (ERROR_NOT_READY, used for a bad drive/UNC
-        path) is one of pathlib's own recognised "missing" codes."""
-        exc = OSError("The device is not ready")
-        exc.winerror = 21  # type: ignore[attr-defined]
-        assert _is_missing_errno(exc) is True
-
-    def test_windows_non_missing_winerror_is_not_missing(self) -> None:
-        exc = OSError("Access is denied")
-        exc.winerror = 5  # type: ignore[attr-defined]
-        assert _is_missing_errno(exc) is False
-
-    def test_windows_real_file_not_found_has_both_errno_and_winerror(self) -> None:
-        """A real Windows FileNotFoundError carries BOTH errno=ENOENT and a
-        winerror (typically 2/3, ERROR_FILE_NOT_FOUND/ERROR_PATH_NOT_FOUND)
-        -- neither of which is in _STAT_MISSING_WINERRORS (21/123/1921,
-        the codes errno alone doesn't already cover). Regression test for
-        short-circuiting on "winerror is not None" and never falling back
-        to the errno check once winerror happens to be set -- that would
-        misclassify this, the single most common not-found case on
-        Windows, as "not missing"."""
-        exc = FileNotFoundError(errno.ENOENT, "The system cannot find the file")
-        exc.winerror = 2  # type: ignore[attr-defined]
-        assert _is_missing_errno(exc) is True

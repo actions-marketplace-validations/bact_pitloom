@@ -2,11 +2,11 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Checks 12-13 of manual-cli-checks.md: a target that is not a project
-reads no config it was not given; an sdist reads its own, as its unpacked
-directory does.
+"""Checks 12, 13 and 15 of manual-cli-checks.md: a target that is not a
+project reads no config it was not given; an sdist reads its own, as its
+unpacked directory does; ``--scan-model-usage`` beats its config key.
 
-See also: ``_checks_core.py`` (checks 1-11), ``_harness.py``.
+See also: ``_checks_core.py`` (checks 1-11 and 14), ``_harness.py``.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from _fixtures import build_wheel, get, write_project
 from _harness import (
     DATETIME,
     Context,
+    Result,
     check,
     embedded_sboms,
     expect,
@@ -37,11 +38,11 @@ version = "0.0.0"
 [tool.pitloom]
 pretty = true
 enrich = true
-update-registry = true
-ids-file = "loom-ids.json"
+update-id-registry = true
+id-registry = "loom-id-registry.json"
 creation-comment = "{_DECOY_COMMENT}"
 """
-_REGISTRY = "loom-ids.json"
+_REGISTRY = "loom-id-registry.json"
 _PINNED = ("--creation-datetime", DATETIME)
 
 # Command -> argv for a target; each writes its SBOM to the given file.
@@ -99,7 +100,7 @@ def check_no_implicit_config(ctx: Context) -> None:
     wheel = build_wheel(project, ctx.work / "dist")
     registry = ctx.work / "seed-ids.json"
     run_ok(
-        "ids",
+        "id",
         "generate",
         str(project),
         "--project-dir",
@@ -135,7 +136,7 @@ def check_no_implicit_config(ctx: Context) -> None:
             out / "c.json",
         )
         expect(_DECOY_COMMENT.encode() in named, f"{name}: --config not applied")
-        # The named config's ids-file may be written back: reseed it.
+        # The named config's id-registry may be written back: reseed it.
         (decoy / _REGISTRY).write_bytes(seeded)
 
     clean = _embedded(wheel, ctx.work / "embed" / "a", empty)
@@ -197,7 +198,7 @@ def check_sdist_own_config(ctx: Context) -> None:
         )
     verbose = run_ok("project", str(sdist), "-v", "--offline", "-o", str(outs["sdist"]))
     expect(
-        f"{sdist.name}:pyproject.toml" in verbose.stdout,
+        f"{sdist.name}:pyproject.toml" in verbose.stderr,
         f"-v does not label the sdist member:\n{verbose.describe()}",
     )
 
@@ -219,3 +220,165 @@ def check_sdist_own_config(ctx: Context) -> None:
     good.write_text("[tool.pitloom]\npretty = true\n", encoding="utf-8")
     run_ok("project", str(bad), "--config", str(good), "--offline", "-o", str(out))
     ctx.note("sdist == directory for its own config; --config rescues a broken one")
+
+
+_USAGE_CONFIG = "[tool.pitloom]\nscan-model-usage = true\n"
+_HINT = "INFO: Found 1 AI model file(s); pass --scan-model-usage"
+#: Variant -> the options added to a run; (i)-(iv) of check 15.
+_USAGE_VARIANTS = {
+    "config": ["--config", "{cfg}"],
+    "flag": ["--scan-model-usage"],
+    "config+no-flag": ["--config", "{cfg}", "--no-scan-model-usage"],
+    "flag-off": ["--no-scan-model-usage"],
+    "default": [],
+}
+
+
+def _has_usage(sbom: bytes) -> bool:
+    return any(o.get("relationshipType") == "hasDataFile" for o in load_graph(sbom))
+
+
+def _hints(result: Result) -> int:
+    return sum(line.startswith(_HINT) for line in result.stderr_lines)
+
+
+def _project_surface(
+    project: Path, wheel: Path, cwd: Path, work: Path, name: str, extra: list[str]
+) -> tuple[bytes, Result]:
+    del wheel  # a project directory has no wheel
+    work.mkdir(parents=True, exist_ok=True)
+    out = work / f"{name}.json"
+    result = run_loom(
+        "project", str(project), "--offline", "-o", str(out), *_PINNED, *extra, cwd=cwd
+    )
+    expect(result.returncode == 0, result.describe())
+    return out.read_bytes(), result
+
+
+def _embed_surface(
+    project: Path, wheel: Path, cwd: Path, work: Path, name: str, extra: list[str]
+) -> tuple[bytes, Result]:
+    copy = work / name / wheel.name
+    copy.parent.mkdir(parents=True)
+    shutil.copy2(wheel, copy)
+    result = run_loom(
+        "embed-wheel",
+        str(copy),
+        "--project-dir",
+        str(project),
+        "--offline",
+        *_PINNED,
+        *extra,
+        cwd=cwd,
+    )
+    expect(result.returncode == 0, result.describe())
+    (sbom,) = embedded_sboms(copy).values()
+    return sbom, result
+
+
+def _wheel_file_surface(
+    project: Path, wheel: Path, cwd: Path, work: Path, name: str, extra: list[str]
+) -> tuple[bytes, Result]:
+    """``loom wheel``: the SBOM goes to a file."""
+    del project  # a wheel is read on its own
+    work.mkdir(parents=True, exist_ok=True)
+    out = work / f"{name}-wheel.json"
+    result = run_loom(
+        "wheel", str(wheel), "--offline", "-o", str(out), *_PINNED, *extra, cwd=cwd
+    )
+    expect(result.returncode == 0, result.describe())
+    return out.read_bytes(), result
+
+
+def _embedding_surface(head: str) -> _Surface:
+    """A surface that embeds into a copy of the wheel: ``embed-wheel`` with
+    no ``--project-dir``, or ``wheel --embed``."""
+
+    def surface(
+        project: Path, wheel: Path, cwd: Path, work: Path, name: str, extra: list[str]
+    ) -> tuple[bytes, Result]:
+        del project
+        copy = work / f"{name}-embed-{head}" / wheel.name
+        copy.parent.mkdir(parents=True)
+        shutil.copy2(wheel, copy)
+        argv = [*head.split(), str(copy), "--offline", *_PINNED, *extra]
+        if head == "wheel":
+            argv.insert(2, "--embed")
+        result = run_loom(*argv, cwd=cwd)
+        expect(result.returncode == 0, result.describe())
+        (sbom,) = embedded_sboms(copy).values()
+        return sbom, result
+
+    return surface
+
+
+_Surface = Callable[..., tuple[bytes, Result]]
+_LIVE_SURFACES: dict[str, _Surface] = {
+    "project": _project_surface,
+    "embed-wheel --project-dir": _embed_surface,
+    "wheel": _wheel_file_surface,
+    "wheel --embed": _embedding_surface("wheel"),
+    "embed-wheel": _embedding_surface("embed-wheel"),
+}
+
+
+def _expect_flag_beats_config(
+    name: str, surface: _Surface, inputs: tuple[Path, Path, Path, Path], work: Path
+) -> None:
+    """(i)-(iv) of check 15 on one surface that scans models."""
+    project, wheel, cwd, cfg = inputs
+    runs = {
+        variant: surface(
+            project,
+            wheel,
+            cwd,
+            work / name,
+            variant.replace("+", "-"),
+            [a.replace("{cfg}", str(cfg)) for a in extra],
+        )
+        for variant, extra in _USAGE_VARIANTS.items()
+    }
+    sboms = {variant: run[0] for variant, run in runs.items()}
+    expect(sboms["config"] == sboms["flag"], f"{name}: config != flag")
+    for quiet in ("config+no-flag", "flag-off"):
+        expect(sboms[quiet] == sboms["default"], f"{name}: {quiet} scanned")
+    expect(sboms["config"] != sboms["default"], f"{name}: usage scan is a no-op")
+    expect(_has_usage(sboms["config"]), f"{name}: no hasDataFile when on")
+    expect(not _has_usage(sboms["default"]), f"{name}: hasDataFile by default")
+    hints = {variant: _hints(run[1]) for variant, run in runs.items()}
+    expect(
+        hints
+        == {"config": 0, "flag": 0, "config+no-flag": 0, "flag-off": 0, "default": 1},
+        f"{name}: hint INFO: counts {hints}",
+    )
+
+
+@check("15", "scan-model-usage: flag beats config on every surface that scans")
+def check_scan_model_usage(ctx: Context) -> None:
+    """On ``project``, ``embed-wheel --project-dir`` and the wheel surfaces
+    (``wheel``, ``wheel --embed``, ``embed-wheel`` without ``--project-dir``,
+    the key given through ``--config``) the config key and
+    the flag give the same bytes, with ``hasDataFile`` and no hint; a config
+    key plus ``--no-scan-model-usage``, or that flag alone, equals the
+    default run (no ``hasDataFile``, no hint); only the default run, where
+    the setting is never given, prints exactly one hint ``INFO:``. It
+    differs from the config run (not vacuous). The Hatchling hook reads the
+    key from the project's own config."""
+    project = write_project(ctx.work / "proj")
+    wheel = build_wheel(project, ctx.work / "dist")
+    empty = ctx.work / "empty"
+    empty.mkdir()
+    cfg = empty / "usage.toml"
+    cfg.write_text(_USAGE_CONFIG, encoding="utf-8")
+
+    for name, surface in _LIVE_SURFACES.items():
+        _expect_flag_beats_config(name, surface, (project, wheel, empty, cfg), ctx.work)
+
+    hooked = write_project(ctx.work / "hooked", hook=True)
+    with (hooked / "pyproject.toml").open("a", encoding="utf-8") as f:
+        f.write(_USAGE_CONFIG)
+    (hook_sbom,) = embedded_sboms(
+        build_wheel(hooked, ctx.work / "hooked-dist")
+    ).values()
+    expect(_has_usage(hook_sbom), "hook: scan-model-usage config not applied")
+    ctx.note("project/embed-wheel/wheel/hook: flag beats config, one hint by default")

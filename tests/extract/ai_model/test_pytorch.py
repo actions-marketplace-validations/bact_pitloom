@@ -31,6 +31,7 @@ from pitloom.extract.ai_model.pytorch import (
     _read_pytorch_zip,
     read_pytorch,
 )
+from tests.extract.ai_model.entry_text import made
 
 # ---------------------------------------------------------------------------
 # Classic PyTorch extractor (mocked / stdlib ZIP)
@@ -85,8 +86,8 @@ def test_read_pytorch_archive_contents_in_properties(tmp_path: Path) -> None:
     )
     with patch.dict("sys.modules", {"fickling": None, "fickling.fickle": None}):
         meta = read_pytorch(model_file)
-    assert "archive_contents" in meta.properties
-    assert "archive/data.pkl" in meta.properties["archive_contents"]
+    assert "archive_content" in meta.properties
+    assert "archive/data.pkl" in meta.properties["archive_content"]
 
 
 def test_read_pytorch_pth_format(tmp_path: Path) -> None:
@@ -98,13 +99,16 @@ def test_read_pytorch_pth_format(tmp_path: Path) -> None:
 
 
 def test_read_pytorch_raw_pickle_format_detail(tmp_path: Path) -> None:
-    # A file that is NOT a ZIP is treated as raw pickle.
+    # A file that opens with a pickle's PROTO opcode is a raw pickle.
     model_file = tmp_path / "model.pt"
     model_file.write_bytes(b"\x80\x02}q\x00.")  # minimal raw pickle (empty dict)
     with patch.dict("sys.modules", {"fickling": None, "fickling.fickle": None}):
         meta = read_pytorch(model_file)
     assert meta.format_info.model_format == AiModelFormat.PYTORCH
     assert meta.properties.get("format_detail") == "raw pickle"
+    assert meta.provenance["property.format_detail"] == made(
+        "model.pt", None, "format-signature"
+    )
 
 
 def test_read_pytorch_no_fickling_type_of_model_is_none(tmp_path: Path) -> None:
@@ -126,7 +130,7 @@ def test_read_pytorch_no_name_version(tmp_path: Path) -> None:
 
 # ---------------------------------------------------------------------------
 # Malformed input -- exceptions are caught, logged at debug level, and
-# degrade gracefully (behaviour unchanged; only visibility was added).
+# degrade gracefully.
 # ---------------------------------------------------------------------------
 
 
@@ -158,13 +162,13 @@ def test_read_pytorch_zip_inspect_failure_logs_and_continues(
     mock_zf.open.side_effect = RuntimeError("bad CRC-32")
 
     with caplog.at_level(logging.DEBUG, logger="pitloom.extract.ai_model.pytorch"):
-        type_of_model, properties, provenance = _read_pytorch_zip(
-            mock_zf, "Source: model.pt"
+        type_of_model, properties, _, provenance, _ = _read_pytorch_zip(
+            mock_zf, "model.pt"
         )
 
     assert type_of_model is None
     assert "type_of_model" not in provenance
-    assert "archive_contents" in properties
+    assert "archive_content" in properties
     assert any("archive/data.pkl" in r.message for r in caplog.records)
 
 
@@ -187,55 +191,47 @@ def test_pytorch_fixture_format(pytorch_fixture: Any) -> None:
 
 
 def test_read_pytorch_zip_large_file_list() -> None:
-    """_read_pytorch_zip truncates and summarizes archive contents if > 20 entries."""
+    """_read_pytorch_zip truncates and summarises archive contents if > 20 entries."""
     mock_zf = MagicMock()
     mock_zf.namelist.return_value = [f"file_{i}.bin" for i in range(25)]
 
-    _, properties, _ = _read_pytorch_zip(mock_zf, "Source: model.pt")
-    assert "... (25 total)" in properties["archive_contents"]
-
-
-def test_read_pytorch_is_zipfile_oserror(tmp_path: Path) -> None:
-    """read_pytorch treats files raising OSError on zip check as raw pickle."""
-    fake_pt = tmp_path / "corrupt.pt"
-    fake_pt.write_bytes(b"\x80\x04\x95\x00\x00\x00\x00\x00\x00\x00\x00.")
-
-    with patch("zipfile.is_zipfile", side_effect=OSError("disk read error")):
-        meta = read_pytorch(fake_pt)
-        assert meta.properties.get("format_detail") == "raw pickle"
+    _, properties, raw_metadata, provenance, _ = _read_pytorch_zip(mock_zf, "model.pt")
+    assert "... (25 total)" in properties["archive_content"]
+    raw = raw_metadata["raw_metadata"]
+    assert raw["archive_content"] == [f"file_{i}.bin" for i in range(20)]
+    assert properties["archive_member_count"] == "25"
+    assert raw["archive_member_count"] == "25"
+    assert raw_metadata["raw_metadata_types"] == {"archive_member_count": "integer"}
+    assert "property.archive_member_count" in provenance
 
 
 def test_read_pytorch_corrupt_zip_raises_value_error(tmp_path: Path) -> None:
-    """A file that passes the ``zipfile.is_zipfile()`` signature check but
-    fails to actually open (truncated/corrupt central directory) must
+    """A file that opens with a ZIP signature but fails to actually open
+    (truncated/corrupt central directory) must
     raise ValueError, not propagate a bare zipfile.BadZipFile -- the same
-    "Raises: ValueError" contract every sibling extractor honors for a
+    "Raises: ValueError" contract every sibling extractor honours for a
     whole-file-open failure."""
     fake_pt = tmp_path / "corrupt_zip.pt"
     fake_pt.write_bytes(b"PK\x03\x04truncated")
 
-    with patch("zipfile.is_zipfile", return_value=True):
-        with patch(
-            "zipfile.ZipFile", side_effect=_zipfile.BadZipFile("truncated archive")
-        ):
-            with pytest.raises(ValueError, match="Failed to read PyTorch"):
-                read_pytorch(fake_pt)
+    with patch("zipfile.ZipFile", side_effect=_zipfile.BadZipFile("truncated archive")):
+        with pytest.raises(ValueError, match="Failed to read PyTorch"):
+            read_pytorch(fake_pt)
 
 
 def test_read_pytorch_raw_pickle_open_oserror(tmp_path: Path) -> None:
     """read_pytorch raises ValueError when the raw pickle file itself can't
     be opened -- matching its own documented "Raises: ValueError: If the
     file cannot be opened" contract, the same one every sibling extractor
-    (hdf5.py, numpy.py, ...) honors for a whole-file-open failure (as
+    (hdf5.py, numpy.py, ...) honours for a whole-file-open failure (as
     opposed to a single field failing to extract, which degrades
     gracefully instead)."""
     fake_pt = tmp_path / "unreadable.pt"
     fake_pt.write_bytes(b"dummy")
 
-    with patch("zipfile.is_zipfile", return_value=False):
-        with patch.object(Path, "open", side_effect=OSError("permission denied")):
-            with pytest.raises(ValueError, match="Failed to read PyTorch"):
-                read_pytorch(fake_pt)
+    with patch.object(Path, "open", side_effect=OSError("permission denied")):
+        with pytest.raises(ValueError, match="Failed to read PyTorch"):
+            read_pytorch(fake_pt)
 
 
 def test_dotted_name_unrecognized_ast_node() -> None:
@@ -246,16 +242,20 @@ def test_dotted_name_unrecognized_ast_node() -> None:
 def test_read_pytorch_raw_pickle_with_class(tmp_path: Path) -> None:
     """read_pytorch records type_of_model from raw pickle with class name."""
     fake_pt = tmp_path / "model.pt"
-    fake_pt.write_bytes(b"dummy_bytes")
+    fake_pt.write_bytes(b"\x80\x02}q\x00.")  # a pickle opening: never loaded
 
-    with patch("zipfile.is_zipfile", return_value=False):
-        with patch(
-            "pitloom.extract.ai_model.pytorch._fickling_get_top_class",
-            return_value="torch.nn.Linear",
-        ):
-            meta = read_pytorch(fake_pt)
-            assert meta.type_of_model == "torch.nn.Linear"
-            assert "type_of_model" in meta.provenance
+    with patch(
+        "pitloom.extract.ai_model.pytorch._fickling_get_top_class",
+        return_value="torch.nn.Linear",
+    ):
+        meta = read_pytorch(fake_pt)
+    assert meta.type_of_model == "torch.nn.Linear"
+    entry = meta.provenance["type_of_model"]
+    assert entry.startswith(
+        "Source: model.pt | Kind: artifact-content | Asserter: originator"
+        " | Method: parsed | Tool: fickling"
+    )
+    assert entry.endswith(" | Basis: declared")
 
 
 def test_fickling_get_top_class_no_title_case_returns_none() -> None:
@@ -267,22 +267,78 @@ def test_fickling_get_top_class_no_title_case_returns_none() -> None:
     assert _fickling_get_top_class(_io.BytesIO(data)) is None
 
 
-def test_fickling_get_top_class_skips_unresolvable_call_then_matches() -> None:
-    """A Call node whose func isn't a Name/Attribute (e.g. a subscript) yields
-    no dotted name, so the loop continues to the next Call node instead of
-    stopping (line 63's ``if name:`` false branch)."""
+def _top_class_of(source: str) -> str | None:
+    """:func:`_fickling_get_top_class` of a pickle whose fickling AST is
+    *source* (the shape fickling writes, ending ``result = ...``)."""
     # pylint: disable=import-outside-toplevel
     import ast
 
     from fickling.fickle import Pickled
 
-    tree = ast.parse("x[0]()\nFoo()\n")
-    fake_pkl = SimpleNamespace(ast=tree)
-
+    fake_pkl = SimpleNamespace(ast=ast.parse(source))
     with patch.object(Pickled, "load", return_value=fake_pkl):
-        result = _fickling_get_top_class(_io.BytesIO(b"unused"))
+        return _fickling_get_top_class(_io.BytesIO(b"\x80\x02N."))
 
-    assert result == "Foo"
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # Protocol 2+: NEWOBJ, followed through aliases past an earlier
+        # title-case call building a part of the object.
+        (
+            "_var0 = Net.__new__(Net)\n_var1 = OrderedDict()\n"
+            "_var2 = _var0\nresult = _var2\n",
+            "Net",
+        ),
+        # Protocols 0 and 1: copyreg._reconstructor(cls, base, state).
+        ("_var0 = _reconstructor(m.Net, object, None)\nresult = _var0\n", "m.Net"),
+        ("result = OrderedDict()\n", "OrderedDict"),
+        # A dict checkpoint: no class, even with one inside it.
+        ("_var0 = OrderedDict()\nresult = {'model': _var0}\n", None),
+        # A pickled class (not an instance), a function's result, an
+        # unresolvable callee, a missing name, no result at all.
+        ("result = Net\n", None),
+        ("result = _rebuild_tensor_v2(1)\n", None),
+        ("result = x[0]()\nFoo()\n", None),
+        ("result = _var9\n", None),
+        ("_reconstructor()\nFoo()\n", None),
+        ("result = _reconstructor()\n", None),
+        ("_var0 = _var1\n_var1 = _var0\nresult = _var0\n", None),
+    ],
+    ids=[
+        "newobj-alias",
+        "reconstructor",
+        "plain-call",
+        "dict",
+        "class",
+        "function",
+        "subscript",
+        "unbound",
+        "no-result",
+        "reconstructor-no-args",
+        "alias-cycle",
+    ],
+)
+def test_top_class_is_the_top_level_objects_class(
+    source: str, expected: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The class of the object fickling assigns to ``result``, not the
+    first title-case call anywhere in the pickle; no shape is a walk
+    failure."""
+    caplog.set_level(logging.WARNING)
+    assert _top_class_of(source) == expected
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    ("fixture", "expected"),
+    [("example-model.pt", "Linear"), ("example-model.pth", "OrderedDict")],
+)
+def test_pytorch_fixture_type_of_model(fixture: str, expected: str) -> None:
+    """A full-model save names the module class; a state-dict save its
+    ``OrderedDict``."""
+    pytest.importorskip("fickling.fickle")
+    assert read_pytorch(_PYTORCH_DIR / fixture).type_of_model == expected
 
 
 def test_fickling_get_top_class_ast_walk_failure_logs_warning(
@@ -291,12 +347,11 @@ def test_fickling_get_top_class_ast_walk_failure_logs_warning(
     """_fickling_get_top_class logs a warning and returns None if the AST
     walk fails after a successful parse, distinct from a parse failure."""
     # pylint: disable=import-outside-toplevel
-    import pickle
+    from fickling.fickle import Pickled
 
-    data = pickle.dumps({"key": 1})
     with (
-        patch("ast.walk", side_effect=RuntimeError("walk exploded")),
+        patch.object(Pickled, "load", return_value=SimpleNamespace(ast=None)),
         caplog.at_level(logging.WARNING, logger="pitloom.extract.ai_model.pytorch"),
     ):
-        assert _fickling_get_top_class(_io.BytesIO(data)) is None
+        assert _fickling_get_top_class(_io.BytesIO(b"\x80\x02N.")) is None
     assert any("AST walk failed" in r.message for r in caplog.records)

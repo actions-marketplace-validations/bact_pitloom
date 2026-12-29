@@ -7,7 +7,7 @@
 
 A command whose target has no project of its own (``wheel``, ``env``,
 ``model``, ``enrich``, ``generate`` on one of those, ``embed-wheel``
-without ``--project-dir``) reads no config and no ``loom-ids.json`` from
+without ``--project-dir``) reads no config and no ``loom-id-registry.json`` from
 the current directory. Each no-implicit test runs the command from an
 empty directory and from a project directory holding a decoy config and a
 seeded registry (``SOURCE_DATE_EPOCH`` pinned): the outputs must be
@@ -15,10 +15,12 @@ byte-identical and the registry untouched. The same decoy named with
 ``--config`` must change the output, or the comparison proves nothing.
 
 The rest pins ``--config`` itself: flag > ``--config`` > target config;
-``--config`` replaces a project's own config; its relative ``ids-file``
+``--config`` replaces a project's own config; its relative ``id-registry``
 resolves against its own directory; a bad ``--config`` is one ``ERROR:``
-and exit 1 with nothing written; and a field-level byte cap from the flag
-overrides the config's without resetting its other provenance settings.
+and exit 1 with nothing written; a field-level byte cap from the flag
+overrides the config's without resetting its other provenance settings; and
+``--max-model-extract-bytes`` beats ``--config`` beats the default on every
+command that reads a wheel's models.
 
 See also: :mod:`tests.assemble.test_generator_no_implicit_config` for the
 library counterpart, and :mod:`tests.cli.test_cli_option_reach` for which
@@ -40,12 +42,19 @@ import pytest
 
 from pitloom import __main__
 from pitloom.assemble.spdx3.deps import _finish_dependency_enrichment
-from pitloom.ids import DEFAULT_REGISTRY_FILENAME, FileEntry, IdRegistry
+from pitloom.core.config import PitloomConfig
+from pitloom.extract.scanner_wheel import scan_wheel_for_ai_models
+from pitloom.id_registry import (
+    DEFAULT_ID_REGISTRY_FILENAME,
+    FILE_TYPE,
+    IdRegistry,
+    RegistryEntry,
+)
 from tests.assemble.conftest import _make_dummy_wheel
 from tests.assemble.embed_surfaces_shared import DEPENDENCY, demo_project, demo_wheel
 from tests.assemble.test_generator_no_implicit_config import _TARGET, _seed_registry
 from tests.cli.shared import SAFETENSORS_FIXTURE
-from tests.warning_helpers import error_lines, logged_warnings, stderr_warnings
+from tests.warning_helpers import error_lines
 
 _EPOCH = "1767225600"
 _DECOY_COMMENT = "comment-from-the-decoy"
@@ -54,7 +63,7 @@ _DECOY = f"""
 pretty = true
 describe-relationship = true
 creation-comment = "{_DECOY_COMMENT}"
-update-registry = true
+update-id-registry = true
 offline = false
 
 [[tool.pitloom.creator]]
@@ -143,7 +152,7 @@ def test_no_config_or_registry_is_read_from_the_current_directory(
     # A real project directory, as when embed-wheel runs from a project's
     # root without --project-dir: still not the wheel's project.
     decoy = demo_project(tmp_path / "decoy", _DECOY)
-    registry = decoy / DEFAULT_REGISTRY_FILENAME
+    registry = decoy / DEFAULT_ID_REGISTRY_FILENAME
     _seed_registry(registry, files.wheel)
     shutil.copyfile(decoy / "pyproject.toml", files.model.parent / "pyproject.toml")
     registry_before = registry.read_bytes()
@@ -158,7 +167,7 @@ def test_no_config_or_registry_is_read_from_the_current_directory(
 
     assert from_decoy == from_empty
     assert registry.read_bytes() == registry_before
-    assert not (empty / DEFAULT_REGISTRY_FILENAME).exists()
+    assert not (empty / DEFAULT_ID_REGISTRY_FILENAME).exists()
     assert named != from_empty, "the decoy changes nothing even when named"
     assert _DECOY_COMMENT.encode() in named
 
@@ -246,7 +255,7 @@ def test_config_replaces_the_projects_own(
 
 
 @pytest.mark.parametrize("command", ["wheel", "project"])
-def test_relative_ids_file_resolves_against_the_config(
+def test_relative_id_registry_resolves_against_the_config(
     command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SOURCE_DATE_EPOCH", _EPOCH)
@@ -258,13 +267,13 @@ def test_relative_ids_file_resolves_against_the_config(
     # The demo project's file too, so either target adopts a seeded id.
     seeded = IdRegistry.load(registry)
     source = Path(files.fields["project"], "demo", "__init__.py").read_bytes()
-    seeded.files["demo/__init__.py"] = FileEntry(
+    seeded.elements[(FILE_TYPE, "demo/__init__.py")] = RegistryEntry(
         spdx_id=f"{seeded.namespace}#File-demo-seeded",
         sha256=hashlib.sha256(source).hexdigest(),
     )
     seeded.save()
     config = _write(
-        cfg_dir / "explicit.toml", '[tool.pitloom]\nids-file = "ids.json"\n'
+        cfg_dir / "explicit.toml", '[tool.pitloom]\nid-registry = "ids.json"\n'
     )
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -272,13 +281,13 @@ def test_relative_ids_file_resolves_against_the_config(
     _write(elsewhere / "ids.json", "not json")
     monkeypatch.chdir(elsewhere)
     target = "{wheel}" if command == "wheel" else "{project}"
-    argv = (command, target, "--offline", "--no-update-registry")
+    argv = (command, target, "--offline", "--no-update-id-registry")
 
     plain = files.run(argv, monkeypatch)
     named = files.run(argv, monkeypatch, "--config", str(config))
 
     assert b"decoy-ids" not in plain
-    assert b"decoy-ids" in named, "the config's ids-file was not used"
+    assert b"decoy-ids" in named, "the config's id-registry was not used"
 
 
 _BAD_CONFIGS: dict[str, Callable[[Path], Path]] = {
@@ -382,19 +391,66 @@ def test_byte_cap_flag_overrides_one_field_of_the_config(
 
 @pytest.mark.usefixtures("env_tree")
 @pytest.mark.parametrize("surface", sorted(_CAP_SURFACES))
-def test_too_small_byte_cap_warns_once(
+def test_too_small_byte_cap_is_refused(
     surface: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
     argv = [*_cap_argv(surface, tmp_path), "--offline"]
+    with pytest.raises(SystemExit) as exc:
+        _loom([*argv, "--max-source-metadata-bytes", "5"], monkeypatch)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "of at least 8, got an integer 5" in err
+    assert err.rstrip().endswith("[option-invalid]")  # the flag stage's code
 
-    assert _loom([*argv, "--max-source-metadata-bytes", "-1"], monkeypatch) == 0
 
-    logged = [m for m in logged_warnings(caplog) if "too small" in m]
-    printed = [m for m in stderr_warnings(capsys.readouterr().err) if "too small" in m]
-    assert len(logged) == 1, logged
-    assert len(printed) == 1, printed
+#: Every command that scans a wheel's models (generate's -o is required).
+_MODEL_CAP_SURFACES: dict[str, tuple[str, ...]] = {
+    "wheel": ("wheel", "{wheel}"),
+    "wheel-embed": ("wheel", "{wheel}", "--embed"),
+    "generate-wheel": ("generate", "{wheel}", "-o", "{out}"),
+    "embed-wheel-standalone": ("embed-wheel", "{wheel}"),
+}
+
+
+@pytest.mark.parametrize("surface", sorted(_MODEL_CAP_SURFACES))
+@pytest.mark.parametrize(
+    ("config", "flag", "expected"),
+    [
+        (None, None, PitloomConfig().max_model_extract_bytes),
+        (7000, None, 7000),
+        (7000, 9000, 9000),
+        (None, 5000, 5000),
+    ],
+    ids=["default", "config", "flag-beats-config", "flag"],
+)
+def test_model_cap_flag_beats_config_beats_default(
+    surface: str,
+    config: int | None,
+    flag: int | None,
+    expected: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[int] = []
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["max_bytes"])
+        return scan_wheel_for_ai_models(*args, **kwargs)
+
+    for module in ("assemble._generators_wheel", "_embed_generate"):
+        monkeypatch.setattr(f"pitloom.{module}.scan_wheel_for_ai_models", _spy)
+    monkeypatch.chdir(tmp_path)
+    fields = {"wheel": str(demo_wheel(tmp_path)), "out": str(tmp_path / "o.json")}
+    argv = [a.format(**fields) for a in _MODEL_CAP_SURFACES[surface]]
+    if config is not None:
+        path = tmp_path / "explicit.toml"
+        _write(path, f"[tool.pitloom]\nmax-model-extract-bytes = {config}\n")
+        argv += ["--config", str(path)]
+    if flag is not None:
+        argv += ["--max-model-extract-bytes", str(flag)]
+    assert _loom([*argv, "--offline"], monkeypatch) == 0
+    assert seen == [expected]

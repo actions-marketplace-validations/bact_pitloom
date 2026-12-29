@@ -3,102 +3,89 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Parsing helpers for ``[tool.pitloom]`` configuration in ``pyproject.toml``.
+"""Parsing helpers for ``[tool.pitloom]`` configuration data (from
+``pyproject.toml``, ``setup.cfg`` or a ``--config`` file).
 
-See also: :mod:`pitloom.core._config_types` and :mod:`pitloom.core.config`.
+See also: :mod:`pitloom.core._config_read`,
+:mod:`pitloom.core._config_parse_fragment` (``fragment.files``),
+:mod:`pitloom.core._config_parse_scan`, :mod:`pitloom.core._config_types` and
+:mod:`pitloom.core.config`.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from pitloom.core._config_keys import warn_unknown_keys
 from pitloom.core._config_legacy import (
     _check_moved_creation_keys,
+    _check_moved_flat_keys,
     _check_moved_top_level_tables,
+)
+from pitloom.core._config_parse_fragment import _read_fragments
+from pitloom.core._config_parse_scan import (
+    _read_content_type_settings,
+    _read_dependency_license_files,
+    _read_extract_file_header,
+    _read_license_variant,
+    _read_max_dataset_hash_bytes,
+    _read_max_download_bytes,
+    _read_max_model_extract_bytes,
+    _read_max_source_metadata_bytes,
+    _read_scan_model_usage,
+)
+from pitloom.core._config_read import (
+    _optional_str,
+    _read_array_of_tables,
+    _read_bool_setting,
+    _read_table,
+    _require_choice,
+    checked_basename_setting,
 )
 from pitloom.core._config_types import (
     _DEFAULT_PROVENANCE_SCHEMA,
-    VALID_CONTENT_TYPE_METHODS,
-    FragmentConfig,
+    ConfigSource,
     PitloomConfig,
 )
-from pitloom.core.content_type_config import ContentTypeOverride
-from pitloom.core.creation import Creator, Tool
-from pitloom.core.file_names import is_plain_file_name
-from pitloom.core.provenance import normalize_max_source_metadata_bytes
-from pitloom.extract._toml_io import load_toml_file
+from pitloom.core._project_toml import load_project_toml
+from pitloom.core.creation import (
+    Creator,
+    Tool,
+    creator_type_problem,
+    iso_datetime_or_none,
+)
+from pitloom.core.credential_policy import read_accept_key, read_mode_key
+from pitloom.core.provenance import (
+    KNOWN_PROVENANCE_SCHEMAS,
+    VALID_PRESERVE_SOURCE_METADATA,
+    VALID_PROVENANCE_DETAIL,
+    VALID_PROVENANCE_FORMATS,
+)
+from pitloom.messages.config import MISSING, ConfigError, ConfigPlace, config_invalid
+from pitloom.messages.files import CONFIG_USE
 
-_VALID_PROVENANCE_FORMATS: frozenset[str] = frozenset({"annotation", "comment", "both"})
-_VALID_PROVENANCE_DETAIL: frozenset[str] = frozenset({"minimal", "full"})
-_VALID_PRESERVE_SOURCE_METADATA: frozenset[str] = frozenset({"auto", "always", "never"})
+_TOOL = ConfigPlace("tool")
+_PITLOOM = ConfigPlace("tool.pitloom")
+_CREATION = ConfigPlace("tool.pitloom.creation")
+_CREATOR = ConfigPlace("tool.pitloom.creator")
+_PROVENANCE = ConfigPlace("tool.pitloom.provenance")
 
-_CONTENT_TYPE_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
+_VALID_PROVENANCE_FORMATS: frozenset[str] = VALID_PROVENANCE_FORMATS
+_VALID_PROVENANCE_DETAIL: frozenset[str] = VALID_PROVENANCE_DETAIL
+_VALID_PRESERVE_SOURCE_METADATA: frozenset[str] = VALID_PRESERVE_SOURCE_METADATA
 
 
-def _read_bool_setting(
-    data: dict[str, Any],
-    key: str,
-    default: bool,
-    table_path: str = "[tool.pitloom]",
-) -> bool:
-    """Read a boolean key from data, defaulting to default when absent."""
-    value = data.get(key, default)
-    if not isinstance(value, bool):
-        raise ValueError(
-            f"{table_path} {key!r} must be a boolean, got "
-            f"{type(value).__name__}: {value!r}"
+def _name_or_raise(entry: dict[str, Any], place: ConfigPlace) -> str:
+    """*entry*'s ``name`` at *place* (an entry of an array of tables): a
+    string with something besides whitespace, else ``config-invalid``."""
+    name = entry.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise config_invalid(
+            place.at("name"), "non-empty", got=entry.get("name", MISSING)
         )
-    return value
-
-
-def _read_int_setting(
-    data: dict[str, Any],
-    key: str,
-    default: int,
-    table_path: str = "[tool.pitloom]",
-) -> int:
-    """Read an int key from data, defaulting to default when absent.
-
-    Rejects a bool value explicitly -- ``isinstance(True, int)`` is ``True``
-    in Python, so a TOML ``key = true`` would otherwise silently pass as 1.
-    """
-    value = data.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(
-            f"{table_path} {key!r} must be an integer, got "
-            f"{type(value).__name__}: {value!r}"
-        )
-    return value
-
-
-def _require_choice(
-    value: str, valid: frozenset[str], table_path: str, key: str
-) -> None:
-    """Raise ValueError unless value is one of valid."""
-    if value not in valid:
-        options = ", ".join(sorted(valid))
-        raise ValueError(
-            f"{table_path} {key!r} must be one of {options}, got {value!r}"
-        )
-
-
-def _read_array_of_tables(raw: Any, table_repr: str) -> list[dict[str, Any]]:
-    """Validate raw is a TOML array-of-tables and return its entries."""
-    if not isinstance(raw, list):
-        raise ValueError(
-            f"{table_repr} must be an array of tables, got "
-            f"{type(raw).__name__}: {raw!r}"
-        )
-    for entry in raw:
-        if not isinstance(entry, dict):
-            raise ValueError(
-                f"{table_repr} entry must be a table, got "
-                f"{type(entry).__name__}: {entry!r}"
-            )
-    return raw
+    return name
 
 
 def _read_creators(pitloom_data: dict[str, Any]) -> list[Creator]:
@@ -107,25 +94,15 @@ def _read_creators(pitloom_data: dict[str, Any]) -> list[Creator]:
     if raw is None:
         return []
     creators: list[Creator] = []
-    for entry in _read_array_of_tables(raw, "[[tool.pitloom.creator]]"):
-        name = entry.get("name")
-        if not isinstance(name, str) or not name:
-            raise ValueError(
-                "[[tool.pitloom.creator]] entry is missing a valid 'name' "
-                f"(got {name!r})"
-            )
-        creator_type = entry.get("type")
-        if creator_type is not None and not isinstance(creator_type, str):
-            raise ValueError(
-                "[[tool.pitloom.creator]] entry 'type' must be a string, got "
-                f"{type(creator_type).__name__}: {creator_type!r}"
-            )
-        email = entry.get("email")
-        if email is not None and not isinstance(email, str):
-            raise ValueError(
-                "[[tool.pitloom.creator]] entry 'email' must be a string, got "
-                f"{type(email).__name__}: {email!r}"
-            )
+    for index, entry in enumerate(_read_array_of_tables(raw, _CREATOR)):
+        place = _CREATOR.entry_at(index)
+        name = _name_or_raise(entry, place)
+        creator_type = _optional_str(entry, "type", place)
+        email = _optional_str(entry, "email", place)
+        if creator_type is not None and (
+            creator_type_problem(creator_type) == "creator-type"
+        ):
+            raise config_invalid(place.at("type"), "creator-type", got=creator_type)
         creators.append(
             Creator(
                 name=name,
@@ -138,19 +115,20 @@ def _read_creators(pitloom_data: dict[str, Any]) -> list[Creator]:
 
 def _read_tools(pitloom_data: dict[str, Any]) -> list[Tool] | None:
     """Read ``[[tool.pitloom.creation-tool]]`` array-of-tables into ``Tool``."""
-    raw = pitloom_data.get("creation-tool", pitloom_data.get("creation_tool"))
+    key = "creation-tool" if "creation-tool" in pitloom_data else "creation_tool"
+    raw = pitloom_data.get(key)
     if raw is None:
         return None
-    tools: list[Tool] = []
-    for entry in _read_array_of_tables(raw, "[[tool.pitloom.creation-tool]]"):
-        name = entry.get("name")
-        if not isinstance(name, str) or not name:
-            raise ValueError(
-                "[[tool.pitloom.creation-tool]] entry is missing a valid "
-                f"'name' (got {name!r})"
-            )
-        tools.append(Tool(name=name))
-    return tools
+    array = ConfigPlace(f"tool.pitloom.{key}")
+    return [
+        Tool(name=_name_or_raise(entry, array.entry_at(index)))
+        for index, entry in enumerate(_read_array_of_tables(raw, array))
+    ]
+
+
+def _present_key(table: dict[str, Any], keys: tuple[str, ...]) -> str:
+    """The first of *keys* that *table* holds as written, else the first."""
+    return next((k for k in keys if k in table), keys[0])
 
 
 def _provenance_str(raw: dict[str, Any], keys: tuple[str, ...], default: str) -> str:
@@ -159,19 +137,8 @@ def _provenance_str(raw: dict[str, Any], keys: tuple[str, ...], default: str) ->
         if key in raw:
             value = raw[key]
             if not isinstance(value, str):
-                raise ValueError(
-                    f"[tool.pitloom.provenance] {key!r} must be a string, got "
-                    f"{type(value).__name__}: {value!r}"
-                )
+                raise config_invalid(_PROVENANCE.at(key), "string", got=value)
             return value
-    return default
-
-
-def _provenance_int(raw: dict[str, Any], keys: tuple[str, ...], default: int) -> int:
-    """Return the first present ``[tool.pitloom.provenance]`` key as an int."""
-    for key in keys:
-        if key in raw:
-            return _read_int_setting(raw, key, default, "[tool.pitloom.provenance]")
     return default
 
 
@@ -181,50 +148,44 @@ def _read_provenance_settings(
     """Read ``[tool.pitloom.provenance]`` settings."""
     raw = pitloom_data.get("provenance", {})
     if not isinstance(raw, dict):
-        raise ValueError(
-            "[tool.pitloom.provenance] must be a table, got "
-            f"{type(raw).__name__}: {raw!r}"
-        )
+        raise config_invalid(_PROVENANCE, "table", got=raw)
 
     fmt = _provenance_str(raw, ("format",), "both")
     _require_choice(
-        fmt, _VALID_PROVENANCE_FORMATS, "[tool.pitloom.provenance]", "format"
+        fmt, _VALID_PROVENANCE_FORMATS, _PROVENANCE.at("format"), "one-of-format"
     )
 
     schema = _provenance_str(raw, ("schema",), _DEFAULT_PROVENANCE_SCHEMA)
+    _require_choice(
+        schema, KNOWN_PROVENANCE_SCHEMAS, _PROVENANCE.at("schema"), "one-of-schema"
+    )
 
     detail = _provenance_str(raw, ("detail",), "minimal")
     _require_choice(
-        detail, _VALID_PROVENANCE_DETAIL, "[tool.pitloom.provenance]", "detail"
+        detail, _VALID_PROVENANCE_DETAIL, _PROVENANCE.at("detail"), "one-of-detail"
     )
 
-    preserve = _provenance_str(
-        raw, ("preserve-source-metadata", "preserve_source_metadata"), "auto"
-    )
+    preserve_keys = ("preserve-source-metadata", "preserve_source_metadata")
+    preserve = _provenance_str(raw, preserve_keys, "auto")
     _require_choice(
         preserve,
         _VALID_PRESERVE_SOURCE_METADATA,
-        "[tool.pitloom.provenance]",
-        "preserve-source-metadata",
+        _PROVENANCE.at(_present_key(raw, preserve_keys)),
+        "one-of-preserve",
     )
 
-    max_metadata_bytes = _provenance_int(
-        raw, ("max-source-metadata-bytes", "max_source_metadata_bytes"), 0
-    )
-    max_metadata_bytes = normalize_max_source_metadata_bytes(max_metadata_bytes)
+    max_metadata_bytes = _read_max_source_metadata_bytes(raw)
 
     return fmt, schema, detail, preserve, max_metadata_bytes
 
 
-def _read_ids_file(pitloom_data: dict[str, Any]) -> str | None:
-    """Read ``[tool.pitloom] ids-file``."""
-    ids_file = pitloom_data.get("ids-file")
-    if ids_file is not None and not isinstance(ids_file, str):
-        raise ValueError(
-            "[tool.pitloom] 'ids-file' must be a string, got "
-            f"{type(ids_file).__name__}: {ids_file!r}"
-        )
-    return ids_file
+def _read_id_registry(pitloom_data: dict[str, Any]) -> str | None:
+    """Read ``[tool.pitloom] id-registry``: a path, never empty (``""``
+    would name the configuration's own directory)."""
+    value = _optional_str(pitloom_data, "id-registry", _PITLOOM)
+    if value == "":
+        raise config_invalid(_PITLOOM.at("id-registry"), "non-empty", got=value)
+    return value
 
 
 def _read_enrich_settings(pitloom_data: dict[str, Any]) -> bool:
@@ -232,65 +193,9 @@ def _read_enrich_settings(pitloom_data: dict[str, Any]) -> bool:
     return _read_bool_setting(pitloom_data, "enrich", False)
 
 
-def _read_content_type_overrides(
-    raw: dict[str, Any],
-) -> tuple[ContentTypeOverride, ...]:
-    """Read ``[[tool.pitloom.content-type.override]]``."""
-    raw_overrides = raw.get("override", [])
-    overrides: list[ContentTypeOverride] = []
-    for entry in _read_array_of_tables(
-        raw_overrides, "[[tool.pitloom.content-type.override]]"
-    ):
-        pattern = entry.get("pattern")
-        if not isinstance(pattern, str) or not pattern:
-            raise ValueError(
-                "[[tool.pitloom.content-type.override]] "
-                f"'pattern' must be a non-empty string, got {pattern!r}"
-            )
-        content_type = entry.get("content-type")
-        if not isinstance(content_type, str) or not _CONTENT_TYPE_RE.match(
-            content_type
-        ):
-            raise ValueError(
-                "[[tool.pitloom.content-type.override]] "
-                "'content-type' must be a MIME type in 'type/subtype' form "
-                f"(e.g. 'image/png'), got {content_type!r}"
-            )
-        overrides.append(
-            ContentTypeOverride(pattern=pattern, content_type=content_type)
-        )
-    return tuple(overrides)
-
-
-def _read_extract_file_header(pitloom_data: dict[str, Any]) -> bool:
-    """Read ``[tool.pitloom] extract-file-header``."""
-    return _read_bool_setting(pitloom_data, "extract-file-header", True)
-
-
-def _read_update_registry(pitloom_data: dict[str, Any]) -> bool:
-    """Read ``[tool.pitloom] update-registry``."""
-    return _read_bool_setting(pitloom_data, "update-registry", True)
-
-
-def _read_content_type_settings(
-    pitloom_data: dict[str, Any],
-) -> tuple[bool, str, tuple[ContentTypeOverride, ...]]:
-    """Read ``[tool.pitloom.content-type]`` settings."""
-    raw = pitloom_data.get("content-type", {})
-    if not isinstance(raw, dict):
-        raise ValueError(
-            "[tool.pitloom.content-type] must be a table, got "
-            f"{type(raw).__name__}: {raw!r}"
-        )
-    enabled = _read_bool_setting(
-        raw, "enabled", False, table_path="[tool.pitloom.content-type]"
-    )
-    method = raw.get("method", "auto")
-    _require_choice(
-        method, VALID_CONTENT_TYPE_METHODS, "[tool.pitloom.content-type]", "method"
-    )
-    overrides = _read_content_type_overrides(raw)
-    return enabled, method, overrides
+def _read_update_id_registry(pitloom_data: dict[str, Any]) -> bool:
+    """Read ``[tool.pitloom] update-id-registry``."""
+    return _read_bool_setting(pitloom_data, "update-id-registry", True)
 
 
 def _read_offline_setting(pitloom_data: dict[str, Any]) -> bool:
@@ -303,166 +208,128 @@ def _read_use_lockfile_setting(pitloom_data: dict[str, Any]) -> bool:
     return _read_bool_setting(pitloom_data, "use-lockfile", True)
 
 
-def _read_table(parent: dict[str, Any], key: str, name: str) -> dict[str, Any]:
-    """*parent*'s sub-table *key* (``{}`` when absent), named *name* in the
-    error for a value that is not a table."""
-    value = parent.get(key)
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError(
-            f"{name} must be a table, got {type(value).__name__}: {value!r}"
-        )
-    return value
-
-
-def _read_fragments(pitloom_data: dict[str, Any]) -> list[FragmentConfig]:
-    """Read ``[tool.pitloom.fragment] files`` into ``FragmentConfig`` entries.
-
-    Each entry is either a plain path string (shorthand for
-    ``FragmentConfig(path=...)``) or an inline table with ``path`` plus any
-    of ``role``, ``description``, ``required``, ``sha256``, ``link-to-main``.
-    """
-    raw = _read_table(pitloom_data, "fragment", "[tool.pitloom.fragment]").get(
-        "files", []
-    )
-    if not isinstance(raw, list):
-        raise ValueError(
-            "[tool.pitloom.fragment] 'files' must be an array, got "
-            f"{type(raw).__name__}: {raw!r}"
-        )
-    fragments: list[FragmentConfig] = []
-    for entry in raw:
-        if isinstance(entry, str):
-            if not entry:
-                raise ValueError(
-                    "[tool.pitloom.fragment] 'files' entry must not be an empty string"
-                )
-            fragments.append(FragmentConfig(path=entry))
-        elif isinstance(entry, dict):
-            fragments.append(_read_fragment_entry(entry))
-        else:
-            raise ValueError(
-                "[tool.pitloom.fragment] 'files' entries must each be a "
-                f"string or table, got {type(entry).__name__}: {entry!r}"
-            )
-    return fragments
-
-
-def _read_fragment_entry(entry: dict[str, Any]) -> FragmentConfig:
-    """Parse one ``[tool.pitloom.fragment] files`` table entry.
-
-    Every field here raises ``ValueError`` on the wrong type, matching
-    every sibling ``_read_*``/entry-parser in this file (``_read_creators``,
-    ``_read_content_type_overrides``, ``_read_bool_setting``, ...) --
-    config errors are never silently coerced or defaulted around, only
-    genuinely-absent optional fields get a default.
-    """
-    path = entry.get("path")
-    if not isinstance(path, str) or not path:
-        raise ValueError(
-            "[tool.pitloom.fragment] 'files' table entry is missing a "
-            f"valid 'path' (got {path!r})"
-        )
-    role = entry.get("role")
-    if role is not None and not isinstance(role, str):
-        raise ValueError(
-            "[tool.pitloom.fragment] 'files' entry 'role' must be a "
-            f"string, got {type(role).__name__}: {role!r}"
-        )
-    description = entry.get("description")
-    if description is not None and not isinstance(description, str):
-        raise ValueError(
-            "[tool.pitloom.fragment] 'files' entry 'description' must be "
-            f"a string, got {type(description).__name__}: {description!r}"
-        )
-    required = _read_bool_setting(
-        entry, "required", False, table_path="[tool.pitloom.fragment] 'files' entry"
-    )
-    sha256 = entry.get("sha256")
-    if sha256 is not None and not isinstance(sha256, str):
-        raise ValueError(
-            "[tool.pitloom.fragment] 'files' entry 'sha256' must be a "
-            f"string, got {type(sha256).__name__}: {sha256!r}"
-        )
-    link_to_main = entry.get("link-to-main", entry.get("link_to_main"))
-    if link_to_main is not None and not isinstance(link_to_main, str):
-        raise ValueError(
-            "[tool.pitloom.fragment] 'files' entry 'link-to-main' must be "
-            f"a string, got {type(link_to_main).__name__}: {link_to_main!r}"
-        )
-    return FragmentConfig(
-        path=path,
-        role=role,
-        description=description,
-        required=required,
-        sha256=sha256,
-        link_to_main=link_to_main,
-    )
-
-
 def _apply_no_creation_tool(
     creation_data: dict[str, Any], tools: list[Tool] | None
-) -> list[Tool] | None:
-    """Apply ``[tool.pitloom.creation] no-creation-tool``."""
-    no_creation_tool = creation_data.get("no-creation-tool")
-    if no_creation_tool is None:
-        no_creation_tool = creation_data.get("no_creation_tool")
+) -> tuple[list[Tool] | None, bool]:
+    """The tools ``[tool.pitloom.creation] no-creation-tool`` leaves, and
+    whether it wins over a ``creation-tool`` also set."""
+    key = _present_key(creation_data, ("no-creation-tool", "no_creation_tool"))
+    no_creation_tool = creation_data.get(key)
     if no_creation_tool is not None and not isinstance(no_creation_tool, bool):
-        raise ValueError(
-            "[tool.pitloom.creation] 'no-creation-tool' must be a boolean, "
-            f"got {type(no_creation_tool).__name__}: {no_creation_tool!r}"
-        )
-    return [] if no_creation_tool else tools
+        raise config_invalid(_CREATION.at(key), "boolean", got=no_creation_tool)
+    return ([], bool(tools)) if no_creation_tool else (tools, False)
 
 
-def _check_sbom_basename(value: str | None) -> str | None:
-    """A file name, never a path: a config (possibly a third-party sdist's)
-    must not choose a directory to write to
-    (:func:`pitloom.core.file_names.is_plain_file_name`).
+def _pick_str(
+    *sources: tuple[dict[str, Any], ConfigPlace, tuple[str, ...]],
+) -> tuple[str, ConfigPlace] | None:
+    """Return the first string found by key, scanning sources in order, and
+    the place it was found at.
 
-    Raises:
-        ValueError: *value* is not a plain file name.
-    """
-    if value is not None and not is_plain_file_name(value):
-        raise ValueError(
-            f"[tool.pitloom] 'sbom-basename' must be a file name, not a path: {value!r}"
-        )
-    return value
-
-
-def _pick_str(*sources: tuple[dict[str, Any], tuple[str, ...]]) -> str | None:
-    """Return the first string found by key, scanning sources in order.
+    Each source is a table, its place and the keys to look for.
 
     Raises:
-        ValueError: a key is present with a value that is not a string.
+        pitloom.messages.config.ConfigError: ``config-invalid``: a key is
+            present with a value that is not a string.
     """
-    for source, keys in sources:
+    for source, table, keys in sources:
         for key in keys:
             value = source.get(key)
             if value is None:
                 continue
             if not isinstance(value, str):
-                raise ValueError(
-                    f"[tool.pitloom] {key!r} must be a string, got "
-                    f"{type(value).__name__}: {value!r}"
-                )
-            return value
+                raise config_invalid(table.at(key), "string", got=value)
+            return value, table.at(key)
     return None
 
 
-# pylint: disable=too-many-locals
-def parse_pitloom_config(data: dict[str, Any]) -> PitloomConfig:
-    """Read ``[tool.pitloom]`` settings and return a :class:`PitloomConfig`."""
-    tool_data = _read_table(data, "tool", "[tool]")
-    pitloom_data = _read_table(tool_data, "pitloom", "[tool.pitloom]")
-    creation_data = _read_table(pitloom_data, "creation", "[tool.pitloom.creation]")
+def _picked(picked: tuple[str, ConfigPlace] | None) -> str | None:
+    """The string :func:`_pick_str` found, if any."""
+    return None if picked is None else picked[0]
+
+
+def _read_creation_datetime(
+    creation_data: dict[str, Any], pitloom_data: dict[str, Any]
+) -> str | None:
+    """Read ``creation-datetime`` (in ``[tool.pitloom.creation]`` or
+    ``[tool.pitloom]``): an ISO 8601 date and time, else ``config-invalid``."""
+    picked = _pick_str(
+        (
+            creation_data,
+            _CREATION,
+            ("creation-datetime", "creation_datetime", "datetime"),
+        ),
+        (pitloom_data, _PITLOOM, ("creation-datetime", "creation_datetime")),
+    )
+    # An empty value stays "unset", as every consumer reads it.
+    if picked is not None and picked[0] and iso_datetime_or_none(picked[0]) is None:
+        raise config_invalid(picked[1], "datetime", got=picked[0])
+    return _picked(picked)
+
+
+def _read_describe_relationship(pitloom_data: dict[str, Any]) -> bool | None:
+    """Read ``[tool.pitloom] describe-relationship``; ``None`` when absent."""
+    key = _present_key(pitloom_data, ("describe-relationship", "describe_relationship"))
+    value = pitloom_data.get(key)
+    if value is not None and not isinstance(value, bool):
+        raise config_invalid(_PITLOOM.at(key), "boolean", got=value)
+    return value
+
+
+def parse_pitloom_config(
+    data: dict[str, Any],
+    *,
+    is_setup_cfg: bool = False,
+    source: str | None = None,
+    path: Path | None = None,
+) -> PitloomConfig:
+    """Read ``[tool.pitloom]`` settings and return a :class:`PitloomConfig`.
+
+    *is_setup_cfg* names a refused value's own source table
+    ``[tool:pitloom]``/``[tool:pitloom:creation]`` instead of
+    ``[tool.pitloom]``/``[tool.pitloom.creation]`` -- pass ``True`` only
+    for *data* built from a ``setup.cfg`` ``[tool:pitloom]`` section (see
+    :func:`pitloom.extract.project.setuptools_cfg.setup_cfg_pitloom_config`'s
+    own call), never for a ``pyproject.toml``-derived *data*, whatever
+    that TOML file's own basename happens to be.
+
+    *source* names the file *data* came from in each unknown-key
+    ``WARNING:`` (:func:`~pitloom.core._config_keys.warn_unknown_keys`),
+    which is given before any value is read or checked, and in each error
+    (``FILE=``). *path* is that file, relative to the current directory or
+    absolute, when it is one on disk: what a claim of a setting names. With
+    none (an archive's member, a mapping built in code), such a claim names
+    the calling script.
+
+    Raises:
+        pitloom.messages.config.ConfigError: ``config-invalid`` or
+            ``config-moved``, naming *source* and the spelling of the table
+            as its file writes it (the readers below name neither).
+    """
+    try:
+        return _parse_pitloom_config(
+            data, is_setup_cfg=is_setup_cfg, source=source, path=path
+        )
+    except ConfigError as exc:
+        raise exc.located(source, is_setup_cfg) from None
+
+
+# pylint: disable-next=too-many-locals
+def _parse_pitloom_config(
+    data: dict[str, Any], *, is_setup_cfg: bool, source: str | None, path: Path | None
+) -> PitloomConfig:
+    """:func:`parse_pitloom_config` without the file named in its errors."""
+    tool_data = _read_table(data, "tool", _TOOL)
+    pitloom_data = _read_table(tool_data, "pitloom", _PITLOOM)
+    creation_data = _read_table(pitloom_data, "creation", _CREATION)
 
     _check_moved_creation_keys(pitloom_data, creation_data)
     _check_moved_top_level_tables(pitloom_data)
+    _check_moved_flat_keys(pitloom_data)
+    warn_unknown_keys(pitloom_data, is_setup_cfg=is_setup_cfg, source=source)
 
     fragments = _read_fragments(pitloom_data)
-    ids_file = _read_ids_file(pitloom_data)
+    id_registry = _read_id_registry(pitloom_data)
     (
         provenance_format,
         provenance_schema,
@@ -472,38 +339,39 @@ def parse_pitloom_config(data: dict[str, Any]) -> PitloomConfig:
     ) = _read_provenance_settings(pitloom_data)
     enrich_local = _read_enrich_settings(pitloom_data)
     extract_file_header = _read_extract_file_header(pitloom_data)
-    update_registry = _read_update_registry(pitloom_data)
+    scan_model_usage = _read_scan_model_usage(pitloom_data)
+    max_model_extract_bytes = _read_max_model_extract_bytes(pitloom_data)
+    max_dataset_hash_bytes = _read_max_dataset_hash_bytes(pitloom_data)
+    max_download_bytes = _read_max_download_bytes(pitloom_data)
+    update_id_registry = _read_update_id_registry(pitloom_data)
     (
         content_type_enabled,
-        content_type_method,
+        content_type_detector,
         content_type_overrides,
-    ) = _read_content_type_settings(pitloom_data)
+    ) = _read_content_type_settings(pitloom_data, path=path, is_setup_cfg=is_setup_cfg)
     pretty = _read_bool_setting(pitloom_data, "pretty", default=False)
-    desc_rel = pitloom_data.get("describe-relationship")
-    if desc_rel is None:
-        desc_rel = pitloom_data.get("describe_relationship")
-    if desc_rel is not None:
-        if not isinstance(desc_rel, bool):
-            raise ValueError(
-                f"[tool.pitloom] describe-relationship must be a boolean, got "
-                f"{type(desc_rel).__name__}: {desc_rel!r}"
-            )
-    sbom_basename = _check_sbom_basename(
-        _pick_str((pitloom_data, ("sbom-basename",))) or None
+    desc_rel = _read_describe_relationship(pitloom_data)
+    sbom_basename, sbom_basename_given = checked_basename_setting(
+        _picked(_pick_str((pitloom_data, _PITLOOM, ("sbom-basename",))))
     )
     offline = _read_offline_setting(pitloom_data)
     use_lockfile = _read_use_lockfile_setting(pitloom_data)
 
     creators = _read_creators(pitloom_data)
-    tools = _apply_no_creation_tool(creation_data, _read_tools(pitloom_data))
-
-    creation_datetime = _pick_str(
-        (creation_data, ("creation-datetime", "creation_datetime", "datetime")),
-        (pitloom_data, ("creation-datetime", "creation_datetime")),
+    tools, tools_unused = _apply_no_creation_tool(
+        creation_data, _read_tools(pitloom_data)
     )
-    creation_comment = _pick_str(
-        (creation_data, ("creation-comment", "creation_comment", "comment")),
-        (pitloom_data, ("creation-comment", "creation_comment")),
+
+    creation_datetime = _read_creation_datetime(creation_data, pitloom_data)
+    creation_comment = _picked(
+        _pick_str(
+            (
+                creation_data,
+                _CREATION,
+                ("creation-comment", "creation_comment", "comment"),
+            ),
+            (pitloom_data, _PITLOOM, ("creation-comment", "creation_comment")),
+        )
     )
 
     return PitloomConfig(
@@ -511,12 +379,17 @@ def parse_pitloom_config(data: dict[str, Any]) -> PitloomConfig:
         fragments=fragments,
         describe_relationship=desc_rel,
         sbom_basename=sbom_basename,
+        sbom_basename_given=sbom_basename_given,
         creators=creators,
         tools=tools,
+        tools_unused=(
+            ConfigSource.of(source or _PITLOOM.text, path) if tools_unused else None
+        ),
         creation_datetime=creation_datetime,
         creation_comment=creation_comment,
-        ids_file=ids_file,
-        update_registry=update_registry,
+        id_registry=id_registry,
+        update_id_registry=update_id_registry,
+        table_keys=frozenset(pitloom_data),
         provenance_format=provenance_format,
         provenance_schema=provenance_schema,
         provenance_detail=provenance_detail,
@@ -524,22 +397,44 @@ def parse_pitloom_config(data: dict[str, Any]) -> PitloomConfig:
         provenance_max_source_metadata_bytes=provenance_max_metadata_bytes,
         enrich_local=enrich_local,
         extract_file_header=extract_file_header,
+        scan_model_usage=scan_model_usage,
+        max_model_extract_bytes=max_model_extract_bytes,
+        max_dataset_hash_bytes=max_dataset_hash_bytes,
+        max_download_bytes=max_download_bytes,
         content_type_enabled=content_type_enabled,
-        content_type_method=content_type_method,
+        content_type_detector=content_type_detector,
         content_type_overrides=content_type_overrides,
+        license_variant=_read_license_variant(pitloom_data),
+        read_dependency_license_files=_read_dependency_license_files(pitloom_data),
         offline=offline,
         use_lockfile=use_lockfile,
+        accept_url_credentials=read_accept_key(pitloom_data),
+        url_credentials=read_mode_key(pitloom_data),
     )
 
 
-def read_pitloom_config(pyproject_path: Path) -> PitloomConfig:
-    """Read ``[tool.pitloom]`` settings directly from a ``pyproject.toml`` file."""
-    if not pyproject_path.exists():
-        raise FileNotFoundError(f"pyproject.toml not found at {pyproject_path}")
+def read_pitloom_config(
+    pyproject_path: Path, *, source: str | None = None
+) -> PitloomConfig:
+    """Read ``[tool.pitloom]`` settings directly from a ``pyproject.toml`` file.
 
-    data: dict[str, Any] = load_toml_file(pyproject_path)
+    *source* is the file as the messages name it (``FILE=``): *pyproject_path*
+    as given when ``None``.
 
-    return parse_pitloom_config(data)
+    Raises:
+        FileNotFoundError: *pyproject_path* does not exist.
+        ValueError: the file is not valid TOML (``config-malformed``), cannot
+            be read (``file-unreadable``) or its settings are invalid.
+    """
+    data: dict[str, Any] = load_project_toml(
+        pyproject_path, kind="pyproject.toml", use=CONFIG_USE
+    )
+
+    return parse_pitloom_config(
+        data,
+        source=str(pyproject_path) if source is None else source,
+        path=pyproject_path,
+    )
 
 
 #: Where :func:`select_project_config` took the config from.

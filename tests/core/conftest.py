@@ -1,4 +1,27 @@
-# ruff: noqa: F403, F405
+# SPDX-FileContributor: Arthit Suriyawongkul
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: Apache-2.0
+
+"""Shared helpers for the tests under tests/core/.
+
+Fragment-merge helpers verify that informational fields from SPDX 3
+fragment files are not dropped during the stitch/merge step.
+
+Fixtures live in tests/fixtures/fragments/:
+
+- ai-model-fragment.spdx3.json -- ai_AIPackage with full AI metadata
+- dataset-fragment.spdx3.json -- dataset_DatasetPackage with dataset metadata
+- training-run-fragment.spdx3.json -- loom.run()-style combined fragment:
+  ai_AIPackage + 2 datasets + trainedOn/testedOn
+
+The spdx-python-model library serialises anonymous (blank) node objects --
+DictionaryEntry, ai_EnergyConsumption, ai_EnergyConsumptionDescription -- as
+separate @graph entries referenced by blank-node IDs like ``_:DictionaryEntry0``.
+The ``_resolve`` / ``_entries`` helpers below dereference those IDs so that
+tests can navigate nested structures without depending on blank-node internals.
+"""
+
 from __future__ import annotations
 
 import json
@@ -8,7 +31,6 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from pitloom import loom
-from pitloom.assemble.spdx3.document import build
 from pitloom.assemble.spdx3.fragments import merge_fragments
 from pitloom.core.ai_metadata import AiModelFormat
 from pitloom.core.config import FragmentConfig
@@ -16,9 +38,14 @@ from pitloom.core.creation import CreationMetadata, Creator
 from pitloom.core.document import DocumentModel
 from pitloom.core.project import ProjectFile, ProjectMetadata
 from pitloom.export.spdx3_json import Spdx3JsonExporter
-from pitloom.ids import IdRegistry
-
-"Tests for SBOM fragment merging -- verifies that informational fields\nfrom SPDX 3 fragment files are not dropped during the stitch/merge step.\n\nFixtures live in tests/fixtures/fragments/:\n  ai-model-fragment.spdx3.json       -- ai_AIPackage with full AI metadata\n  dataset-fragment.spdx3.json        -- dataset_DatasetPackage with dataset metadata\n  training-run-fragment.spdx3.json   -- loom.run()-style combined fragment:\n                                        ai_AIPackage + 2 datasets + trainedOn/testedOn\n\nImplementation note\n-------------------\nThe spdx-python-model library serialises anonymous (blank) node objects --\nDictionaryEntry, ai_EnergyConsumption, ai_EnergyConsumptionDescription -- as\nseparate @graph entries referenced by blank-node IDs like ``_:DictionaryEntry0``.\nThe ``_resolve`` / ``_entries`` helpers below dereference those IDs so that\ntests can navigate nested structures without depending on blank-node internals.\n"  # noqa: E501
+from pitloom.id_registry import (
+    DATASET_PACKAGE_TYPE,
+    DEFAULT_ID_REGISTRY_FILENAME,
+    IdRegistry,
+)
+from tests._assembling import build
+from tests._license_graph import license_value, text_behind
+from tests.provenance_helpers import statement_entries
 
 _FRAGMENTS_DIR = Path(__file__).parent.parent / "fixtures" / "fragments"
 
@@ -94,9 +121,45 @@ def _metrics(
     return {e["key"]: e["value"] for e in _entries(element, "ai_metric", index)}
 
 
-_PYPROJECT_TEMPLATE = '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n\n[project]\nname = "fragment-e2e-app"\nversion = "0.1.0"\ndescription = "End-to-end fragment test app"\n\n[tool.pitloom]\npretty = true\n\n[tool.pitloom.fragment]\nfiles = [\n    "ai-model-fragment.spdx3.json",\n    "training-run-fragment.spdx3.json",\n]\n'  # noqa: E501
+_PYPROJECT_TEMPLATE = """\
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
-_UNIFY_PYPROJECT = '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n\n[project]\nname = "fragdemo"\nversion = "0.1.0"\ndescription = "Fragment unification test app"\n\n[tool.hatch.build.targets.wheel]\npackages = ["src/fragdemo"]\n\n[tool.pitloom.fragment]\nfiles = [\n    "fragments/01_preprocess.spdx3.json",\n    "fragments/02_train.spdx3.json",\n]\n'  # noqa: E501
+[project]
+name = "fragment-e2e-app"
+version = "0.1.0"
+description = "End-to-end fragment test app"
+
+[tool.pitloom]
+pretty = true
+
+[tool.pitloom.fragment]
+files = [
+    "ai-model-fragment.spdx3.json",
+    "training-run-fragment.spdx3.json",
+]
+"""
+
+_UNIFY_PYPROJECT = """\
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fragdemo"
+version = "0.1.0"
+description = "Fragment unification test app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fragdemo"]
+
+[tool.pitloom.fragment]
+files = [
+    "fragments/01_preprocess.spdx3.json",
+    "fragments/02_train.spdx3.json",
+]
+"""
 
 
 def _fixed_creation() -> CreationMetadata:
@@ -125,26 +188,34 @@ def _run_unify_pipeline(tmppath: Path) -> None:
     """Simulate the two-stage loom pipeline with a shared ID registry."""
     registry = IdRegistry.new("fragdemo")
     registry.generate([Path("src"), Path("data")], tmppath)
-    registry.register_entity("demo-model", "ai_AIPackage")
-    registry.save(tmppath / "loom-ids.json")
+    registry.register("ai_AIPackage", "demo-model")
+    for dataset in ("data/raw.txt", "data/train.txt"):  # `-e NAME:TYPE`
+        registry.register(DATASET_PACKAGE_TYPE, dataset)
+    registry_path = tmppath / DEFAULT_ID_REGISTRY_FILENAME
+    registry.save(registry_path)
     with patch(
         "pitloom._loom_active_run._get_caller_script_path",
         return_value="src/fragdemo/preprocess.py",
     ):
-        with loom.run(tmppath / "fragments" / "01_preprocess.spdx3.json") as run:
+        with loom.run(
+            tmppath / "fragments" / "01_preprocess.spdx3.json",
+            id_registry=registry_path,
+        ) as run:
             run.add_input_dataset("data/raw.txt")
             run.add_output_dataset("data/train.txt")
     with patch(
         "pitloom._loom_active_run._get_caller_script_path",
         return_value="src/fragdemo/train.py",
     ):
-        with loom.run(tmppath / "fragments" / "02_train.spdx3.json") as run:
+        with loom.run(
+            tmppath / "fragments" / "02_train.spdx3.json", id_registry=registry_path
+        ) as run:
             run.set_model("demo-model", model_type="supervised")
             run.add_dataset("data/train.txt")
             run.add_validation_dataset("data/raw.txt")
 
 
-"Integration tests for SBOM generation."
+# Integration tests for SBOM generation.
 
 
 def _build_graph_for_files(files: list[ProjectFile]) -> list[dict[str, object]]:
@@ -173,8 +244,9 @@ def _find_file_element(
 def _annotation_fields_for(
     graph: list[dict[str, object]], subject_spdx_id: object
 ) -> dict[str, dict[str, str]] | None:
-    """Return the decoded ``fields`` map of the ``provenance/fields/1``
-    Annotation on *subject_spdx_id*, or ``None`` if there isn't one."""
+    """Return the entries of the ``provenance/fields`` Annotation on
+    *subject_spdx_id* (version 2's two maps merged), or ``None`` if there
+    isn't one."""
     for element in graph:
         if element.get("type") != "Annotation":
             continue
@@ -184,7 +256,7 @@ def _annotation_fields_for(
         assert isinstance(raw_statement, str)
         statement = json.loads(raw_statement)
         if statement.get("kind") == "fields":
-            return cast("dict[str, dict[str, str]]", statement["fields"])
+            return cast("dict[str, dict[str, str]]", statement_entries(statement))
     return None
 
 
@@ -224,10 +296,24 @@ _AI_LICENSE_CASES: list[tuple[str, str, str]] = [
 ]
 
 
+#: Literal expectations: lower-case id -> its SPDX spelling (an expression);
+#: any other id (``llama3``, ``openrail++``) stays text as written.
+_SPDX_CASE: dict[str, str] = {
+    "apache-2.0": "Apache-2.0",
+    "mit": "MIT",
+    "bsd-3-clause": "BSD-3-Clause",
+    "cc-by-4.0": "CC-BY-4.0",
+    "cc-by-nc-4.0": "CC-BY-NC-4.0",
+    "cc-by-sa-4.0": "CC-BY-SA-4.0",
+    "cc0-1.0": "CC0-1.0",
+}
+
+
 def _check_license_relationships(
     graph: list[dict[str, Any]], ai_pkg_id: str, license_id: str
 ) -> None:
-    """Assert hasDeclaredLicense or hasConcludedLicense relationship exists."""
+    """Assert one hasDeclaredLicense and no hasConcludedLicense: a model's
+    own metadata or its card is the model's own statement."""
     rels = [e for e in graph if e.get("type") == "Relationship"]
     declared = [
         r
@@ -241,19 +327,31 @@ def _check_license_relationships(
         if r.get("relationshipType") == "hasConcludedLicense"
         and r.get("from") == ai_pkg_id
     ]
-    assert len(declared) + len(concluded) == 1, (
-        f"expected exactly one license relationship, got {len(declared)} declared and {len(concluded)} concluded"  # noqa: E501
+    assert (len(declared), len(concluded)) == (1, 0), (
+        "expected one declared license relationship, got "
+        f"{len(declared)} declared and {len(concluded)} concluded"
     )
-    license_rel = declared[0] if declared else concluded[0]
+    license_rel = declared[0]
     license_spdx_id = license_rel["to"][0]
     license_elems = [
         e
         for e in graph
-        if e.get("type") == "simplelicensing_SimpleLicensingText"
+        if e.get("type")
+        in ("simplelicensing_LicenseExpression", "simplelicensing_SimpleLicensingText")
         and e.get("spdxId") == license_spdx_id
     ]
     assert len(license_elems) == 1
-    assert license_elems[0]["simplelicensing_licenseText"] == license_id
+    by_id = {e["spdxId"]: e for e in graph if "spdxId" in e}
+    license_elems = [text_behind(by_id, license_elems[0])]
+    # A valid id is recorded in its SPDX case ("mit" -> "MIT") as an
+    # expression; anything else stays text as written.
+    spdx_case = _SPDX_CASE.get(license_id.lower())
+    assert license_elems[0]["type"] == (
+        "simplelicensing_LicenseExpression"
+        if spdx_case
+        else "simplelicensing_SimpleLicensingText"
+    )
+    assert license_value(license_elems[0]) == (spdx_case or license_id)
     spdx_docs = [e for e in graph if e.get("type") == "SpdxDocument"]
     assert "simpleLicensing" in spdx_docs[0]["profileConformance"]
 
@@ -284,8 +382,14 @@ def _write_smoke_project(tmppath: Path, *, enrich_local: bool = False) -> Path:
     )
     enrich_toml = "[tool.pitloom]\nenrich = true\n" if enrich_local else ""
     (tmppath / "pyproject.toml").write_text(
-        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n\n[project]\nname = "smoke-project"\nversion = "0.1.0"\n\n[tool.hatch.build.targets.wheel]\npackages = ["src/smoke_project"]\n\n'  # noqa: E501
-        + enrich_toml
+        "[build-system]\n"
+        'requires = ["hatchling"]\n'
+        'build-backend = "hatchling.build"\n\n'
+        "[project]\n"
+        'name = "smoke-project"\n'
+        'version = "0.1.0"\n\n'
+        "[tool.hatch.build.targets.wheel]\n"
+        'packages = ["src/smoke_project"]\n\n' + enrich_toml
     )
     return model_path
 
@@ -310,7 +414,8 @@ _AI_MODEL_FIXTURES: list[Path] = [
     p
     for d in _AI_MODEL_DIRS
     for p in sorted((_AI_MODEL_ROOT / d).glob("*"))
-    if p.is_file() and p.suffix != ""
+    # A generator script beside the fixtures is no model file.
+    if p.is_file() and p.suffix not in ("", ".py")
 ]
 
 

@@ -5,46 +5,87 @@
 
 """Entry points for resolving a project's metadata and Pitloom config.
 
-:func:`read_project` tries ``pyproject.toml`` first, then
-``setup.cfg``/``setup.py``, or reads an sdist archive (.tar.gz, .zip), so
-both the CLI (:mod:`pitloom.__main__`) and the library entry point
-(:func:`pitloom.assemble.generate_project_sbom`) resolve project metadata
-the same way. :func:`resolve_project_with_lockfile` additionally decides
-the lock/pin cascade from a tri-state (CLI-flag-shaped) setting -- see its
-own docstring.
+:func:`read_project` reads a project directory (``pyproject.toml``, else
+``setup.cfg``/``setup.py``) or an sdist archive (.tar.gz, .zip), so the CLI
+and the library resolve project metadata the same way.
+:func:`resolve_project_with_lockfile` also decides the lock/pin cascade from
+a ``use_lockfile`` setting that may be unset.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from pathlib import Path
 
+from pitloom.core._project_toml import load_project_toml
 from pitloom.core.config import (
     PYPROJECT_SOURCE,
     PitloomConfig,
     pyproject_config_applies,
     select_project_config,
 )
+from pitloom.core.current_dir import current_dir
 from pitloom.core.project import (
     ProjectMetadata,
     is_sdist_archive,
     merge_project_metadata,
 )
-from pitloom.extract._toml_io import load_toml_file
+from pitloom.core.quote_source import quote_source
+from pitloom.extract._core_metadata import folder_metadata_source
+from pitloom.extract._license import apply_in_package_license_files
+from pitloom.extract._license_detect import read_license_sources
 from pitloom.extract.lock import apply_locked_dependencies
 from pitloom.extract.project._installed_reconcile import reconcile_installed_metadata
+from pitloom.extract.project._readable import refuse_unreadable_project
 from pitloom.extract.project.installed import (
     _discover_candidate,
-    _parse_installed_metadata,
+    parse_marker_file,
 )
 from pitloom.extract.project.pyproject import read_pyproject
 from pitloom.extract.project.sdist import read_sdist
 from pitloom.extract.project.setuptools import read_setuptools
+from pitloom.messages import CodedFileNotFoundError, CodedValueError, emit
+from pitloom.messages.metadata import (
+    METADATA_INVALID,
+    METADATA_USE,
+    PROJECT_NAME_MISSING,
+    PROJECT_NO_NAME_LINE,
+    PYPROJECT_NAME_LINE,
+)
+from pitloom.messages.targets import (
+    PROJECT_NOT_FOUND,
+    PROJECT_NOT_FOUND_LINE,
+    input_exists,
+    input_not_found,
+)
 
 log = logging.getLogger(__name__)
 
 
-# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def _say_fallback(pyproject_path: Path, has_project: bool) -> None:
+    """Say why *pyproject_path* gave no metadata and setup.cfg/setup.py are
+    read instead. A ``[project]`` table (*has_project*) with no usable name
+    is a refusal of PEP 621, a ``WARNING:``; none at all (a legacy layout
+    declaring only ``[build-system]``) is the normal case for a setuptools
+    project: absent data, said at ``DEBUG`` only."""
+    if has_project:
+        emit(
+            log,
+            METADATA_INVALID,
+            logging.WARNING,
+            line=PROJECT_NO_NAME_LINE,
+            file=pyproject_path,
+        )
+    else:
+        log.debug(
+            "%s has no [project] table and no [tool.poetry] fallback; "
+            "reading setup.cfg/setup.py instead",
+            quote_source(pyproject_path),
+        )
+
+
+# pylint: disable-next=too-many-arguments
 def _fallback_to_setuptools(
     project_path: Path,
     metadata: ProjectMetadata,
@@ -64,42 +105,19 @@ def _fallback_to_setuptools(
     returns; the same shape ``_models_wheel.py``'s file-discovery dispatch
     already treats as "no static pyproject.toml config" (see
     ``has_resolvable_pyproject_config()``).
-
-    Split out of :func:`read_project` purely to keep that function's own
-    cognitive-complexity ratchet -- no behavior split, just a named step.
     """
+    data = load_project_toml(pyproject_path, kind="pyproject.toml", use=METADATA_USE)
     if not quiet:
-        log.warning(
-            "%s has no usable [project] table and no [tool.poetry] "
-            "fallback -- falling back to setup.cfg/setup.py metadata "
-            "instead of an empty pyproject.toml-only result",
-            pyproject_path,
-        )
-    # read_pyproject() may have already resolved locked_dependencies from
-    # poetry.lock -- via _try_read_poetry()'s own "[tool.poetry] couldn't
-    # be parsed, but still apply poetry.lock's resolved dependencies"
-    # path, the exact case that leads here (an empty name with real
-    # poetry.lock data already attached). Never silently drop a real
-    # result just because metadata itself had to come from
-    # setup.cfg/setup.py instead: without this, a lower-priority lock/pin
-    # format could also silently win the cascade below in poetry.lock's
-    # place, since apply_locked_dependencies() would see no prior result
-    # at all on the replaced metadata.
-    #
-    # merge_project_metadata() (not a hand-rolled per-field carry-over)
-    # does this generically for every ProjectMetadata field, `name`
-    # always primary's (read_setuptools()'s -- the real resolved name)
-    # and `locked_dependencies`/`provenance` falling back to secondary's
-    # (the pre-swap `metadata`) when primary's own is empty -- the same
-    # mechanism already used for the analogous [tool.pitloom]-config
-    # carry-over just below, generalized so a future field needing the
-    # same treatment doesn't need a third hand-copied carry-over here.
+        _say_fallback(pyproject_path, "project" in data)
+    # read_pyproject() may already have resolved locked_dependencies from
+    # poetry.lock (the unparseable-[tool.poetry] path that leads here).
+    # merge_project_metadata() carries that result over to the setuptools
+    # metadata (``name`` stays read_setuptools()'s) so a lower-priority
+    # lock/pin format cannot win the cascade in poetry.lock's place.
     pre_setuptools_metadata = metadata
     # Decide first: setup.cfg's [tool:pitloom] is parsed only when it is the
     # one that applies, as for an sdist -- an unused one cannot fail the run.
-    pyproject_applies = read_config and pyproject_config_applies(
-        load_toml_file(pyproject_path)
-    )
+    pyproject_applies = read_config and pyproject_config_applies(data)
     metadata, setuptools_pitloom_config = read_setuptools(
         project_path, quiet=quiet, read_config=read_config and not pyproject_applies
     )
@@ -118,13 +136,39 @@ def _fallback_to_setuptools(
     return metadata, pitloom_config, setup_cfg if setup_cfg.exists() else setup_py
 
 
+def _require_project_name(
+    pyproject_path: Path, metadata: ProjectMetadata, *, required: bool
+) -> None:
+    """Refuse a ``[project]`` table with no name (*metadata* has none), called
+    only when no setup.cfg or setup.py can name the project: PEP 621 requires
+    ``name``, and an empty-named package would drop the table's version and
+    dependencies. Not *required* (a config-only read), nothing is checked.
+
+    A file with no ``[project]`` table (``[build-system]`` only) is left to
+    the caller: it names nothing, but is no PEP 621 error.
+
+    Raises:
+        pitloom.messages.CodedValueError: ``project-name-missing``.
+    """
+    if not required or metadata.name:
+        return
+    data = load_project_toml(pyproject_path, kind="pyproject.toml", use=METADATA_USE)
+    if "project" in data:
+        raise CodedValueError(
+            PROJECT_NAME_MISSING, line=PYPROJECT_NAME_LINE, file=pyproject_path
+        )
+
+
+# pylint: disable-next=too-many-arguments
 def read_project(
     project_path: Path,
     *,
     include_locked_dependencies: bool = True,
     include_installed_metadata: bool = True,
+    include_license_files: bool = True,
     quiet: bool = False,
     read_config: bool = True,
+    require_name: bool = True,
 ) -> tuple[ProjectMetadata, PitloomConfig, Path | None]:
     """Resolve project metadata and Pitloom config from *project_path*.
 
@@ -135,56 +179,48 @@ def read_project(
     Otherwise, treats *project_path* as a directory and tries
     ``pyproject.toml`` first, then ``setup.cfg``/``setup.py``.
 
-    For every directory-based resolution (not the sdist-archive case),
-    also overlays a sibling lock/pin file's resolved dependencies onto
-    the result via a single, shared call to
-    :func:`pitloom.extract.lock.cascade.apply_locked_dependencies`
-    -- applied uniformly regardless of which metadata source won, since
-    some lock formats (``Pipfile.lock``, pinned ``requirements.txt``)
-    pair with a bare ``setup.py`` in real projects, never ``pyproject.toml``.
-
-    ``include_locked_dependencies`` lets a build-stage or config-only
-    caller (e.g. ``embed-wheel``, or a shared CLI helper that only wants
-    ``[tool.pitloom]`` settings and discards the metadata) explicitly opt
-    out of *every* lock/pin source -- source-stage lock/pin data must
-    never leak into a build-stage SBOM, and skipping this also skips its
-    file I/O for a caller that would discard the result anyway. It's
-    forwarded to :func:`pitloom.extract.project.pyproject.read_pyproject` (which
-    forwards it again to
-    :func:`pitloom.extract.project.pyproject._try_read_poetry` for
-    ``poetry.lock``, gated by that function's own identically-named
-    parameter) *and* used directly here to gate
-    :func:`pitloom.extract.lock.cascade.apply_locked_dependencies`
-    for every other format -- one flag controls both, not two
-    independently-set ones that happen to share a name.
+    For a directory (not an sdist), the resolved dependencies of a sibling
+    lock/pin file are overlaid onto the result by
+    :func:`pitloom.extract.lock.cascade.apply_locked_dependencies`, whichever
+    metadata source won: some lock formats (``Pipfile.lock``, pinned
+    ``requirements.txt``) pair with a bare ``setup.py``.
 
     Args:
         project_path: Project root directory or sdist archive path.
         include_locked_dependencies: Whether to read any lock/pin file's
-            resolved dependencies at all -- ``poetry.lock`` included
-            (default ``True``). Pass ``False`` from any build-stage or
-            metadata-discarding caller.
+            resolved dependencies at all, ``poetry.lock`` included (default
+            ``True``). Pass ``False`` from a build-stage caller (source-stage
+            lock data must not reach a build-stage SBOM) or one that discards
+            the metadata (``embed-wheel``, a config-only read). It gates both
+            :func:`~pitloom.extract.project.pyproject.read_pyproject`'s
+            ``poetry.lock`` read and the cascade for every other format.
         include_installed_metadata: Whether to search *project_path* for an
-            in-tree ``.egg-info``/``.dist-info`` (a build backend's
-            editable-install byproduct -- see
+            in-tree ``.egg-info``/``.dist-info`` (see
             :mod:`pitloom.extract.project.installed`) and reconcile it into
-            the result (default ``True``). Pass ``False`` from any
-            build-stage or metadata-discarding caller, purely to skip the
-            new filesystem globbing -- same rationale as
-            ``include_locked_dependencies``, but a separate flag: the two
-            gate genuinely different sources (a lock/pin file vs. an
-            in-tree installed-metadata directory) that happen to share the
-            same "skip for a caller that discards the result" rationale,
-            not one another's setting.
+            the result (default ``True``). Independent of
+            *include_locked_dependencies*; pass ``False`` from a caller that
+            discards the metadata, to skip the filesystem search.
+        include_license_files: Whether to read the project's own licence
+            files and copyright notices once every metadata source is
+            settled (default ``True``;
+            :func:`~pitloom.extract._license.apply_in_package_license_files`).
+            Pass ``False`` from a caller that discards the licence, so no
+            line speaks of a licence the output does not use.
         quiet: Suppress this read's own ``WARNING:`` lines (default
-            ``False``). For a caller re-reading the same, already-read
-            *project_path* a second time and only interested in a setting
-            unrelated to the warning's cause -- never for a caller doing
-            the only read that will happen.
+            ``False``). For a caller whose result is discarded or whose
+            warnings another read of the same *project_path* emits (a
+            config peek, a registry peek) -- never for the one read whose
+            metadata is used.
         read_config: Whether to parse the project's own ``[tool.pitloom]``
             (default ``True``). Pass ``False`` when an explicit config
             replaces it: the defaults are returned instead, so a fault in
             the replaced config cannot fail the read.
+        require_name: Whether a ``pyproject.toml`` ``[project]`` table with
+            no name (and no setup.cfg or setup.py to name the project)
+            raises ``project-name-missing`` (default ``True``). Pass
+            ``False`` only from a config-only read that discards the
+            metadata (an ID registry or ``url-credentials`` peek): the
+            name gates the SBOM, not the ``[tool.pitloom]`` config.
 
     Returns:
         A 3-tuple of:
@@ -198,21 +234,26 @@ def read_project(
           has no config member (or *read_config* is off).
 
     Raises:
-        FileNotFoundError: If *project_path* does not exist or no valid project
-            config is found.
-        ValueError: If config is malformed.
+        FileNotFoundError: If *project_path* does not exist, or no valid
+            project config is found (a
+            :class:`~pitloom.messages.CodedFileNotFoundError`,
+            ``project-not-found``).
+        pitloom.messages.CodedOSError: The system refuses *project_path*
+            (``file-unreadable``, ``dir-unlistable``).
+        ValueError: If config is malformed, or (with *require_name*) a
+            ``[project]`` table has no name
+            (:class:`~pitloom.messages.CodedValueError`,
+            ``project-name-missing``).
     """
-    if not project_path.exists():
-        raise FileNotFoundError(f"Project path not found: {project_path}")
+    if not input_exists(project_path):
+        raise input_not_found("project path", project_path)
+    refuse_unreadable_project(project_path)
 
     if is_sdist_archive(project_path):
-        contents = read_sdist(project_path, read_config=read_config)
-        contents.metadata.files = contents.files
-        member = contents.config_member
-        return (
-            contents.metadata,
-            contents.config,
-            None if member is None else project_path / member,
+        return _read_sdist_project(
+            project_path,
+            read_config=read_config,
+            include_license_files=include_license_files,
         )
 
     setup_cfg = project_path / "setup.cfg"
@@ -239,6 +280,7 @@ def read_project(
                 read_config=read_config,
             )
         else:
+            _require_project_name(pyproject_path, metadata, required=require_name)
             config_path = pyproject_path
     elif setup_cfg.exists() or setup_py.exists():
         metadata, pitloom_config = read_setuptools(
@@ -246,8 +288,12 @@ def read_project(
         )
         config_path = setup_cfg if setup_cfg.exists() else setup_py
     else:
-        raise FileNotFoundError(
-            f"No pyproject.toml, setup.cfg, or setup.py found in {project_path}"
+        if not project_path.is_absolute():
+            # A removed current directory still stats as "." but lists
+            # nothing: say it is gone, not that it holds no project.
+            current_dir()
+        raise CodedFileNotFoundError(
+            PROJECT_NOT_FOUND, line=PROJECT_NOT_FOUND_LINE, path=project_path
         )
 
     if include_locked_dependencies:
@@ -255,8 +301,38 @@ def read_project(
 
     if include_installed_metadata and metadata.name:
         metadata = _apply_installed_metadata(metadata, project_path, quiet=quiet)
-
+    if include_license_files:
+        _apply_license_files(metadata, project_path)
     return metadata, pitloom_config, config_path
+
+
+def _read_sdist_project(
+    sdist_path: Path, *, read_config: bool, include_license_files: bool
+) -> tuple[ProjectMetadata, PitloomConfig, Path | None]:
+    """:func:`read_project`'s result for the sdist archive *sdist_path*."""
+    contents = read_sdist(
+        sdist_path,
+        read_config=read_config,
+        include_license_files=include_license_files,
+    )
+    contents.metadata.files = contents.files
+    member = contents.config_member
+    return (
+        contents.metadata,
+        contents.config,
+        None if member is None else sdist_path / member,
+    )
+
+
+def _apply_license_files(metadata: ProjectMetadata, project_path: Path) -> None:
+    """Read *project_path*'s own licence files and copyright notices into
+    *metadata* once every metadata source is settled, as an sdist's reader
+    does: a licence file never fills a placeholder another source states a
+    licence over (:func:`~pitloom.extract._license.apply_in_package_license_files`)."""
+    found = read_license_sources(project_path)
+    apply_in_package_license_files(
+        metadata, found.members, project=project_path, tried=found.tried
+    )
 
 
 def _apply_installed_metadata(
@@ -267,25 +343,18 @@ def _apply_installed_metadata(
     *metadata*, if found. Returns *metadata* unchanged when nothing is
     found.
 
-    Split out of :func:`read_project` purely to keep that function's own
-    branch/local count under this repo's complexity ratchet -- no
-    behavior split, just a named step.
-
-    Uses :func:`~pitloom.extract.project.installed._discover_candidate`
-    directly (not the public, tuple-returning
-    :func:`~pitloom.extract.project.installed.find_installed_metadata_candidate`)
-    so the winning candidate's already-parsed
-    :class:`email.message.Message` is reused for parsing here, instead of
-    re-reading and re-parsing the exact same marker file a second time.
+    Uses :func:`~pitloom.extract.project.installed._discover_candidate`, not
+    the tuple-returning
+    :func:`~pitloom.extract.project.installed.find_installed_metadata_candidate`,
+    so the winning candidate's already-parsed :class:`email.message.Message`
+    is reused rather than parsed again.
     """
     candidate = _discover_candidate(project_path, metadata.name, quiet=quiet)
     if candidate is None:
         return metadata
-    source_label = f"Source: {candidate.label} | File: {candidate.marker_path.name}"
-    installed = _parse_installed_metadata(candidate.message, source_label)
-    return reconcile_installed_metadata(
-        metadata, installed, candidate.label, project_path, quiet=quiet
-    )
+    source = folder_metadata_source(candidate.marker_path.name, candidate.label)
+    installed = parse_marker_file(candidate.message, source, candidate.marker_path)
+    return reconcile_installed_metadata(metadata, installed, project_path, quiet=quiet)
 
 
 def resolve_project_with_lockfile(
@@ -299,42 +368,27 @@ def resolve_project_with_lockfile(
     use-lockfile``.
 
     *explicit_config* (``--config``, ``pitloom_config=``) replaces the
-    project's own ``[tool.pitloom]``, which is then not parsed at all, and
-    is returned as the config; the returned path is still the project's
-    own. This function never warns:
-    a given *use_lockfile* that has no effect (an sdist) is settled by the
-    caller's inert-option check.
+    project's own ``[tool.pitloom]``, which is then not parsed, and is
+    returned as the config; the returned path is still the project's own.
+    A *use_lockfile* that decided is the returned config's ``use_lockfile``.
+    A given *use_lockfile* that has no effect (an sdist) is settled by the
+    caller's inert-option check, not here.
 
-    The cascade decision has to be known before the real metadata read
-    runs, but ``[tool.pitloom] use-lockfile`` only becomes known *from* a
-    :func:`read_project` call -- so when *use_lockfile* is ``None``, this
-    "peeks" the config first via a
-    ``include_locked_dependencies=False`` read (skips lock-file I/O only
-    -- ``include_installed_metadata`` deliberately stays at its default,
-    see the comment below), then only re-reads for real when that config
-    says the cascade should run. That re-read is passed ``quiet=True``: it
-    parses the same file the peek just did, so any ``WARNING:`` its
-    content triggers was already emitted once by the peek -- re-emitting
-    it would violate this repo's "one grep-able line per event"
-    CLI-output contract. An sdist archive target skips the peek/reread
-    dance entirely: :func:`read_project` ignores
-    *include_locked_dependencies* for sdist targets (no lock/pin cascade
-    support for archives yet), so peeking would always see the cascade as
-    "on" and re-read (and re-extract the archive) for an identical result.
+    ``[tool.pitloom] use-lockfile`` is known only after a read, so with
+    *use_lockfile* ``None`` this first reads with
+    ``include_locked_dependencies=False`` (the "peek": no lock-file I/O) and
+    reads again only when that config turns the cascade on. The second read
+    is ``quiet=True``: the peek already logged the warnings of the same
+    file, and each event gets one line. An sdist skips the peek, since
+    :func:`read_project` ignores *include_locked_dependencies* for an
+    archive. In the on-cascade directory case the project is parsed twice,
+    and one with an in-tree ``.egg-info``/``.dist-info`` also searches it
+    twice (see
+    ``working-docs/implementation/lock-file-cascade-opt-out.md``).
+
     Shared by :func:`pitloom.assemble.generate_project_sbom`,
     :func:`pitloom.assemble.enrich_model` and
-    ``pitloom.cli.options_resolve._resolve_project_generation_settings`` so
-    the resolution
-    logic (and its remaining double-parse tradeoff for the on-cascade,
-    non-sdist case -- an accepted cost, see
-    ``working-docs/implementation/lock-file-cascade.md``) exists in one
-    place, not duplicated per caller. That tradeoff now also covers a
-    second cost: the peek's ``include_installed_metadata`` staying on
-    means a project with an in-tree ``.egg-info``/``.dist-info`` pays for
-    :mod:`pitloom.extract.project.installed`'s bounded glob and marker-file
-    read twice (once per ``read_project`` call below), not once -- the
-    same accepted-cost umbrella as the static-metadata double-parse, not a
-    separate tradeoff of its own.
+    ``pitloom.cli.options_resolve._resolve_project_generation_settings``.
     """
     # An explicit config replaces the project's own, which is then not
     # parsed: a fault in it cannot fail a run that does not use it.
@@ -354,17 +408,13 @@ def resolve_project_with_lockfile(
                 read_config=read_config,
             ),
             explicit_config,
+            use_lockfile,
         )
 
-    # Deliberately leaves include_installed_metadata at its default (True)
-    # on both calls below -- do NOT copy include_locked_dependencies=False
-    # onto this peek. use_lockfile only decides the lock/pin cascade; when
-    # peeked_config.use_lockfile is False, `peeked_metadata` below becomes
-    # the actual returned metadata (no re-read happens), so disabling
-    # installed-metadata resolution on the peek would make an unrelated
-    # `[tool.pitloom] use-lockfile` setting silently also suppress
-    # installed-metadata reconciliation -- a "no silent deviations"
-    # violation (see working-docs/design/installed-dist-info-source.md).
+    # include_installed_metadata stays True on the peek: with
+    # use-lockfile false, peeked_metadata is the returned metadata, so
+    # disabling it would suppress installed-metadata reconciliation too
+    # (see working-docs/implementation/installed-dist-info-source.md).
     peeked_metadata, peeked_config, peeked_path = read_project(
         project_path, include_locked_dependencies=False
     )
@@ -376,12 +426,16 @@ def resolve_project_with_lockfile(
 def _with_config(
     resolved: tuple[ProjectMetadata, PitloomConfig, Path | None],
     explicit_config: PitloomConfig | None,
+    use_lockfile: bool | None = None,
 ) -> tuple[ProjectMetadata, PitloomConfig, Path | None]:
-    """*resolved* with its config replaced by *explicit_config*, if given."""
-    if explicit_config is None:
-        return resolved
-    metadata, _, path = resolved
-    return metadata, explicit_config, path
+    """*resolved* with its config replaced by *explicit_config*, if given,
+    and the config's ``use_lockfile`` by *use_lockfile*, if given."""
+    metadata, config, path = resolved
+    if explicit_config is not None:
+        config = explicit_config
+    if use_lockfile is not None and use_lockfile != config.use_lockfile:
+        config = dataclasses.replace(config, use_lockfile=use_lockfile)
+    return metadata, config, path
 
 
 __all__ = [

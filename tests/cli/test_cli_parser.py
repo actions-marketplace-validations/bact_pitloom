@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import argparse
 import logging
 import sys
 from pathlib import Path
@@ -15,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from pitloom import __main__
+from pitloom.cli.parser import _build_parser, _LoomParser
 from tests.cli.shared import _make_simple_project
 
 FIXTURE_DIR = Path(__file__).parent.parent / "fixtures"
@@ -40,8 +40,8 @@ def test_debug_flag_raises_logger_to_debug_level(
     tmp_path: Path,
 ) -> None:
     """--debug (parsed on the top-level parser, before the subcommand)
-    reaches configure_logging() so DEBUG: records are no longer
-    suppressed, for any subcommand."""
+    reaches configure_logging() so DEBUG: records are emitted, for any
+    subcommand."""
     # setenv, not delenv: delenv on an already-absent name records no
     # teardown-restore, leaking PITLOOM_DEBUG=1 into later tests (see
     # tests/test_logging_config.py for the mechanism).
@@ -52,8 +52,10 @@ def test_debug_flag_raises_logger_to_debug_level(
         [
             "loom",
             "--debug",
-            "ids",
+            "id",
             "generate",
+            str(tmp_path),
+            "--project-dir",
             str(tmp_path),
             "-o",
             str(tmp_path / "r.json"),
@@ -68,13 +70,11 @@ def test_debug_flag_survives_a_generator_reconfiguring_logging(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Regression: `project` dispatches into generate_project_sbom(),
-    which calls bare configure_logging() (debug=None) before its own
-    work -- without routing --debug through PITLOOM_DEBUG, that second
-    call silently reverted the logger to INFO. Every subcommand that
-    calls a generator this way (project/generate/wheel/embed-wheel/
-    model/enrich/env/merge) shares this risk; only `project` is
-    exercised here."""
+    """`project` dispatches into generate_project_sbom(), which calls bare
+    configure_logging() (debug=None); --debug routed through PITLOOM_DEBUG
+    keeps the logger at DEBUG. Every subcommand that calls a generator this
+    way (project/generate/wheel/embed-wheel/model/enrich/env/merge) shares
+    the hazard; only `project` is exercised here."""
     monkeypatch.setenv("PITLOOM_DEBUG", "0")  # see setenv-not-delenv note above
     project_dir = _make_simple_project(tmp_path)
     monkeypatch.setattr(
@@ -102,7 +102,16 @@ def test_debug_flag_omitted_leaves_logger_at_info_level(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["loom", "ids", "generate", str(tmp_path), "-o", str(tmp_path / "r.json")],
+        [
+            "loom",
+            "id",
+            "generate",
+            str(tmp_path),
+            "--project-dir",
+            str(tmp_path),
+            "-o",
+            str(tmp_path / "r.json"),
+        ],
     )
     result = __main__.main()
     assert result == 0
@@ -115,12 +124,20 @@ def test_debug_flag_omitted_respects_ambient_env_var(
 ) -> None:
     """--debug/--no-debug both omitted must not clobber an ambient
     PITLOOM_DEBUG=1 -- apply_debug_override(None) is a no-op."""
-    monkeypatch.delenv("PITLOOM_DEBUG", raising=False)
     monkeypatch.setenv("PITLOOM_DEBUG", "1")
     monkeypatch.setattr(
         sys,
         "argv",
-        ["loom", "ids", "generate", str(tmp_path), "-o", str(tmp_path / "r.json")],
+        [
+            "loom",
+            "id",
+            "generate",
+            str(tmp_path),
+            "--project-dir",
+            str(tmp_path),
+            "-o",
+            str(tmp_path / "r.json"),
+        ],
     )
     result = __main__.main()
     assert result == 0
@@ -133,7 +150,6 @@ def test_no_debug_flag_overrides_ambient_env_var(
 ) -> None:
     """--no-debug forces the logger back to INFO for this run even when
     PITLOOM_DEBUG=1 is set in the environment."""
-    monkeypatch.delenv("PITLOOM_DEBUG", raising=False)
     monkeypatch.setenv("PITLOOM_DEBUG", "1")
     monkeypatch.setattr(
         sys,
@@ -141,8 +157,10 @@ def test_no_debug_flag_overrides_ambient_env_var(
         [
             "loom",
             "--no-debug",
-            "ids",
+            "id",
             "generate",
+            str(tmp_path),
+            "--project-dir",
             str(tmp_path),
             "-o",
             str(tmp_path / "r.json"),
@@ -164,9 +182,7 @@ def test_creator_type_action_returns_after_parser_error(
     standard technique for testing custom argparse ``Action`` internals)
     to confirm parsing returns cleanly instead of raising, without
     touching the action's own unreachable-return code."""
-    from pitloom.cli.parser import _build_parser
-
-    monkeypatch.setattr(argparse.ArgumentParser, "error", lambda self, msg: None)
+    monkeypatch.setattr(_LoomParser, "error", lambda self, msg: None)
     parser = _build_parser()
     namespace = parser.parse_args(["project", ".", "--creator-type", "person"])
     assert namespace.creators is None
@@ -176,9 +192,7 @@ def test_creator_email_action_returns_after_parser_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Same as above for ``_CreatorEmailAction.__call__``."""
-    from pitloom.cli.parser import _build_parser
-
-    monkeypatch.setattr(argparse.ArgumentParser, "error", lambda self, msg: None)
+    monkeypatch.setattr(_LoomParser, "error", lambda self, msg: None)
     parser = _build_parser()
     namespace = parser.parse_args(["project", ".", "--creator-email", "a@example.com"])
     assert namespace.creators is None
@@ -203,8 +217,6 @@ def test_offline_flag_supports_three_states(
     ``[tool.pitloom] offline``), and explicitly overridable back to
     ``False`` via ``--no-offline`` -- not just a one-way ``store_true``
     with no way to force network access back on for a single run."""
-    from pitloom.cli.parser import _build_parser
-
     parser = _build_parser()
 
     assert parser.parse_args([command, *target_args]).offline is None
@@ -228,8 +240,6 @@ def test_use_lockfile_flag_supports_three_states(
     explicitly overridable back to ``False`` via ``--no-use-lockfile``.
     Only offered on commands that read a lock/pin file cascade at all --
     not ``wheel``/``embed-wheel``/``model``/``env``."""
-    from pitloom.cli.parser import _build_parser
-
     parser = _build_parser()
 
     assert parser.parse_args([command, *target_args]).use_lockfile is None
@@ -261,8 +271,6 @@ def test_allow_build_flags_present_and_plain_bool(
     ``--use-lockfile`` above, both are a plain ``store_true`` defaulting
     to ``False`` (no tri-state/``--no-...`` counterpart), matching their
     deliberate lack of a ``[tool.pitloom]`` config-file equivalent."""
-    from pitloom.cli.parser import _build_parser
-
     parser = _build_parser()
 
     assert parser.parse_args([command, *target_args]).allow_build is False
@@ -287,11 +295,8 @@ def test_allow_build_flags_absent_on_non_project_commands(
 ) -> None:
     """A command that never calls ``get_wheel_files()`` on a project
     directory must not advertise ``--allow-build``/``--no-build-isolation``
-    at all -- an accepted-but-silently-inert flag is exactly the
-    ``--debug``-shipped-before-subcommands-honoured-it bug class CLAUDE.md's
-    "Usage surfaces" section warns about."""
-    from pitloom.cli.parser import _build_parser
-
+    at all: an accepted-but-silently-inert flag is the failure class
+    AGENTS.md's "Usage surfaces" section warns about."""
     parser = _build_parser()
 
     with pytest.raises(SystemExit):
@@ -300,3 +305,61 @@ def test_allow_build_flags_absent_on_non_project_commands(
 
 # The stray/no-effect build-flag warnings for every command and target kind
 # are covered by tests/test_build_flag_warnings.py's cross-surface matrix.
+
+
+def _creator_commands() -> list[str]:
+    """Each command taking the creator options (the real parser's)."""
+    # pylint: disable-next=protected-access
+    (commands,) = [a for a in _build_parser()._actions if a.dest == "command"]
+    return sorted(
+        name
+        for name, sub in commands.choices.items()  # type: ignore[union-attr]
+        # pylint: disable-next=protected-access
+        if any("--creator-name" in a.option_strings for a in sub._actions)
+    )
+
+
+@pytest.mark.parametrize("given", ["", " "], ids=["empty", "blank"])
+@pytest.mark.parametrize(
+    ("option", "before"),
+    [
+        ("--creator-name", []),
+        ("--creator-email", ["--creator-name", "A"]),
+        ("--creation-tool", []),
+    ],
+    ids=["creator-name", "creator-email", "creation-tool"],
+)
+@pytest.mark.parametrize("command", _creator_commands())
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def test_a_blank_creator_or_tool_is_refused_at_parse(
+    command: str,
+    option: str,
+    before: list[str],
+    given: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """argparse's ``option-invalid`` line, exit 2, naming the flag: never a
+    traceback (``--creator-name``), the library's field name and exit 1
+    (``--creation-tool``) or a silent drop (``--creator-email``). Offline,
+    from an empty directory: a regression reads and fetches nothing."""
+    monkeypatch.chdir(tmp_path)
+    argv = [command, "--offline", *before, option, given]
+    monkeypatch.setattr(sys, "argv", ["loom", *argv])
+    with pytest.raises(SystemExit) as exited:
+        __main__.main()
+    assert exited.value.code == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert [ln for ln in err.splitlines() if ln.startswith("ERROR:")] == [
+        f"ERROR: loom {command}: argument {option}: must be a non-empty string, "
+        f"got a string {given!r} [option-invalid]"
+    ]
+
+
+def test_every_generating_command_takes_the_creator_options() -> None:
+    """The walk above is not vacuous."""
+    assert {"generate", "project", "wheel", "model", "env", "embed-wheel"} <= set(
+        _creator_commands()
+    )

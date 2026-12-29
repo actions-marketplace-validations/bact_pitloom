@@ -6,22 +6,38 @@
 """Tests for metadata extraction from setup.cfg.
 
 See also:
-- :mod:`tests.extract.test_setuptools_cfg_backend` for detect_build_backend()
+- :mod:`tests.extract.project.test_setuptools_cfg_backend` for detect_build_backend()
   tests, split out to keep this file under this repo's file-size soft limit.
-- :mod:`tests.extract.test_setuptools_cfg_config` for [tool:pitloom] config
+- :mod:`tests.extract.project.test_setuptools_cfg_config` for [tool:pitloom] config
   in setup.cfg.
-- :mod:`tests.extract.test_setuptools_py` for setup.py and merge/fixture tests.
+- :mod:`tests.extract.project.test_setuptools_py` for setup.py and merge/fixture tests.
+- :mod:`tests.extract.project.test_setuptools_merge` for the setup.py over
+  setup.cfg merge.
 """
 
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
-from pitloom.extract.project.setuptools import read_setup_cfg
+from pitloom.extract.project._requirements_files import requirement_lines
+from pitloom.extract.project._setup_cfg_directives import (
+    _read_version_attr,
+    _resolve_cfg_file_directive,
+    _resolve_cfg_version,
+    resolve_attr_directive,
+)
+from pitloom.extract.project.setuptools import (
+    read_setup_cfg,
+    read_setuptools,
+)
+from pitloom.extract.project.setuptools_cfg import (
+    _parse_cfg_project_urls,
+    read_setup_cfg_options,
+)
+from tests.extract.project.test_setuptools_merge import write_project
 
 from ..conftest import assert_declared_empty_authors_no_copyright_text
 
@@ -91,16 +107,8 @@ project_urls =
 def test_parse_cfg_urls_skips_blank_key_or_value_lines() -> None:
     """A ``project_urls`` line with an empty key or empty value is skipped,
     and scanning continues to subsequent lines."""
-    from pitloom.extract.project.setuptools_cfg import _parse_cfg_urls
-
-    urls = _parse_cfg_urls(
-        {
-            "project_urls": (
-                "= https://no-key.example.com\n"
-                "NoValue = \n"
-                "Homepage = https://example.com\n"
-            )
-        }
+    urls = _parse_cfg_project_urls(
+        "= https://no-key.example.com\nNoValue = \nHomepage = https://example.com\n"
     )
     assert urls == {"Homepage": "https://example.com"}
 
@@ -117,8 +125,39 @@ def test_read_setup_cfg_missing_name() -> None:
     content = "[metadata]\nversion = 1.0\n"
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "setup.cfg").write_text(content)
-        with pytest.raises(ValueError, match="name is required"):
+        with pytest.raises(ValueError, match="has no project name"):
             read_setup_cfg(Path(d))
+
+
+@pytest.mark.parametrize(
+    ("error", "message", "raised"),
+    [
+        (
+            PermissionError("denied"),
+            "could not read for the project metadata",
+            ValueError,
+        ),
+        (FileNotFoundError(), "setup.cfg", FileNotFoundError),  # gone since the check
+    ],
+    ids=["unreadable", "vanished"],
+)
+def test_read_setup_cfg_options_opening_fails(
+    error: OSError, message: str, raised: type[Exception], tmp_path: Path
+) -> None:
+    """An ``OSError`` opening the file is ``file-unreadable``; a file gone
+    since the check is not found, never "unreadable"."""
+    (tmp_path / "setup.cfg").write_text("[metadata]\nname = c\n", encoding="utf-8")
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    # Patched on this class, not for every thread.
+    # pylint: disable-next=too-few-public-methods
+    class _Path(type(tmp_path)):  # type: ignore[misc]
+        open = fail  # pyrefly: ignore[bad-override]
+
+    with pytest.raises(raised, match=message):
+        read_setup_cfg_options(_Path(tmp_path))
 
 
 def test_read_setup_cfg_author_only_name() -> None:
@@ -147,7 +186,40 @@ def test_read_setup_cfg_version_file_directive() -> None:
         (Path(d) / "VERSION").write_text("3.4.5\n")
         metadata, _ = read_setup_cfg(Path(d))
     assert metadata.version == "3.4.5"
-    assert "file_directive" in (metadata.provenance.get("version") or "")
+    assert metadata.provenance.get("version") == (
+        "Source: VERSION | Kind: package-file | Asserter: originator | "
+        "Technique: file-directive | Basis: declared"
+    )
+
+
+@pytest.mark.parametrize(
+    ("directive", "source"),
+    [
+        ("VERSION", "VERSION"),
+        ("./pkg/../VERSION", "VERSION"),
+        ("<project>/VERSION", "VERSION"),
+        ("pkg/VERSION", "pkg/VERSION"),
+    ],
+    ids=["plain", "dot-and-dotdot", "absolute", "below"],
+)
+def test_version_file_directive_provenance_names_the_file_as_the_project_does(
+    tmp_path: Path, directive: str, source: str
+) -> None:
+    """The ``Source`` is project-relative and normalised, never an absolute
+    path of this machine."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "VERSION").write_text("3.4.5\n")
+    (tmp_path / "pkg" / "VERSION").write_text("3.4.5\n")
+    text = directive.replace("<project>", tmp_path.as_posix())
+    (tmp_path / "setup.cfg").write_text(
+        f"[metadata]\nname = pkg\nversion = file: {text}\n"
+    )
+    metadata, _ = read_setup_cfg(tmp_path)
+    assert metadata.version == "3.4.5"
+    assert metadata.provenance.get("version") == (
+        f"Source: {source} | Kind: package-file | Asserter: originator | "
+        "Technique: file-directive | Basis: declared"
+    )
 
 
 def test_read_setup_cfg_version_file_directive_missing_file() -> None:
@@ -169,7 +241,11 @@ def test_read_setup_cfg_version_attr_directive() -> None:
         (Path(d) / "setup.cfg").write_text(content)
         metadata, _ = read_setup_cfg(Path(d))
     assert metadata.version == "9.8.7"
-    assert "attr_directive" in (metadata.provenance.get("version") or "")
+    assert metadata.provenance.get("version") == (
+        "Source: mypackage/__init__.py | Kind: package-file | "
+        "Location: __version__ | Asserter: originator | Method: parsed | "
+        "Technique: module-attribute | Basis: declared"
+    )
 
 
 def test_read_setup_cfg_version_attr_directive_src_layout() -> None:
@@ -216,7 +292,6 @@ def test_read_setup_cfg_provenance() -> None:
     assert "setup.cfg" in metadata.provenance.get("name", "")
     assert "setup.cfg" in metadata.provenance.get("version", "")
     assert "setup.cfg" in metadata.provenance.get("authors", "")
-    assert "inferred_from_authors" in metadata.provenance.get("copyright_text", "")
 
 
 def test_read_setup_cfg_declared_empty_author_no_copyright_text() -> None:
@@ -238,6 +313,7 @@ def test_read_setup_cfg_empty_install_requires_gets_provenance() -> None:
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "setup.cfg").write_text(content)
         metadata, _ = read_setup_cfg(Path(d))
+    # pylint: disable-next=use-implicit-booleaness-not-comparison
     assert metadata.dependencies == []
     assert "dependencies" in metadata.provenance
 
@@ -256,23 +332,16 @@ def test_read_setup_cfg_empty_python_requires_gets_provenance() -> None:
 
 def test_resolve_cfg_version_edge_cases(tmp_path: Path) -> None:
     """_resolve_cfg_version handles empty strings, invalid attrs, and directives."""
-    from pitloom.extract.project.setuptools_cfg import _resolve_cfg_version
-
     p = tmp_path
     assert _resolve_cfg_version("", p) == (None, None)
     assert _resolve_cfg_version("attr: no_dot_attribute", p) == (None, None)
     assert _resolve_cfg_version("unknown_directive: val", p) == (
         "unknown_directive: val",
-        "Source: setup.cfg | Field: metadata.version",
+        (
+            "Source: setup.cfg | Kind: manifest | Location: metadata.version | "
+            "Asserter: originator | Basis: declared"
+        ),
     )
-
-
-def test_bool_val_unrecognized_string_returns_none() -> None:
-    """_bool_val returns None for values that aren't a recognized boolean
-    spelling."""
-    from pitloom.extract.project.setuptools_cfg import _bool_val
-
-    assert _bool_val("maybe") is None
 
 
 def test_resolve_cfg_file_directive_non_file_directive_returns_raw(
@@ -280,9 +349,7 @@ def test_resolve_cfg_file_directive_non_file_directive_returns_raw(
 ) -> None:
     """A directive-shaped value that isn't ``file:`` (e.g. ``attr:``) is not
     resolved as a file path -- the raw string is returned unchanged."""
-    from pitloom.extract.project.setuptools_cfg import _resolve_cfg_file_directive
-
-    result = _resolve_cfg_file_directive("attr: package.__readme__", tmp_path)
+    result = _resolve_cfg_file_directive("attr: package.__readme__", tmp_path, "x")
     assert result == "attr: package.__readme__"
 
 
@@ -307,44 +374,33 @@ def test_read_setup_cfg_pitloom_config_sections() -> None:
     assert config.provenance.detail == "full"
 
 
-def test_resolve_setuptools_license_without_provenance(tmp_path: Path) -> None:
-    """_resolve_setuptools_license handles detected license with None provenance."""
-    from pitloom.core.project import ProjectMetadata
-    from pitloom.extract.project.setuptools import _resolve_setuptools_license
-
-    meta = ProjectMetadata(name="test-pkg", version="1.0.0")
-    with patch(
-        "pitloom.extract.project.setuptools.detect_license_for_project",
-        return_value=("MIT", None),
-    ):
-        res = _resolve_setuptools_license(meta, tmp_path)
-        assert res.license_name == "MIT"
-        assert "license" not in res.provenance
-
-
 def test_setuptools_cfg_version_and_attr_edge_cases() -> None:
     """_resolve_cfg_version handles multiline versions and attr syntax errors."""
-    from pitloom.extract.project.setuptools_cfg import (
-        _read_version_attr,
-        _resolve_cfg_attr_directive,
-        _resolve_cfg_version,
-    )
-
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)
         # Multiline file
         (p / "VERSION").write_text("1.0.0\n# comment\n")
         assert _resolve_cfg_version("file: VERSION", p) == (None, None)
 
-        # Python file with syntax error and multi-target assign
-        bad_py = p / "bad.py"
-        bad_py.write_text("a = b = '1.0'\ndef invalid_syntax(")
-        assert _read_version_attr(bad_py, "__version__") is None
+        # Python source with a syntax error, a NUL, an unclosed bracket
+        source = "a = '1.0'\ndef invalid("
+        assert _read_version_attr(source, "invalid", p, "m.py", "t") is None
+        assert _read_version_attr("a = ('1.0'", "a", p, "m.py", "t") is None
+        # Tokenizes on every Python, but is not a statement: only the parser objects
+        assert _read_version_attr("a = = '1'", "a", p, "m.py", "t") is None
+        source = "__version__ = '1'\x00"
+        assert _read_version_attr(source, "__version__", p, "m.py", "t") is None
+        # A value that is not a string: no version
+        source = "__version__ = 1"
+        assert _read_version_attr(source, "__version__", p, "m.py", "t") is None
 
         # Existing file without matching attribute
         clean_py = p / "clean.py"
         clean_py.write_text("other_var = '2.0.0'\n")
-        assert _resolve_cfg_attr_directive("clean.__version__", p) == (None, None)
+        assert resolve_attr_directive("clean.__version__", p, "t") == (
+            None,
+            None,
+        )
 
 
 def test_read_setup_cfg_content_type_without_override() -> None:
@@ -363,3 +419,33 @@ def test_read_setup_cfg_content_type_without_override() -> None:
         _, config = read_setup_cfg(Path(d))
     assert config.content_type.enabled is True
     assert len(config.content_type.overrides) == 0
+
+
+_CFG_NAMED = "[metadata]\nname = c\n"
+
+
+def test_setup_cfg_requirements_read_as_setuptools_reads_them(tmp_path: Path) -> None:
+    """One shared reader for both files (``requirement_lines``)."""
+    write_project(
+        tmp_path,
+        _CFG_NAMED + "[options]\ninstall_requires =\n    requests >= 2.0  # c\n"
+        "    # c\n    idna \\\n    >=3\n",
+        None,
+    )
+    assert read_setuptools(tmp_path)[0].dependencies == ["requests >= 2.0", "idna>=3"]
+    write_project(
+        tmp_path, _CFG_NAMED + "[options]\ninstall_requires = a; b # c\n", None
+    )
+    assert read_setuptools(tmp_path)[0].dependencies == ["a", "b"]  # one line: ;
+    # a "#" item is left out before it is split into lines
+    write_project(
+        tmp_path, _CFG_NAMED + "[options]\ninstall_requires = #\x0ba; b\n", None
+    )
+    assert read_setuptools(tmp_path)[0].dependencies == ["b"]
+    assert requirement_lines("a\nb \\") == ["a"]  # nothing to join: dropped
+    # setuptools' own quirks: a comment cut is not stripped before "\\" is
+    # looked for, and "\\" cuts two characters
+    assert requirement_lines("x \\  # c\ny") == ["x \\", "y"]
+    assert requirement_lines("ab \\\n\\\nc") == ["ac"]
+    assert requirement_lines("a  \\\nb") == ["ab"]
+    assert requirement_lines("\\\nb") == ["b"]

@@ -3,18 +3,16 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for the PyPI JSON API fallback path in
+"""The PyPI JSON API fallback path in
 ``pitloom.assemble.spdx3.deps.add_dependencies``.
 
 See also: test_deps_enrichment_names_versions.py,
 test_deps_enrichment_originator_license.py, test_deps_enrichment_prefetch.py --
-this module's siblings, split from the original test_deps_enrichment.py.
-test_deps_license.py holds the deps_license.py unit tests split out of
-this file.
+the siblings for the rest of dependency enrichment.
+test_deps_license.py holds the deps_license.py unit tests.
 
 Covers the PyPI JSON API fallback (used when installed metadata doesn't
-cover a field) and the NOASSERTION policy for whatever neither source can
-determine.
+cover a field) and the NOASSERTION policy for what neither can determine.
 """
 
 # pylint: disable=protected-access
@@ -31,8 +29,8 @@ from spdx_python_model.bindings import v3_0_1 as spdx3
 from pitloom.assemble.spdx3 import deps, deps_pypi
 from pitloom.assemble.spdx3 import deps_installed as deps_mod
 from pitloom.assemble.spdx3.deps import _enrich_from_pypi, add_dependencies
-from pitloom.assemble.spdx3.deps_license import _add_license_noassertion
 from pitloom.assemble.spdx3.deps_originator import _resolve_metadata_url
+from pitloom.core.locked_hash import LockedHash
 from pitloom.core.models import _clear_doc_counters, compute_doc_uuid, generate_spdx_id
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
 
@@ -53,12 +51,9 @@ def test_resolve_metadata_url_prefers_core_field() -> None:
 
 
 def test_resolve_metadata_url_falls_back_to_first_matching_label_in_order() -> None:
-    """Regression: labels used to be a frozenset, so which of several
-    matching Project-URL labels won was dependent on Python's per-process
-    string-hash randomization (PYTHONHASHSEED) rather than a fixed
-    priority -- breaking build-to-build SBOM reproducibility. Verified
-    empirically that a frozenset of these exact three strings iterates in
-    different orders across different hash seeds; a tuple does not."""
+    """Of several matching Project-URL labels, the first in a fixed priority
+    order wins (labels are a tuple: a frozenset's order varies with
+    PYTHONHASHSEED and would break SBOM reproducibility)."""
     project_urls = {"home": "https://a.example", "homepage": "https://b.example"}
     assert (
         _resolve_metadata_url("", project_urls, ("homepage", "home page", "home"))
@@ -158,21 +153,21 @@ def test_add_dependencies_pypi_fallback_fills_gaps_and_hash(
             spdx3.RelationshipType.hasConcludedLicense,
         )
     ]
-    assert len(license_rels) == 1
+    assert len(license_rels) == 2  # declared, and concluded
     licenses = [
         o
         for o in exporter.object_set.objects
-        if isinstance(o, spdx3.simplelicensing_SimpleLicensingText)
+        if isinstance(o, spdx3.simplelicensing_LicenseExpression)
     ]
-    assert any(lic.simplelicensing_licenseText == "MIT" for lic in licenses)
+    assert any(lic.simplelicensing_licenseExpression == "MIT" for lic in licenses)
 
 
 def test_add_dependencies_noassertion_when_nothing_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A dependency with no local metadata and no PyPI hit must still get
-    an explicit NOASSERTION copyright and license, not silently absent
-    fields."""
+    """A dependency with no local metadata and no PyPI hit gets an explicit
+    NOASSERTION copyright and no licence claim: a missing licence is not a
+    ``NoAssertionLicense``."""
     monkeypatch.setattr(deps_mod, "get_package_version", _uninstalled)
     monkeypatch.setattr(deps_mod, "get_pkg_metadata", _uninstalled)
     monkeypatch.setattr(
@@ -215,19 +210,18 @@ def test_add_dependencies_noassertion_when_nothing_found(
         r
         for r in relationships
         if r.from_ == require_spdx_id(dep)
-        and r.relationshipType == spdx3.RelationshipType.hasDeclaredLicense
+        and r.relationshipType
+        in (
+            spdx3.RelationshipType.hasDeclaredLicense,
+            spdx3.RelationshipType.hasConcludedLicense,
+        )
     ]
-    assert len(license_rels) == 1
-    licenses = [
+    assert not license_rels
+    assert not [
         o
         for o in exporter.object_set.objects
-        if isinstance(o, spdx3.simplelicensing_SimpleLicensingText)
+        if isinstance(o, spdx3.simplelicensing_AnyLicenseInfo)
     ]
-    noassertion_licenses = [
-        lic for lic in licenses if lic.simplelicensing_licenseText == "NOASSERTION"
-    ]
-    assert len(noassertion_licenses) == 1
-    assert license_rels[0].to == [require_spdx_id(noassertion_licenses[0])]
 
 
 def test_add_dependencies_offline_skips_pypi_entirely(
@@ -307,7 +301,7 @@ def test_add_dependencies_offline_populates_hash_from_lock_file(
         doc_uuid,
         exporter,
         offline=True,
-        locked_hashes={"somepkg": lock_hash},
+        locked_hashes={"somepkg": LockedHash(lock_hash)},
     )
 
     packages = [
@@ -350,7 +344,7 @@ def test_add_dependencies_locked_hashes_given_but_no_entry_for_dependency(
         doc_uuid,
         exporter,
         offline=True,
-        locked_hashes={"unrelated-package": "d" * 64},
+        locked_hashes={"unrelated-package": LockedHash("d" * 64)},
     )
 
     packages = [
@@ -401,7 +395,7 @@ def test_add_dependencies_lock_hash_wins_over_pypi_hash_online(
         doc_uuid,
         exporter,
         offline=False,
-        locked_hashes={"somepkg": lock_hash},
+        locked_hashes={"somepkg": LockedHash(lock_hash)},
     )
 
     packages = [
@@ -416,7 +410,7 @@ def test_add_dependencies_lock_hash_wins_over_pypi_hash_online(
 def test_add_dependencies_lock_hash_skipped_on_declared_pin_version_conflict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression: a declared exact pin conflicting with the lock's
+    """A declared exact pin conflicting with the lock's
     resolved version must win the version (per "explicit pin beats lock"),
     and the lock's hash -- which describes the *locked* version's
     artifact, not the declared one -- must not be attached to a package
@@ -448,7 +442,7 @@ def test_add_dependencies_lock_hash_skipped_on_declared_pin_version_conflict(
         exporter,
         offline=True,
         locked_versions={"somepkg": "1.0.0"},
-        locked_hashes={"somepkg": "e" * 64},
+        locked_hashes={"somepkg": LockedHash("e" * 64)},
     )
 
     packages = [
@@ -462,7 +456,7 @@ def test_add_dependencies_lock_hash_skipped_on_declared_pin_version_conflict(
 def test_add_dependencies_lock_hash_skipped_when_name_absent_from_locked_versions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression: `locked_hashes` covering a name that `locked_versions`
+    """`locked_hashes` covering a name that `locked_versions`
     doesn't (e.g. excluded upstream as a genuine locked-version conflict,
     or never lock-resolved at all) must not attach that hash -- there is
     no verified version match to trust it against."""
@@ -493,7 +487,7 @@ def test_add_dependencies_lock_hash_skipped_when_name_absent_from_locked_version
         exporter,
         offline=True,
         locked_versions={},
-        locked_hashes={"somepkg": "f" * 64},
+        locked_hashes={"somepkg": LockedHash("f" * 64)},
     )
 
     packages = [
@@ -501,38 +495,6 @@ def test_add_dependencies_lock_hash_skipped_when_name_absent_from_locked_version
     ]
     dep = next(p for p in packages if p.name == "somepkg")
     assert not dep.verifiedUsing
-
-
-def test_add_license_noassertion_is_deduped() -> None:
-    """Two packages that both fall back to NOASSERTION must share one
-    license element, not mint a duplicate for each."""
-    doc_uuid = compute_doc_uuid("noassertiondedup", "1.0", [])
-    _clear_doc_counters(doc_uuid)
-    exporter = Spdx3JsonExporter()
-    ci = _make_ci()
-
-    for name in ("pkg-a", "pkg-b"):
-        dep_package = spdx3.software_Package(
-            spdxId=generate_spdx_id(
-                "Package", doc_name="noassertiondedup", doc_uuid=doc_uuid
-            ),
-            name=name,
-            creationInfo=ci,
-        )
-        exporter.add_package(dep_package)
-        _add_license_noassertion(
-            dep_package, ci, "noassertiondedup", doc_uuid, exporter
-        )
-
-    licenses = [
-        o
-        for o in exporter.object_set.objects
-        if isinstance(o, spdx3.simplelicensing_SimpleLicensingText)
-    ]
-    noassertion_licenses = [
-        lic for lic in licenses if lic.simplelicensing_licenseText == "NOASSERTION"
-    ]
-    assert len(noassertion_licenses) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -545,15 +507,15 @@ def test_fetch_pypi_release_info_versioned_url(
 ) -> None:
     captured: dict[str, object] = {}
 
-    def _fake_fetch_json(url: str, *, timeout: float) -> dict[str, object]:
-        captured["url"] = url
-        captured["timeout"] = timeout
+    def _fake_fetch_json(url: str, *, timeout: float, use: str) -> dict[str, object]:
+        captured.update(url=url, timeout=timeout, use=use)
         return {"info": {}}
 
     monkeypatch.setattr(deps_pypi, "_fetch_pypi_release_info", _real_fetch_pypi)
     monkeypatch.setattr(deps_pypi, "fetch_json", _fake_fetch_json)
     result = deps_pypi._fetch_pypi_release_info("requests", "2.31.0")
     assert captured["url"] == "https://pypi.org/pypi/requests/2.31.0/json"
+    assert captured["use"] == "for the PyPI release metadata"
     assert result == {"info": {}}
 
 
@@ -562,8 +524,8 @@ def test_fetch_pypi_release_info_unversioned_url(
 ) -> None:
     captured: dict[str, object] = {}
 
-    def _fake_fetch_json(url: str, *, timeout: float) -> dict[str, object]:
-        del timeout
+    def _fake_fetch_json(url: str, *, timeout: float, use: str) -> dict[str, object]:
+        del timeout, use
         captured["url"] = url
         return {"info": {}}
 
@@ -576,8 +538,8 @@ def test_fetch_pypi_release_info_unversioned_url(
 def test_fetch_pypi_release_info_returns_none_on_value_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def _raise(url: str, *, timeout: float) -> dict[str, object]:
-        del url, timeout
+    def _raise(url: str, *, timeout: float, use: str) -> dict[str, object]:
+        del url, timeout, use
         raise ValueError("network error")
 
     monkeypatch.setattr(deps_pypi, "_fetch_pypi_release_info", _real_fetch_pypi)
@@ -699,7 +661,7 @@ def test_enrich_from_pypi_fetches_when_hash_not_filled(
     )
     called = False
 
-    def _mock_fetch(name: str, version: str | None) -> dict[str, Any]:
+    def _mock_fetch(_name: str, _version: str | None) -> dict[str, Any]:
         nonlocal called
         called = True
         return {

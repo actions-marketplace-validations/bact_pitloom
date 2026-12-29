@@ -14,7 +14,7 @@ See also: tests/core/generator/test_generator_model.py, which
 covers build_deployed() registry-based id reuse -- basic AI-model
 assembly and usage-file lifecycle scoping live there too.
 tests/core/generator/test_generator_model_enrichment.py for
-license handling on regular (non-deployed) assembler paths.
+licence handling on regular (non-deployed) assembler paths.
 """
 
 from __future__ import annotations
@@ -24,14 +24,15 @@ from typing import Any
 
 import pytest
 
-from pitloom.assemble.spdx3.document import build_deployed
 from pitloom.core.creation import CreationMetadata
 from pitloom.core.document import DocumentModel
 from pitloom.core.project import ProjectMetadata
+from tests._assembling import build_deployed
+from tests._license_graph import license_elements
 
 
 def _relationships(graph: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [e for e in graph if e.get("type") == "Relationship"]
+    return [e for e in graph if "relationshipType" in e]
 
 
 def _packages(graph: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -146,7 +147,7 @@ def test_build_deployed_package_without_key_is_skipped_in_relationship_passes() 
 def test_build_deployed_adds_simple_licensing_profile_when_license_found() -> None:
     """When a dependency's locally-installed metadata resolves a real
     license (offline path via importlib.metadata, not the network), a
-    simplelicensing_SimpleLicensingText element is created and the
+    licence element is created and the
     document's profileConformance gains the simpleLicensing profile
     (lines 232-238). "pytest" is used as the dependency name because it
     is installed in this test environment with a known License-Expression
@@ -166,10 +167,7 @@ def test_build_deployed_adds_simple_licensing_profile_when_license_found() -> No
     exporter = build_deployed(doc, env_tree, offline=True)
     graph = json.loads(exporter.to_json())["@graph"]
 
-    licenses = [
-        e for e in graph if e.get("type") == "simplelicensing_SimpleLicensingText"
-    ]
-    assert licenses, "expected a SimpleLicensingText element from pytest's metadata"
+    assert license_elements(graph), "expected a licence element from pytest's metadata"
 
     spdx_doc = next(e for e in graph if e.get("type") == "SpdxDocument")
     assert "simpleLicensing" in spdx_doc["profileConformance"]
@@ -177,7 +175,7 @@ def test_build_deployed_adds_simple_licensing_profile_when_license_found() -> No
 
 def test_build_deployed_no_simple_licensing_profile_for_empty_environment() -> None:
     """Baseline: with no installed packages at all, no
-    simplelicensing_SimpleLicensingText element is ever created (not even
+    licence element is ever created (not even
     a NOASSERTION one, since that path only runs per-dependency), so the
     simpleLicensing profile must not be added -- the false side of the
     line 232-238 branch."""
@@ -187,10 +185,7 @@ def test_build_deployed_no_simple_licensing_profile_for_empty_environment() -> N
     exporter = build_deployed(doc, [], offline=True)
     graph = json.loads(exporter.to_json())["@graph"]
 
-    licenses = [
-        e for e in graph if e.get("type") == "simplelicensing_SimpleLicensingText"
-    ]
-    assert not licenses
+    assert not license_elements(graph)
 
     spdx_doc = next(e for e in graph if e.get("type") == "SpdxDocument")
     assert "simpleLicensing" not in spdx_doc["profileConformance"]
@@ -219,14 +214,13 @@ def test_build_deployed_dependency_entry_without_key_is_skipped() -> None:
     graph = json.loads(exporter.to_json())["@graph"]
 
     dep_rels = [
-        r
-        for r in graph
-        if r.get("type") == "Relationship" and r.get("relationshipType") == "dependsOn"
+        r for r in _relationships(graph) if r["relationshipType"] == "dependsOn"
     ]
     pkgs = _packages(graph)
     app_id = pkgs["app"]["spdxId"]
     # "app" still gets linked from the synthetic environment root (third
     # pass), but the keyless dependency entry contributes no edge at all.
+    assert dep_rels
     assert all(r["to"] == [app_id] or r["from"] != app_id for r in dep_rels)
 
 
@@ -265,8 +259,6 @@ def test_build_deployed_no_relationships_when_build_relationship_returns_none(
     graph = json.loads(exporter.to_json())["@graph"]
 
     dep_rels = [
-        r
-        for r in graph
-        if r.get("type") == "Relationship" and r.get("relationshipType") == "dependsOn"
+        r for r in _relationships(graph) if r["relationshipType"] == "dependsOn"
     ]
     assert dep_rels == []

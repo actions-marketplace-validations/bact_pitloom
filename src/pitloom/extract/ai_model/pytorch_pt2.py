@@ -3,64 +3,113 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""PyTorch PT2 Archive metadata extractor (.pt2 / ExecuTorch).
+"""PyTorch PT2 Archive metadata extractor (``.pt2``).
+
+A PT2 Archive is what ``torch.export.save`` and the AOTInductor packager
+write: a ZIP of the exported program, its weights and extra files. It is not
+an ExecuTorch program (``.pte``, a FlatBuffer), which this reader does not
+read.
 
 References:
     - https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export.html
+
+See also: :mod:`pitloom.extract.ai_model._pt2_graph` (``models/model.json``
+and the weights config).
 """
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from zipfile import ZipFile
 
 from pitloom.core.ai_metadata import AiModelFormat, AiModelFormatInfo, AiModelMetadata
-from pitloom.extract._extract_utils import sanitize_provenance_text
-from pitloom.logging_config import field_loss_suffix
+from pitloom.core.canonical_json import canonical_json
+from pitloom.core.claim import LICENSE_FIELD
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.json_encoding import parser_limit
+from pitloom.core.model_keys import MODEL_FORMAT_VERSION_KEY, property_key
+from pitloom.core.model_originators import (
+    ORIGINATORS_PROVENANCE_KEY,
+    originator_names,
+)
+from pitloom.core.quote_source import quote_source
+from pitloom.core.source_metadata import (
+    SourceMetadata,
+    source_element_text,
+    source_metadata,
+)
+from pitloom.core.untrusted_text import escape_lone_surrogates_in
+from pitloom.extract.ai_model._content_claims import (
+    pointer_location,
+    record_model_claim,
+)
+from pitloom.extract.ai_model._pt2_graph import (
+    read_pt2_graph,
+    read_pt2_parameter_count,
+    warn_pt2_unread,
+)
+from pitloom.extract.ai_model.archive_member import (
+    open_model_zip,
+    read_archive_member,
+    record_archive_contents,
+)
+from pitloom.extract.ai_model.limits import ModelLimitExceeded
+from pitloom.logging_config import one_line
+from pitloom.messages import (
+    Line,
+    emit,
+)
+from pitloom.messages.model_fields import (
+    MODEL_FIELD_UNREADABLE,
+    PT2_EXTRA_LINE,
+    PT2_META_LINE,
+    PT2_TAGS_LINE,
+    PT2_VERSION_LINE,
+)
 
 log = logging.getLogger(__name__)
+
+#: The member of ``extra/`` naming the author, under the archive's root.
+_AUTHOR_MEMBER = "extra/author"
 
 
 def _read_pt2_meta_entry(
     zf: ZipFile,
     meta_entry: str,
-    source: str,
-) -> tuple[str | None, str | None]:
-    """Read name from a single PT2 metadata JSON entry in *zf*.
+    label: str,
+    provenance: dict[str, str],
+) -> str | None:
+    """The name a PT2 metadata JSON entry of *zf* states under ``name``,
+    else ``model_name``, with its claim in *provenance* (read at that key
+    of the member); ``None`` when it states none or cannot be read.
 
     Args:
         zf: Open ZipFile handle.
         meta_entry: ZIP member path to the metadata JSON file.
-        source: Provenance source string (e.g. "Source: model.pt2").
-
-    Returns:
-        Tuple of (name, provenance_value), both ``None`` on failure.
+        label: The archive's file name, as read.
+        provenance: Provenance dict updated in-place.
     """
-    # pylint: disable=import-outside-toplevel
-    import json
-
     try:
-        meta = json.loads(zf.read(meta_entry))
+        meta = json.loads(read_archive_member(zf, meta_entry))
         if isinstance(meta, dict):
-            name = None
-            field_name = None
-            if meta.get("name"):
-                name = meta.get("name")
-                field_name = "name"
-            elif meta.get("model_name"):
-                name = meta.get("model_name")
-                field_name = "model_name"
-            if name and field_name:
-                return name, f"{source} | Field: {meta_entry}.{field_name}"
-    # pylint: disable=broad-exception-caught
+            for key in ("name", "model_name"):
+                name: str | None = meta.get(key)
+                if name:
+                    where = pointer_location(meta_entry, key)
+                    record_model_claim(provenance, "name", label, where)
+                    return name
+    except ModelLimitExceeded:
+        raise
+    # pylint: disable-next=broad-exception-caught
     except Exception as exc:
-        msg = "Failed to parse PT2 metadata entry %s: %s" + field_loss_suffix(
-            "skipped", "name"
-        )
-        log.warning(msg, meta_entry, exc)
-    return None, None
+        reraise_internal(exc)
+        _warn_unread(PT2_META_LINE, exc, ("name",), entry=meta_entry)
+    return None
 
 
 def _resolve_pt2_version(
@@ -77,27 +126,31 @@ def _resolve_pt2_version(
     return read_text("extra/version", "version"), "version"
 
 
-def _warn_pt2_extra_read_failure(full: str, field: str, exc: Exception) -> None:
-    """Log a WARNING for a PT2 ``extra/`` file that exists but failed to
-    read. Module-level, not nested in ``_read_pt2_extra_files``, so its
-    ``msg`` local doesn't count against that function's locals budget."""
-    msg = "Failed to read PT2 extra file %s: %s" + field_loss_suffix("skipped", field)
-    log.warning(msg, full, exc)
+def _warn_unread(line: Line, exc: Exception, lost: tuple[str, ...], entry: str) -> None:
+    """The ``model-field-unreadable`` warning of *line* for the read of
+    member *entry* that raised *exc*: the fields *lost*."""
+    warn_pt2_unread(log, line, exc, lost, entry)
 
 
-def _warn_pt2_extra_tags_malformed(exc: Exception) -> None:
-    """Log a WARNING for a PT2 ``extra/tags`` file that isn't valid JSON.
-    Same locals-budget rationale as :func:`_warn_pt2_extra_read_failure`."""
-    msg = "Failed to parse PT2 extra/tags as JSON: %s" + field_loss_suffix(
-        "degraded", "properties.tags (kept as raw string)"
-    )
-    log.warning(msg, exc)
+def _read_pt2_text(zf: ZipFile, full: str, field: str) -> str | None:
+    """The stripped text of member *full*; ``None`` when empty or unreadable
+    (a ``WARNING:`` for the latter). A member over the cap is not absorbed."""
+    try:
+        text = read_archive_member(zf, full)
+        return text.decode("utf-8", errors="replace").strip() or None
+    except ModelLimitExceeded:
+        raise
+    # pylint: disable-next=broad-exception-caught
+    except Exception as exc:
+        reraise_internal(exc)
+        _warn_unread(PT2_EXTRA_LINE, exc, (field,), entry=full)
+        return None
 
 
 def _detect_root_prefix(file_list: list[str]) -> str:
     """Detect a common root directory prefix from the ZIP file list.
 
-    ExecuTorch archives often nest all content under a single root directory
+    PT2 Archives often nest all content under a single root directory
     (the model name).  Returns that prefix with a trailing slash, or an
     empty string if the archive has no common root.
 
@@ -122,13 +175,13 @@ def _detect_root_prefix(file_list: list[str]) -> str:
 def _read_pt2_extra_files(
     zf: ZipFile,
     prefix: str,
-    source: str,
+    label: str,
     properties: dict[str, str],
     provenance: dict[str, str],
-) -> tuple[str | None, str | None, str | None, str | None]:
+) -> tuple[str | None, str | None, str | None, str | None, list[object] | None]:
     """Read metadata from the ``extra/`` directory of a PT2 Archive.
 
-    ExecuTorch archives may include individual UTF-8 files under
+    PT2 Archives may include individual UTF-8 files under
     ``{prefix}extra/`` carrying human-readable metadata:
 
     - ``name``          -> :attr:`~AiModelMetadata.name`
@@ -136,22 +189,22 @@ def _read_pt2_extra_files(
     - ``model_version`` or ``version`` -> :attr:`~AiModelMetadata.version`
     - ``license``       -> :attr:`~AiModelMetadata.license`
     - ``author``        -> ``properties["author"]``
-    - ``tags``          -> ``properties["tags"]`` (JSON array serialized as
+    - ``tags``          -> ``properties["tags"]`` (JSON array serialised as
       comma-separated string, or raw value if not JSON)
 
     Args:
         zf: Open ZipFile handle.
         prefix: Common root prefix (e.g. ``"rich_model/"``), or ``""``.
-        source: Provenance source string (e.g. ``"Source: model.pt2"``).
+        label: The archive's file name, as read.
         properties: Properties dict updated in-place with ``author`` / ``tags``.
-        provenance: Provenance dict updated in-place with field sources.
+        provenance: Provenance dict updated in-place: each field's claim,
+            read at its member (the whole text is the value).
 
     Returns:
-        Tuple of ``(name, description, version, license_expr)``.
+        Tuple of ``(name, description, version, license_expr, tags)``;
+        *tags* is the ``extra/tags`` list, or ``None`` when the file holds
+        none or not a JSON array.
     """
-    # pylint: disable=import-outside-toplevel
-    import json
-
     file_list = set(zf.namelist())
     name: str | None = None
     description: str | None = None
@@ -160,153 +213,127 @@ def _read_pt2_extra_files(
 
     def _read_text(rel_path: str, field: str) -> str | None:
         full = f"{prefix}{rel_path}"
-        if full in file_list:
-            try:
-                return zf.read(full).decode("utf-8", errors="replace").strip() or None
-            # pylint: disable=broad-exception-caught
-            except Exception as exc:
-                _warn_pt2_extra_read_failure(full, field, exc)
-        return None
+        return _read_pt2_text(zf, full, field) if full in file_list else None
+
+    def _record(field: str, rel_path: str) -> None:
+        record_model_claim(provenance, field, label, f"{prefix}{rel_path}")
 
     name = _read_text("extra/name", "name")
     if name:
-        provenance["name"] = f"{source} | Field: extra/name"
+        _record("name", "extra/name")
 
     description = _read_text("extra/description", "description")
     if description:
-        provenance["description"] = f"{source} | Field: extra/description"
+        _record("description", "extra/description")
 
     version, version_key = _resolve_pt2_version(_read_text)
     if version:
-        provenance["version"] = f"{source} | Field: extra/{version_key}"
-
+        _record("version", f"extra/{version_key}")
     license_expr = _read_text("extra/license", "license")
     if license_expr:
-        provenance["license"] = f"{source} | Field: extra/license"
+        _record(LICENSE_FIELD, "extra/license")
 
-    author = _read_text("extra/author", "properties.author")
+    author = _read_text(_AUTHOR_MEMBER, "properties.author")
     if author:
         properties["author"] = author
-        provenance["properties.author"] = f"{source} | Field: extra/author"
+        _record(property_key("author"), _AUTHOR_MEMBER)
 
+    tags: list[object] | None = None
     tags_raw = _read_text("extra/tags", "properties.tags")
     if tags_raw:
-        try:
-            tags_list = json.loads(tags_raw)
-            if isinstance(tags_list, list):
-                properties["tags"] = ", ".join(str(t) for t in tags_list)
-            else:
-                properties["tags"] = tags_raw
-        # pylint: disable=broad-exception-caught
-        except Exception as exc:
-            _warn_pt2_extra_tags_malformed(exc)
-            properties["tags"] = tags_raw
-        provenance["properties.tags"] = f"{source} | Field: extra/tags"
+        properties["tags"], tags = _parse_pt2_tags(tags_raw)
+        _record(property_key("tags"), "extra/tags")
 
-    return name, description, version, license_expr
+    return name, description, version, license_expr, tags
 
 
-def _read_pt2_graph_io(
-    zf: ZipFile,
-    prefix: str,
-    source: str,
-    provenance: dict[str, str],
-) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Extract graph inputs and outputs from ``models/model.json``.
+def _tag_text(tag: object) -> str:
+    """One ``extra/tags`` element as text: an array or an object as its
+    :func:`~pitloom.core.canonical_json.canonical_json` (key order and
+    number spelling fixed), anything else its
+    :func:`~pitloom.core.source_metadata.source_element_text`.
 
-    The ExecuTorch ``models/model.json`` file describes the exported
-    ``graph_module.graph`` with ``inputs`` and ``outputs`` lists.  Each
-    entry is a typed union; the most common variant is
-    ``{"as_tensor": {"name": "<tensor_name>"}}``.
-
-    Args:
-        zf: Open ZipFile handle.
-        prefix: Common root prefix (e.g. ``"rich_model/"``), or ``""``.
-        source: Provenance source string (e.g. ``"Source: model.pt2"``).
-        provenance: Provenance dict updated in-place with field sources.
-
-    Returns:
-        Tuple of ``(inputs, outputs)``.
-        Each element of ``inputs`` / ``outputs`` is a dict with at least
-        ``{"name": str}``.  Returns empty lists if the file is absent or
-        unparseable.
-    """
-    # pylint: disable=import-outside-toplevel
-    import json
-
-    model_json_path = f"{prefix}models/model.json"
-    if model_json_path not in zf.namelist():
-        return [], []
-
+    RFC 8785 cannot write a lone surrogate (``"\\ud800"``, which
+    ``json.loads`` accepts) in a string or a key, and raises
+    :class:`ValueError`: a collection holding one is written from a copy with
+    each escaped
+    (:func:`~pitloom.core.untrusted_text.escape_lone_surrogates_in`), as a
+    string tag is by :func:`~pitloom.extract.ai_model.limits.cap_and_warn`.
+    *tag* itself stays as read, so that call still says so once."""
+    if not isinstance(tag, (list, dict)):
+        return source_element_text(tag)
     try:
-        data = json.loads(zf.read(model_json_path))
-    # pylint: disable=broad-exception-caught
-    except Exception as exc:
-        msg = "Failed to parse PT2 model graph %s: %s" + field_loss_suffix(
-            "skipped", "inputs", "outputs"
+        return canonical_json(tag)
+    except ValueError as exc:
+        reraise_internal(exc)
+        return canonical_json(escape_lone_surrogates_in(copy.deepcopy(tag))[0])
+
+
+def _parse_pt2_tags(tags_raw: str) -> tuple[str, list[object] | None]:
+    """``(property text, list)`` of an ``extra/tags`` file: a JSON array is
+    its elements' :func:`_tag_text` comma-joined, and the list itself;
+    anything else is its raw text and ``None``."""
+    try:
+        tags = json.loads(tags_raw)
+    except (ValueError, RecursionError) as exc:
+        reraise_internal(exc)
+        emit(
+            log,
+            MODEL_FIELD_UNREADABLE,
+            logging.WARNING,
+            line=PT2_TAGS_LINE,
+            error=one_line(parser_limit(exc) or exc),
+            fields=("properties.tags (kept as raw string)",),
         )
-        log.warning(msg, model_json_path, exc)
-        return [], []
-
-    graph = (data.get("graph_module") or {}).get("graph") or {}
-
-    def _parse_io(entries: list[object]) -> list[dict[str, object]]:
-        result = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            tensor = entry.get("as_tensor") or {}
-            if isinstance(tensor, dict) and tensor.get("name"):
-                result.append({"name": tensor["name"]})
-        return result
-
-    inputs = _parse_io(graph.get("inputs", []))
-    outputs = _parse_io(graph.get("outputs", []))
-    if inputs:
-        provenance["inputs"] = f"{source} | Field: models/model.json graph.inputs"
-    if outputs:
-        provenance["outputs"] = f"{source} | Field: models/model.json graph.outputs"
-    return inputs, outputs
+        return tags_raw, None
+    if isinstance(tags, list):
+        return ", ".join(_tag_text(t) for t in tags), tags
+    return tags_raw, None
 
 
 def _read_pt2_format_version(
-    zf: ZipFile, prefix: str, file_list: list[str], source: str
-) -> tuple[str | None, str | None]:
-    """Read ExecuTorch archive format version if present."""
+    zf: ZipFile, prefix: str, file_list: list[str]
+) -> str | None:
+    """Read the PT2 Archive's ``archive_version`` if present."""
     if f"{prefix}archive_version" in file_list:
         try:
             arch_ver = (
-                zf.read(f"{prefix}archive_version")
+                read_archive_member(zf, f"{prefix}archive_version")
                 .decode("utf-8", errors="replace")
                 .strip()
             )
             if arch_ver:
-                return arch_ver, f"{source} | Field: {prefix}archive_version"
-        # pylint: disable=broad-exception-caught
+                return arch_ver
+        except ModelLimitExceeded:
+            raise
+        # pylint: disable-next=broad-exception-caught
         except Exception as exc:
-            msg = "Failed to read PT2 %sarchive_version: %s" + field_loss_suffix(
-                "skipped", "version (archive_version fallback)"
+            reraise_internal(exc)
+            _warn_unread(
+                PT2_VERSION_LINE,
+                exc,
+                ("version (archive_version fallback)",),
+                entry=f"{prefix}archive_version",
             )
-            log.warning(msg, prefix, exc)
-    return None, None
+    return None
 
 
 def _find_pt2_metadata_entry(
-    zf: ZipFile, file_list: list[str], source: str
-) -> tuple[str | None, str | None]:
-    """Search for simple PT2 metadata JSON entry."""
+    zf: ZipFile, file_list: list[str], label: str, provenance: dict[str, str]
+) -> str | None:
+    """The name of the first simple PT2 metadata JSON entry stating one."""
     for meta_entry in ("METADATA.json", "metadata.json", "extra/metadata.json"):
         if meta_entry in file_list:
-            name, prov_name = _read_pt2_meta_entry(zf, meta_entry, source)
+            name = _read_pt2_meta_entry(zf, meta_entry, label, provenance)
             if name:
-                return name, prov_name
-    return None, None
+                return name
+    return None
 
 
-# pylint: disable=too-many-locals
+# pylint: disable-next=too-many-locals
 def _read_pt2_zip(
     zf: ZipFile,
-    source: str,
+    label: str,
 ) -> tuple[
     str | None,
     str | None,
@@ -317,8 +344,11 @@ def _read_pt2_zip(
     dict[str, str],
     list[dict[str, object]],
     list[dict[str, object]],
+    SourceMetadata,
+    str | None,
 ]:
-    """Read metadata from a PT2 Archive ZIP."""
+    """Read metadata from a PT2 Archive ZIP of the file *label*; the last
+    item is the PyTorch version that exported it."""
     file_list = zf.namelist()
     description: str | None = None
     version: str | None = None
@@ -326,33 +356,35 @@ def _read_pt2_zip(
     properties: dict[str, str] = {}
     provenance: dict[str, str] = {}
 
-    properties["archive_contents"] = ", ".join(file_list[:20])
-    if len(file_list) > 20:
-        properties["archive_contents"] += f", ... ({len(file_list)} total)"
-    provenance["properties.archive_contents"] = (
-        f"{source} | Field: ZIP archive structure"
-    )
+    natives = record_archive_contents(file_list, label, properties, provenance)
 
     prefix = _detect_root_prefix(file_list)
 
+    # The root ``version`` file is the export schema version, not the model's:
+    # it is the format version when no ``archive_version`` gives one.
+    schema_version: str | None = None
     if "version" in file_list:
-        version = zf.read("version").decode("utf-8", errors="replace").strip() or None
-        if version:
-            provenance["version"] = f"{source} | Field: version file"
+        schema_version = (
+            read_archive_member(zf, "version").decode("utf-8", errors="replace").strip()
+            or None
+        )
 
-    format_version, prov_fv = _read_pt2_format_version(zf, prefix, file_list, source)
-    if prov_fv:
-        provenance["format_version"] = prov_fv
+    format_version = _read_pt2_format_version(zf, prefix, file_list)
+    version_at = f"{prefix}archive_version"
+    if format_version is None and schema_version is not None:
+        format_version, version_at = schema_version, "version"
+    if format_version is not None:
+        record_model_claim(provenance, MODEL_FORMAT_VERSION_KEY, label, version_at)
 
-    name, prov_name = _find_pt2_metadata_entry(zf, file_list, source)
-    if prov_name:
-        provenance["name"] = prov_name
+    name = _find_pt2_metadata_entry(zf, file_list, label, provenance)
 
-    # ExecuTorch rich format: extra/ metadata directory (updates properties/provenance
+    # Rich format: extra/ metadata directory (updates properties/provenance
     # in-place; returns scalar fields that may override the above).
-    extra_name, extra_desc, extra_ver, extra_license = _read_pt2_extra_files(
-        zf, prefix, source, properties, provenance
+    extra_name, extra_desc, extra_ver, extra_license, tags = _read_pt2_extra_files(
+        zf, prefix, label, properties, provenance
     )
+    if tags is not None:
+        natives["tags"] = tags
 
     # extra/ values override METADATA.json when both are present.
     if extra_name:
@@ -365,8 +397,9 @@ def _read_pt2_zip(
     if extra_license:
         license_expr = extra_license
 
-    # Graph inputs / outputs from models/model.json (updates provenance in-place).
-    inputs, outputs = _read_pt2_graph_io(zf, prefix, source, provenance)
+    # Signature inputs / outputs and torch_version from models/model.json
+    # (updates provenance in place).
+    graph = read_pt2_graph(zf, prefix, label, provenance)
 
     return (
         name,
@@ -376,25 +409,29 @@ def _read_pt2_zip(
         format_version,
         properties,
         provenance,
-        inputs,
-        outputs,
+        graph.inputs,
+        graph.outputs,
+        source_metadata(properties, natives),
+        graph.torch_version,
     )
 
 
 def read_pytorch_pt2(model_path: Path) -> AiModelMetadata:
     """Extract metadata from a PyTorch PT2 Archive file (``.pt2``).
 
-    PT2 Archive is the ExecuTorch on-device deployment format.  It is a ZIP
-    archive.  Two layout variants are supported:
+    A PT2 Archive is the ZIP ``torch.export.save`` writes (not an ExecuTorch
+    ``.pte``). Two layout variants are supported:
 
-    **Simple format** -- a root-level ``version`` file and optionally a
+    **Simple format** -- a root-level ``version`` file (the export schema
+    version: ``format_info.format_version`` when there is no
+    ``archive_version``, never the model's version) and optionally a
     ``METADATA.json`` with ``name`` / ``model_name``.  No pickle inspection
     is performed.
 
-    **Rich ExecuTorch format** -- a single root directory
+    **Rich format** -- a single root directory
     (e.g. ``model_name/``) containing:
 
-    - ``archive_version``      -> :attr:`~AiModelMetadata.version`
+    - ``archive_version``      -> ``format_info.format_version``
     - ``extra/name``           -> :attr:`~AiModelMetadata.name`
     - ``extra/description``    -> :attr:`~AiModelMetadata.description`
     - ``extra/model_version``  -> :attr:`~AiModelMetadata.version` (preferred)
@@ -402,7 +439,13 @@ def read_pytorch_pt2(model_path: Path) -> AiModelMetadata:
     - ``extra/author``         -> ``properties["author"]``
     - ``extra/tags``           -> ``properties["tags"]``
     - ``models/model.json``    -> :attr:`~AiModelMetadata.inputs` /
-      :attr:`~AiModelMetadata.outputs` (graph tensor names)
+      :attr:`~AiModelMetadata.outputs` (the signature's user inputs and
+      outputs), ``torch_version`` -> ``format_info.framework_version``
+    - ``data/weights/model_weights_config.json`` ->
+      :attr:`~AiModelMetadata.parameter_count` (the sizes of every stored
+      weight, parameters and buffers, a shared one once; no tensor is read)
+
+    ``format_info.framework`` is ``pytorch``.
 
     Args:
         model_path: Path to a ``.pt2`` file.
@@ -412,21 +455,21 @@ def read_pytorch_pt2(model_path: Path) -> AiModelMetadata:
 
     Raises:
         ValueError: If the file is not a valid ZIP archive.
+        pitloom.extract.ai_model.limits.ModelLimitExceeded: The archive or one
+            of its members is over a bound (``open_model_zip``,
+            ``read_archive_member``).
     """
-    # pylint: disable=import-outside-toplevel
-    import zipfile
-
-    source = f"Source: {sanitize_provenance_text(model_path.name)}"
-
     try:
-        is_zip = zipfile.is_zipfile(str(model_path))
+        if not zipfile.is_zipfile(str(model_path)):
+            raise ValueError(
+                f"PT2 Archive must be a ZIP file, got: {quote_source(model_path)}"
+            )
     except OSError as exc:
-        raise ValueError(f"Failed to open PT2 Archive: {model_path}") from exc
+        raise ValueError(
+            f"Failed to open PT2 Archive: {quote_source(model_path)}"
+        ) from exc
 
-    if not is_zip:
-        raise ValueError(f"PT2 Archive must be a ZIP file, got: {model_path}")
-
-    with zipfile.ZipFile(str(model_path), "r") as zf:
+    with open_model_zip(model_path) as zf:
         (
             name,
             description,
@@ -437,21 +480,40 @@ def read_pytorch_pt2(model_path: Path) -> AiModelMetadata:
             provenance,
             inputs,
             outputs,
-        ) = _read_pt2_zip(zf, source)
+            raw,
+            torch_version,
+        ) = _read_pt2_zip(zf, model_path.name)
+        prefix = _detect_root_prefix(zf.namelist())
+        parameter_count = read_pt2_parameter_count(
+            zf, prefix, model_path.name, provenance, str(model_path)
+        )
+
+    originators = originator_names(properties.get("author"))
+    if originators:  # the author member's text, read as the one originator
+        record_model_claim(
+            provenance,
+            ORIGINATORS_PROVENANCE_KEY,
+            model_path.name,
+            f"{prefix}{_AUTHOR_MEMBER}",
+        )
 
     return AiModelMetadata(
         format_info=AiModelFormatInfo(
             file_name=model_path.name,
             model_format=AiModelFormat.PYTORCH_PT2,
             format_version=format_version,
-            framework="executorch",
+            framework="pytorch",
+            framework_version=torch_version,
         ),
         name=name,
         description=description,
         version=version,
         license=license_expr,
         properties=properties,
+        **raw,
+        originators=originators,
         provenance=provenance,
         inputs=inputs,
         outputs=outputs,
+        parameter_count=parameter_count,
     )

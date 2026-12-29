@@ -12,68 +12,169 @@ that re-exports :func:`build_deployed`.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
+from pitloom.assemble.spdx3._dep_claims import set_package_version
+from pitloom.assemble.spdx3._document_finish import finish_built_document
+from pitloom.assemble.spdx3._document_main_package import (
+    add_creation_bundle,
+    build_main_package,
+)
+from pitloom.assemble.spdx3._licensing_profiles import apply_licensing_profiles
+from pitloom.assemble.spdx3._main_package_provenance import held_project_provenance
+from pitloom.assemble.spdx3._package_ids import DEPENDENCY_LABEL, resolve_package_id
+from pitloom.assemble.spdx3._reserved_ids import reserve_held_ids
+from pitloom.assemble.spdx3._run_record import add_run_record
 from pitloom.assemble.spdx3.deps import _finish_dependency_enrichment
 from pitloom.assemble.spdx3.deps_pypi import _prefetch_pypi_release_infos
 from pitloom.assemble.spdx3.provenance import (
+    DEPLOYED_PACKAGE_SOURCE,
     ProvenanceEncoder,
     emit_provenance,
     resolve_encoder,
 )
+from pitloom.core.claim import SourceOutcome
 from pitloom.core.document import DocumentModel
+from pitloom.core.licence_settings import DEFAULT_LICENCE_SETTINGS, LicenceSettings
 from pitloom.core.models import (
     _clear_doc_counters,
     build_relationship,
     compute_doc_uuid,
     generate_spdx_id,
 )
+from pitloom.core.placeholder_words import stated_version
 from pitloom.core.provenance import ProvenanceConfig
+from pitloom.core.requirements import normalize_dependency_specifier
+from pitloom.core.run_settings import RunSettings
+from pitloom.core.stand_in_values import UNKNOWN_VERSION
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
-from pitloom.ids import IdRegistry
+from pitloom.extract.authors import dependency_author_splits
+from pitloom.extract.env import package_entries
+from pitloom.id_registry import (
+    PACKAGE_TYPE,
+    IdRegistry,
+    IdRegistrySession,
+    package_key,
+)
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+def _deployed_name(pkg_info: dict[str, Any]) -> str:
+    """The name a deployed package is shown, enriched and looked up by:
+    its distribution name (pipdeptree's ``package_name``, else its
+    ``key``) as every other route shows a dependency, the PEP 503 name its
+    ``pkg:pypi`` PURL uses
+    (:func:`~pitloom.core.requirements.normalize_dependency_specifier`):
+    ``PyYAML`` is ``pyyaml``."""
+    return normalize_dependency_specifier(_written_name(pkg_info), quiet=True)
+
+
+def _written_name(pkg_info: dict[str, Any]) -> str:
+    """The name a deployed package's own metadata gives (pipdeptree's
+    ``package_name``, measured: the distribution's ``Name``), else its
+    ``key``."""
+    written = pkg_info.get("package_name")
+    if not written:
+        written = pkg_info.get("key", "unknown")
+    return str(written)
+
+
+def _deployed_version(pkg_info: dict[str, Any]) -> str:
+    """The version a deployed package states and is looked up by: its
+    ``installed_version``, ``unknown`` when it states none (pipdeptree
+    gives ``""`` for metadata with no ``Version``) or a placeholder."""
+    version = stated_version(pkg_info.get("installed_version"))
+    if isinstance(version, str) and version.strip():
+        return version
+    return UNKNOWN_VERSION
+
+
+def _deployed_lookup_key(pkg_info: dict[str, Any], dep_name: str) -> str:
+    """Return the pipdeptree-graph key used to key *package_spdx_ids* /
+    build dependsOn edges from *env_tree* -- pipdeptree's own ``key``
+    field, falling back to *dep_name* (:func:`_deployed_name`). Unrelated
+    to the registry key: a package is looked up by its name and installed
+    version (:func:`~pitloom.id_registry.package_key`), the same lookup the
+    project and wheel surfaces use."""
+    return str(pkg_info.get("key", dep_name))
+
+
+def _resolve_deployed_package_hits(
+    env_tree: list[dict[str, Any]],
+    session: IdRegistrySession,
+) -> dict[str, str]:
+    """Pre-resolve every deployed dependency's registry hit, keyed by its
+    *lookup_key* (:func:`_deployed_lookup_key`) so :func:`build_deployed`
+    can reserve exactly these ids and :func:`_build_deployed_package` can
+    reuse them without looking the registry up a second time: pre-
+    resolution is the single source of truth for what was reserved.
+
+    *env_tree* is walked in its own given order, so hit resolution is
+    deterministic; when two dependencies' registry hit is the same id
+    (e.g. a stale entry left behind by an earlier run -- see
+    ``working-docs/implementation/id-registry-autosync.md``), only the
+    first claims it and the other falls back to a fresh mint, with one
+    ``WARNING: ID registry: ...`` naming both. Empty when *session* has
+    no registry loaded.
+    """
+    hits: dict[str, str] = {}
+    for node in env_tree:
+        pkg_info = node.get("package", {})
+        dep_name = _deployed_name(pkg_info)
+        lookup_key = _deployed_lookup_key(pkg_info, dep_name)
+        claimed_id = resolve_package_id(
+            session, DEPENDENCY_LABEL, dep_name, _deployed_version(pkg_info)
+        )
+        if claimed_id is not None:
+            hits[lookup_key] = claimed_id
+    return hits
+
+
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def _build_deployed_package(
-    node: dict[str, Any],
+    pkg_info: dict[str, Any],
     metadata_name: str,
     doc_uuid: str,
     spdx_ci: spdx3.CreationInfo,
-    registry: IdRegistry | None,
+    resolved_id: str | None,
     exporter: Spdx3JsonExporter,
     release_info_cache: (dict[tuple[str, str | None], dict[str, Any] | None] | None),
     prov_cfg: ProvenanceConfig,
     encoder: ProvenanceEncoder,
     offline: bool,
-    content_type_method: str,
-) -> tuple[str, str]:
-    """Create, enrich, and register a software_Package element for a deployed dep."""
-    pkg_info = node.get("package", {})
-    dep_name = pkg_info.get("package_name") or pkg_info.get("key", "unknown")
-    dep_version = pkg_info.get("installed_version", "unknown")
+    content_type_detector: str,
+    licence_settings: LicenceSettings,
+    required: bool,
+) -> str:
+    """Create, enrich, and register a software_Package element for a deployed dep.
 
-    lookup_key = pkg_info.get("key", dep_name.lower())
-    spdx_id = (
-        registry.lookup_entity(lookup_key, "software_Package")
-        if registry is not None
-        else None
-    )
-    if spdx_id is None:
-        spdx_id = generate_spdx_id("Package", doc_name=metadata_name, doc_uuid=doc_uuid)
+    *resolved_id* is the id :func:`_resolve_deployed_package_hits` already
+    looked up for this dependency's lookup key (or ``None`` on a miss) --
+    this function never queries the registry itself, so it always builds
+    on the exact same hit :func:`build_deployed`'s caller reserved,
+    instead of deriving its own lookup key from *pkg_info* a second time."""
+    dep_name = _deployed_name(pkg_info)
 
     dep_package = spdx3.software_Package(
-        spdxId=spdx_id,
+        spdxId=resolved_id
+        or generate_spdx_id("Package", doc_name=metadata_name, doc_uuid=doc_uuid),
         name=dep_name,
         creationInfo=spdx_ci,
     )
-    dep_package.software_packageVersion = dep_version
+    set_package_version(dep_package, _deployed_version(pkg_info))
     dep_package.software_primaryPurpose = spdx3.software_SoftwarePurpose.library
 
-    _finish_dependency_enrichment(
+    entries = package_entries(
+        _written_name(pkg_info),
         dep_name,
-        dep_version,
+        _deployed_version(pkg_info),
+        required=required,
+    )
+    outcomes = _finish_dependency_enrichment(
+        dep_name,
+        _deployed_version(pkg_info),
         dep_package,
         spdx_ci,
         metadata_name,
@@ -83,13 +184,17 @@ def _build_deployed_package(
         release_info_cache=release_info_cache,
         provenance_config=prov_cfg,
         encoder=encoder,
-        content_type_method=content_type_method,
+        content_type_detector=content_type_detector,
+        licence_settings=licence_settings,
+        installed_source=DEPLOYED_PACKAGE_SOURCE,
+        entries=entries,
     )
 
     exporter.add_package(dep_package)
     emit_provenance(
         subject=dep_package,
-        provenance={"package": "Source: pipdeptree (deployed environment)"},
+        provenance=entries,
+        source_outcome=outcomes,
         creation_info=spdx_ci,
         doc_name=metadata_name,
         doc_uuid=doc_uuid,
@@ -97,7 +202,7 @@ def _build_deployed_package(
         provenance_config=prov_cfg,
         encoder=encoder,
     )
-    return lookup_key, require_spdx_id(dep_package)
+    return require_spdx_id(dep_package)
 
 
 def _build_deployed_inter_relationships(
@@ -107,9 +212,8 @@ def _build_deployed_inter_relationships(
     doc_uuid: str,
     spdx_ci: spdx3.CreationInfo,
     exporter: Spdx3JsonExporter,
-) -> set[str]:
+) -> None:
     """Emit dependsOn relationships between parent and child deployed packages."""
-    dep_keys_with_parents: set[str] = set()
     for node in env_tree:
         parent_key = node.get("package", {}).get("key")
         parent_spdx_id = package_spdx_ids.get(parent_key)
@@ -118,10 +222,9 @@ def _build_deployed_inter_relationships(
 
         for dep in node.get("dependencies", []):
             child_key = dep.get("key")
-            if child_key:
-                dep_keys_with_parents.add(child_key)
             child_spdx_id = package_spdx_ids.get(child_key)
             if child_spdx_id:
+                # No scope: an installed package is no evidence of runtime use.
                 dep_rel = build_relationship(
                     from_id=parent_spdx_id,
                     to_ids=[child_spdx_id],
@@ -132,10 +235,21 @@ def _build_deployed_inter_relationships(
                 )
                 if dep_rel:
                     exporter.add_relationship(dep_rel)
-    return dep_keys_with_parents
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+def _required_keys(env_tree: list[dict[str, Any]]) -> set[str]:
+    """The pipdeptree keys of the packages another package of *env_tree*
+    requires (each has a parent; the others hang from the root)."""
+    required: set[str] = set()
+    for node in env_tree:
+        for dep in node.get("dependencies", []):
+            key = dep.get("key")
+            if key:
+                required.add(key)
+    return required
+
+
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def _build_deployed_root_relationships(
     env_tree: list[dict[str, Any]],
     package_spdx_ids: dict[str, str],
@@ -170,8 +284,10 @@ def _build_deployed_document_envelope(
     doc_uuid: str,
     spdx_ci: spdx3.CreationInfo,
     exporter: Spdx3JsonExporter,
+    run_settings: RunSettings,
 ) -> None:
-    """Build and register the Sbom and SpdxDocument wrapper elements."""
+    """Build and register the Sbom and SpdxDocument wrapper elements, and
+    the run record of *run_settings*, last."""
     sbom = spdx3.software_Sbom(
         spdxId=generate_spdx_id("Sbom", doc_name=metadata_name, doc_uuid=doc_uuid),
         creationInfo=spdx_ci,
@@ -190,38 +306,45 @@ def _build_deployed_document_envelope(
         spdx3.ProfileIdentifierType.core,
         spdx3.ProfileIdentifierType.software,
     ]
-    if exporter.find_license("dummy") is not None or any(
-        isinstance(obj, spdx3.simplelicensing_SimpleLicensingText)
-        for obj in exporter.object_set.objects
-    ):
-        spdx_doc.profileConformance.append(spdx3.ProfileIdentifierType.simpleLicensing)
+    apply_licensing_profiles(spdx_doc, exporter.object_set.objects)
 
     exporter.add_document(spdx_doc)
     exporter.add_sbom(sbom)
+    add_run_record(
+        exporter,
+        require_spdx_id(spdx_doc),
+        spdx_ci,
+        metadata_name,
+        doc_uuid,
+        run_settings,
+    )
 
 
-# pylint: disable=too-many-locals
+# pylint: disable-next=too-many-locals,too-many-arguments
 def build_deployed(
     doc: DocumentModel,
     env_tree: list[dict[str, Any]],
     *,
+    left_out: Sequence[SourceOutcome] = (),
     registry: IdRegistry | None = None,
     provenance: ProvenanceConfig | None = None,
     offline: bool = False,
-    content_type_method: str = "auto",
+    content_type_detector: str = "auto",
+    licence_settings: LicenceSettings = DEFAULT_LICENCE_SETTINGS,
+    run_settings: RunSettings,
 ) -> Spdx3JsonExporter:
-    """Assemble SPDX 3 elements for a deployed environment.
+    """Assemble SPDX 3 elements for a deployed environment, with the run
+    record of *run_settings* last.
 
-    *content_type_method* reaches each installed package's originator
+    *left_out*: the outcome of each installed package that is not in
+    *env_tree* (:func:`~pitloom.extract.env_left_out.packages_left_out`),
+    recorded on the root package.
+    *content_type_detector* reaches each installed package's originator
     enrichment, which may fetch a remote authors file -- the same
-    decision it drives on every other surface.
+    decision it drives on every other surface. *licence_settings* steers
+    the licence concluded for each package, and which of its licence files
+    are read.
     """
-    # pylint: disable=import-outside-toplevel,cyclic-import
-    from pitloom.assemble.spdx3.document import (
-        _build_creation_bundle,
-        _build_main_package,
-    )
-
     metadata = doc.project
     prov_cfg = provenance or ProvenanceConfig()
     encoder: ProvenanceEncoder = resolve_encoder(prov_cfg.schema)
@@ -233,25 +356,26 @@ def build_deployed(
         merkle_root=None,
     )
     _clear_doc_counters(doc_uuid)
+    session = IdRegistrySession(registry)
+    resolved_hits = _resolve_deployed_package_hits(env_tree, session)
+    # Minted below with no lookup: its held id is its own, not reserved.
+    main_key = ((PACKAGE_TYPE, package_key(metadata.name, metadata.version)),)
+    reserve_held_ids(metadata.name, doc_uuid, session, unlooked=main_key)
 
-    spdx_ci, agents, tools = _build_creation_bundle(doc, doc_uuid)
-    exporter.add_creation_info(spdx_ci)
-    for agent in agents:
-        exporter.add_agent(agent)
-    for tool in tools:
-        exporter.object_set.add(tool)
+    spdx_ci, agents = add_creation_bundle(exporter, doc, doc_uuid)
 
-    main_package = _build_main_package(doc, spdx_ci, agents, doc_uuid)
+    main_package = build_main_package(doc, spdx_ci, agents, doc_uuid)
     exporter.add_package(main_package)
     emit_provenance(
         subject=main_package,
-        provenance=metadata.provenance,
+        provenance=held_project_provenance(metadata, main_package),
         creation_info=spdx_ci,
         doc_name=metadata.name,
         doc_uuid=doc_uuid,
         exporter=exporter,
         provenance_config=prov_cfg,
         encoder=encoder,
+        source_outcome=left_out,
     )
 
     release_info_cache = (
@@ -259,39 +383,46 @@ def build_deployed(
         if offline
         else _prefetch_pypi_release_infos(
             (
-                node.get("package", {}).get("package_name")
-                or node.get("package", {}).get("key", "unknown"),
-                node.get("package", {}).get("installed_version", "unknown"),
+                _deployed_name(node.get("package", {})),
+                _deployed_version(node.get("package", {})),
             )
             for node in env_tree
         )
     )
 
     package_spdx_ids: dict[str, str] = {}
-    for node in env_tree:
-        lookup_key, spdx_id = _build_deployed_package(
-            node,
-            metadata.name,
-            doc_uuid,
-            spdx_ci,
-            registry,
-            exporter,
-            release_info_cache,
-            prov_cfg,
-            encoder,
-            offline,
-            content_type_method,
-        )
-        package_spdx_ids[lookup_key] = spdx_id
+    required = _required_keys(env_tree)
+    # One author-split warning for every package of the document.
+    with dependency_author_splits():
+        for node in env_tree:
+            pkg_info = node.get("package", {})
+            dep_name = _deployed_name(pkg_info)
+            lookup_key = _deployed_lookup_key(pkg_info, dep_name)
+            spdx_id = _build_deployed_package(
+                node.get("package", {}),
+                metadata.name,
+                doc_uuid,
+                spdx_ci,
+                resolved_hits.get(lookup_key),
+                exporter,
+                release_info_cache,
+                prov_cfg,
+                encoder,
+                offline,
+                content_type_detector,
+                licence_settings,
+                pkg_info.get("key") in required,
+            )
+            package_spdx_ids[lookup_key] = spdx_id
 
-    dep_keys_with_parents = _build_deployed_inter_relationships(
+    _build_deployed_inter_relationships(
         env_tree, package_spdx_ids, metadata.name, doc_uuid, spdx_ci, exporter
     )
 
     _build_deployed_root_relationships(
         env_tree,
         package_spdx_ids,
-        dep_keys_with_parents,
+        required,
         main_package,
         metadata.name,
         doc_uuid,
@@ -300,6 +431,9 @@ def build_deployed(
     )
 
     _build_deployed_document_envelope(
-        main_package, metadata.name, doc_uuid, spdx_ci, exporter
+        main_package, metadata.name, doc_uuid, spdx_ci, exporter, run_settings
     )
+    finish_built_document(exporter)
+    # Last: after every lookup and record_key of this build.
+    exporter.registry_keys.update(session.recorded_keys())
     return exporter

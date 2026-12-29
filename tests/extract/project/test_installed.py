@@ -9,7 +9,8 @@
 See also: test_installed_reconcile.py for reconcile_installed_metadata()
 tests, and test_installed_integration.py for read_project()/
 resolve_project_with_lockfile() end-to-end integration cases (fixture-dir
-based, embed-wheel regression, peek/reread dedup, determinism).
+based, embed-wheel case, peek/reread dedup, determinism), and
+test_installed_unreadable_marker.py for a marker file that cannot be read.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from pitloom.extract.project._installed_reconcile import _requires_python_equal
+from pitloom.extract._core_metadata import folder_metadata_source as _cms
 from pitloom.extract.project.installed import (
     _discover_candidate,
     _parse_installed_metadata,
@@ -29,29 +30,11 @@ from pitloom.extract.project.installed import (
 )
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures" / "projects"
+_SOURCE = _cms("PKG-INFO", "pkg.egg-info")
 
 
 def _msg(text: str) -> email.message.Message:
     return email.message_from_string(text)
-
-
-# --- _requires_python_equal -------------------------------------------------
-
-
-def test_requires_python_equal_reformatted() -> None:
-    """'>=3.9' and '>= 3.9' are the same specifier set, not a conflict."""
-    assert _requires_python_equal(">=3.9", ">= 3.9")
-
-
-def test_requires_python_equal_genuine_conflict() -> None:
-    assert not _requires_python_equal(">=3.9", ">=3.10")
-
-
-def test_requires_python_equal_invalid_specifier_falls_back_to_string() -> None:
-    """Never raise on an unparseable specifier -- fall back to stripped
-    string equality."""
-    assert _requires_python_equal(" not-a-specifier ", "not-a-specifier")
-    assert not _requires_python_equal("not-a-specifier", "also-not-one")
 
 
 # --- _parse_installed_metadata ----------------------------------------------
@@ -61,7 +44,7 @@ def test_parse_installed_metadata_minimal() -> None:
     """Only Name/Version present -- every optional field stays unset, no
     provenance recorded for what wasn't declared."""
     msg = _msg("Metadata-Version: 2.1\nName: pkg\nVersion: 1.0.0\n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.name == "pkg"
     assert metadata.version == "1.0.0"
     assert metadata.description is None
@@ -79,14 +62,14 @@ def test_parse_installed_metadata_license_expression_preferred_over_legacy() -> 
     msg = _msg(
         "Name: pkg\nVersion: 1.0.0\nLicense-Expression: MIT\nLicense: Apache-2.0\n"
     )
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.license_name == "MIT"
-    assert metadata.provenance["license"] == "Source: pkg.egg-info"
+    assert metadata.provenance["license"] == ("Source: pkg.egg-info | File: PKG-INFO")
 
 
 def test_parse_installed_metadata_legacy_license_fallback() -> None:
     msg = _msg("Name: pkg\nVersion: 1.0.0\nLicense: Apache-2.0\n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.license_name == "Apache-2.0"
 
 
@@ -94,7 +77,7 @@ def test_parse_installed_metadata_keywords_declared_empty() -> None:
     """An explicit `Keywords:` header with an empty value is a
     declared-empty, not absent -- provenance is still recorded."""
     msg = _msg("Name: pkg\nVersion: 1.0.0\nKeywords: \n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.keywords == []
     assert "keywords" in metadata.provenance
 
@@ -102,14 +85,14 @@ def test_parse_installed_metadata_keywords_declared_empty() -> None:
 def test_parse_installed_metadata_keywords_absent() -> None:
     """No `Keywords:` header at all -- absent, not declared-empty."""
     msg = _msg("Name: pkg\nVersion: 1.0.0\n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.keywords == []
     assert "keywords" not in metadata.provenance
 
 
 def test_parse_installed_metadata_keywords_csv_split() -> None:
     msg = _msg("Name: pkg\nVersion: 1.0.0\nKeywords: sbom,spdx,supply-chain\n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.keywords == ["sbom", "spdx", "supply-chain"]
 
 
@@ -120,7 +103,7 @@ def test_parse_installed_metadata_project_url_comma_in_url() -> None:
         "Name: pkg\nVersion: 1.0.0\n"
         "Project-URL: Tracker, https://example.com/issues?labels=a,b\n"
     )
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.urls == {"Tracker": "https://example.com/issues?labels=a,b"}
 
 
@@ -128,7 +111,7 @@ def test_parse_installed_metadata_homepage_fallback() -> None:
     """Legacy Home-page maps to key "Homepage" only when no Project-URL
     already used that key."""
     msg = _msg("Name: pkg\nVersion: 1.0.0\nHome-page: https://example.com\n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.urls == {"Homepage": "https://example.com"}
 
 
@@ -138,7 +121,7 @@ def test_parse_installed_metadata_homepage_does_not_override_project_url() -> No
         "Project-URL: Homepage, https://real.example.com\n"
         "Home-page: https://legacy.example.com\n"
     )
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.urls == {"Homepage": "https://real.example.com"}
 
 
@@ -148,7 +131,7 @@ def test_parse_installed_metadata_unicode_summary_and_keywords() -> None:
         "Summary: A package for élégant 包管理\n"
         "Keywords: élégant,包\n"
     )
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert "élégant" in (metadata.description or "")
     assert metadata.keywords == ["élégant", "包"]
 
@@ -157,7 +140,7 @@ def test_parse_installed_metadata_no_name_header() -> None:
     """A marker file with no Name header at all -- name stays empty, no
     provenance recorded for it (used by discovery's own reject path)."""
     msg = _msg("Version: 1.0.0\n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.name == ""
     assert "name" not in metadata.provenance
 
@@ -168,7 +151,7 @@ def test_parse_installed_metadata_no_name_header() -> None:
 def test_read_installed_metadata_parses_marker_file(tmp_path: Path) -> None:
     marker = tmp_path / "PKG-INFO"
     marker.write_text("Name: pkg\nVersion: 1.0.0\n", encoding="utf-8")
-    metadata = read_installed_metadata(marker, "Source: pkg.egg-info")
+    metadata = read_installed_metadata(marker, _SOURCE)
     assert metadata is not None
     assert metadata.name == "pkg"
 
@@ -178,9 +161,9 @@ def test_read_installed_metadata_missing_file_warns(
 ) -> None:
     marker = tmp_path / "does-not-exist" / "PKG-INFO"
     with caplog.at_level(logging.WARNING):
-        result = read_installed_metadata(marker, "Source: pkg.egg-info")
+        result = read_installed_metadata(marker, _SOURCE)
     assert result is None
-    assert "could not be re-read" in caplog.text
+    assert "has no PKG-INFO; ignored" in caplog.text
 
 
 def test_read_installed_metadata_quiet_suppresses_warning(
@@ -188,7 +171,7 @@ def test_read_installed_metadata_quiet_suppresses_warning(
 ) -> None:
     marker = tmp_path / "does-not-exist" / "PKG-INFO"
     with caplog.at_level(logging.WARNING):
-        result = read_installed_metadata(marker, "Source: pkg.egg-info", quiet=True)
+        result = read_installed_metadata(marker, _SOURCE, quiet=True)
     assert result is None
     assert caplog.text == ""
 
@@ -201,23 +184,21 @@ def test_public_discovery_and_read_match_internal_discovery_and_parse() -> None:
     same ProjectMetadata as reader.py's internal, message-reusing path
     for the same fixture. The two are separate implementations of "find
     then parse"; this test is the mechanical tie that catches one being
-    fixed/changed without the other."""
+    changed without the other."""
     fixture = _FIXTURES / "installed-metadata-conflict"
 
-    found = find_installed_metadata_candidate(
-        fixture, "sampleproject-installed-conflict"
-    )
+    name = "sampleproject-installed-conflict"
+    found = find_installed_metadata_candidate(fixture, name)
     assert found is not None
     marker_path, label = found
-    source_label = f"Source: {label} | File: {marker_path.name}"
-    via_public_api = read_installed_metadata(marker_path, source_label)
+    via_public_api = read_installed_metadata(marker_path, _cms(marker_path.name, label))
     assert via_public_api is not None
 
-    candidate = _discover_candidate(fixture, "sampleproject-installed-conflict")
+    candidate = _discover_candidate(fixture, name)
     assert candidate is not None
     via_internal_path = _parse_installed_metadata(
         candidate.message,
-        f"Source: {candidate.label} | File: {candidate.marker_path.name}",
+        _cms(candidate.marker_path.name, candidate.label),
     )
 
     assert via_public_api == via_internal_path
@@ -242,26 +223,7 @@ def test_find_installed_metadata_candidate_marker_missing_warns(
     with caplog.at_level(logging.WARNING):
         result = find_installed_metadata_candidate(tmp_path, "pkg")
     assert result is None
-    assert "exists but has no PKG-INFO" in caplog.text
-
-
-def test_find_installed_metadata_candidate_unreadable_warns(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    egg_info = tmp_path / "pkg.egg-info"
-    egg_info.mkdir()
-    marker = egg_info / "PKG-INFO"
-    marker.write_text("Name: pkg\nVersion: 1.0.0\n", encoding="utf-8")
-    marker.chmod(0o000)
-    try:
-        with caplog.at_level(logging.WARNING):
-            result = find_installed_metadata_candidate(tmp_path, "pkg")
-    finally:
-        marker.chmod(0o644)
-    if result is None:
-        assert "could not be read" in caplog.text
-    else:
-        pytest.skip("read permission not enforced for this user (e.g. root)")
+    assert "has no PKG-INFO; ignored" in caplog.text
 
 
 def test_find_installed_metadata_candidate_name_mismatch_warns(
@@ -275,7 +237,7 @@ def test_find_installed_metadata_candidate_name_mismatch_warns(
     with caplog.at_level(logging.WARNING):
         result = find_installed_metadata_candidate(tmp_path, "pkg")
     assert result is None
-    assert "does not match the resolved project name" in caplog.text
+    assert "not the project's; ignored" in caplog.text
 
 
 def test_find_installed_metadata_candidate_missing_name_header_rejected(
@@ -287,7 +249,7 @@ def test_find_installed_metadata_candidate_missing_name_header_rejected(
     with caplog.at_level(logging.WARNING):
         result = find_installed_metadata_candidate(tmp_path, "pkg")
     assert result is None
-    assert "does not match the resolved project name" in caplog.text
+    assert "declares no name; ignored" in caplog.text
 
 
 def test_find_installed_metadata_candidate_name_canonicalization() -> None:
@@ -302,11 +264,9 @@ def test_find_installed_metadata_candidate_name_canonicalization() -> None:
 def test_find_installed_metadata_candidate_src_layout_real_setuptools_shape(
     tmp_path: Path,
 ) -> None:
-    """Regression: the empirically-verified real shape -- setuptools'
-    egg_info command writes `<name>.egg-info` directly under `src/` for a
-    `package_dir={"": "src"}` project (one path segment, confirmed via a
-    real `python setup.py egg_info` run), not nested inside an extra
-    package-name directory."""
+    """setuptools' egg_info command writes `<name>.egg-info` directly under
+    `src/` for a `package_dir={"": "src"}` project (one path segment), not
+    nested inside an extra package-name directory."""
     egg_info = tmp_path / "src" / "pkg.egg-info"
     egg_info.mkdir(parents=True)
     (egg_info / "PKG-INFO").write_text("Name: pkg\nVersion: 1.0.0\n", encoding="utf-8")
@@ -332,8 +292,8 @@ def test_find_installed_metadata_candidate_src_layout_nested_pkg_dir(
 def test_find_installed_metadata_candidate_src_layout_too_deep_not_matched(
     tmp_path: Path,
 ) -> None:
-    """Adversarial: the bounded-glob promise still holds after adding the
-    one-segment src/*.egg-info pattern -- a marker three segments deep
+    """Adversarial: the bounded-glob promise holds with the one-segment
+    src/*.egg-info pattern -- a marker three segments deep
     under src/ is not discovered, silently (the normal "nothing found"
     case)."""
     egg_info = tmp_path / "src" / "sub" / "deeper" / "pkg.egg-info"
@@ -357,8 +317,8 @@ def test_find_installed_metadata_candidate_dist_info_beats_egg_info(
     marker_path, label = result
     assert label.endswith(".dist-info")
     assert marker_path.name == "METADATA"
-    assert "multiple installed-metadata candidates found" in caplog.text
-    assert caplog.text.count("multiple installed-metadata candidates found") == 1
+    assert "several installed-metadata candidates" in caplog.text
+    assert caplog.text.count("several installed-metadata candidates") == 1
 
 
 def test_find_installed_metadata_candidate_mismatched_sibling_no_tiebreak_warning(
@@ -374,22 +334,22 @@ def test_find_installed_metadata_candidate_mismatched_sibling_no_tiebreak_warnin
         )
     assert result is not None
     assert result[1] == "sampleproject_installed_tbm.egg-info"
-    assert "does not match the resolved project name" in caplog.text
-    assert "multiple installed-metadata candidates found" not in caplog.text
+    assert "not the project's; ignored" in caplog.text
+    assert "several installed-metadata candidates" not in caplog.text
 
 
 def test_find_installed_metadata_candidate_malformed_binary_rejected(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Case 12: invalid UTF-8/binary PKG-INFO never raises; Name can't be
-    recovered, so it's rejected as a mismatch with one WARNING."""
+    recovered, so it's rejected with one WARNING that says so."""
     with caplog.at_level(logging.WARNING):
         result = find_installed_metadata_candidate(
             _FIXTURES / "installed-metadata-malformed",
             "sampleproject-installed-malformed",
         )
     assert result is None
-    assert "does not match the resolved project name" in caplog.text
+    assert "its name cannot be read; ignored" in caplog.text
 
 
 def test_find_installed_metadata_candidate_missing_marker_dir(
@@ -402,7 +362,7 @@ def test_find_installed_metadata_candidate_missing_marker_dir(
             "sampleproject-installed-nomarker",
         )
     assert result is None
-    assert "exists but has no PKG-INFO" in caplog.text
+    assert "has no PKG-INFO; ignored" in caplog.text
 
 
 def test_find_installed_metadata_candidate_bounded_glob_ignores_deep_decoy() -> None:
@@ -502,7 +462,7 @@ def test_find_installed_metadata_candidate_quiet_suppresses_unreadable_warning(
 
 def test_parse_installed_metadata_version_absent() -> None:
     msg = _msg("Name: pkg\n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.version is None
     assert "version" not in metadata.provenance
 
@@ -511,30 +471,27 @@ def test_parse_installed_metadata_project_url_entry_without_comma_skipped() -> N
     """A malformed `Project-URL` entry with no comma at all is skipped,
     not raised on."""
     msg = _msg("Name: pkg\nVersion: 1.0.0\nProject-URL: no-comma-here\n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.urls == {}
     assert "urls" not in metadata.provenance
 
 
 def test_parse_installed_metadata_version_declared_empty_becomes_none() -> None:
-    """Regression: an explicit but empty `Version:` header must collapse
-    to `version=None`, matching every static producer's convention
-    (`str(x) if x else None`), not stay as the raw empty string --
-    provenance still records it as declared either way."""
+    """An explicit but empty `Version:` header collapses to `version=None`, as
+    every static producer does (`str(x) if x else None`); provenance still
+    records it as declared."""
     msg = _msg("Name: pkg\nVersion: \n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.version is None
     assert "version" in metadata.provenance
 
 
 def test_parse_installed_metadata_requires_python_empty_becomes_none() -> None:
-    """Regression: an explicit but empty `Requires-Python:` header must
-    collapse to `requires_python=None`, matching every static producer's
-    "no constraint" convention (`str(x) if x else None`), not stay as the
-    raw empty string -- provenance still records it as declared either
-    way."""
+    """An explicit but empty `Requires-Python:` header collapses to
+    `requires_python=None`, as every static producer does; provenance still
+    records it as declared."""
     msg = _msg("Name: pkg\nVersion: 1.0.0\nRequires-Python: \n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.requires_python is None
     assert "requires_python" in metadata.provenance
 
@@ -542,7 +499,7 @@ def test_parse_installed_metadata_requires_python_empty_becomes_none() -> None:
 def test_parse_installed_metadata_license_declared_empty_collapses_to_none() -> None:
     """Same convention for an explicit but empty `License:` header."""
     msg = _msg("Name: pkg\nVersion: 1.0.0\nLicense: \n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.license_name is None
     assert "license" in metadata.provenance
 
@@ -551,6 +508,6 @@ def test_parse_installed_metadata_license_expression_empty_becomes_none() -> Non
     """Same convention for an explicit but empty `License-Expression:`
     header."""
     msg = _msg("Name: pkg\nVersion: 1.0.0\nLicense-Expression: \n")
-    metadata = _parse_installed_metadata(msg, "Source: pkg.egg-info")
+    metadata = _parse_installed_metadata(msg, _SOURCE)
     assert metadata.license_name is None
     assert "license" in metadata.provenance

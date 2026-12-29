@@ -3,320 +3,385 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""License text detection utilities using the licenseid library.
+"""The licence facade of the project readers, using the LicenseID library.
 
-Provides SPDX license ID detection from license text and metadata found in
-project files.  Text detection requires a populated database; other sources
-(``CITATION.cff``, ``codemeta.json``) work without it.
+Gives a project its licence from the manifest's stated value and from its
+own licence files (:func:`apply_in_package_license_files`), and re-exports
+the shared ``licenseid.resolve`` reading of a declared value
+(:func:`~pitloom.extract._license_resolve.resolve_declared_value`). Text
+detection (:func:`~pitloom.extract._license_statement.read_statement`)
+requires a populated database; the reading of
+a declared value (``Apache2`` -> ``Apache-2.0``) uses the SPDX License List
+packaged with LicenseID and needs none, as other sources
+(``CITATION.cff``, ``codemeta.json``) do not.
 
-Build the database before first use::
-
-    licenseid update
+Every LicenseID call runs inside
+:func:`pitloom.extract._licenseid_relay.relay_licenseid_warnings`.
 
 See Also:
-    :mod:`pitloom.extract._license_detect` for file candidate scanning.
+    :mod:`pitloom.extract._license_text_match` for licence text detection,
+    :mod:`pitloom.extract._license_detect` for file candidate scanning,
+    :mod:`pitloom.extract._license_classify` for classifying a value
+    (re-exported here), and :mod:`pitloom.extract._license_resolve` for
+    the reading of a declared value.
 """
 
 from __future__ import annotations
 
-import functools
-import hashlib
 import logging
-import re
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _pkg_version
-from pathlib import Path
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path, PurePath
+from typing import Any
 
-from licenseid import AggregatedLicenseMatcher
-from packaging.utils import canonicalize_name
-from py_spdx_license import ParseError as SpdxExpressionParseError
-from py_spdx_license import parse as parse_spdx_expression
-
-from pitloom.core.project import ProjectFile
-from pitloom.extract._license_detect import (
-    _LICENSE_STEMS,
-    _LICENSE_SUFFIXES,
-    _SPDX_LICENSE_ID_RE,
-    _looks_like_spdx_license_id,
-    _read_license_from_citation_cff,
-    _read_license_from_codemeta_json,
-    collect_license_candidates,
-    find_license_files,
+from pitloom.core.lfs_pointer import is_pointer_text
+from pitloom.core.license_text_ref import is_plain_text
+from pitloom.core.project import ProjectMetadata, is_sdist_archive
+from pitloom.core.provenance import parse_provenance_value
+from pitloom.core.stated_licence import (
+    LicenceFilesTried,
+    joined_licences,
+    joined_tried,
 )
+from pitloom.extract._license_classify import (
+    classify_license,
+    empty_blank_lines,
+    is_weak_licence,
+    tag_deprecated_license_ids,
+    tag_license_normalization,
+    warn_unless_expression,
+)
+from pitloom.extract._license_detect import (
+    LicenseCandidate,
+    _looks_like_spdx_license_expression,
+    _looks_like_spdx_license_id,
+    candidate_licence,
+    collect_license_candidates,
+    license_candidates_from_members,
+)
+from pitloom.extract._license_entries import (
+    DETECTION_METHOD,
+    LicenceOrigin,
+    matched_licence_entry,
+    stated_licence_entry,
+)
+from pitloom.extract._license_resolve import (
+    clear_resolution_cache,
+    resolve_declared_value,
+)
+from pitloom.extract._license_rules import STATED_IN_FILE
+from pitloom.extract._license_statement import StatementSource, read_statement
+from pitloom.extract._license_text_match import read_license_text, say_reading
+from pitloom.extract._licenseid_tool import with_tool
+from pitloom.extract.copyright_notices import apply_in_package_copyright
+from pitloom.messages import emit
+from pitloom.messages.metadata_no_effect import METADATA_NO_EFFECT_PLACEHOLDER
 
-_logger = logging.getLogger(__name__)
-
-try:
-    _LICENSEID_VERSION: str | None = _pkg_version("licenseid")
-except PackageNotFoundError:
-    _LICENSEID_VERSION = None
-
-try:
-    _PY_SPDX_LICENSE_VERSION: str | None = _pkg_version("py-spdx-license")
-except PackageNotFoundError:
-    _PY_SPDX_LICENSE_VERSION = None
+log = logging.getLogger(__name__)
 
 __all__ = [
-    "_LICENSE_STEMS",
-    "_LICENSE_SUFFIXES",
-    "_LICENSEID_VERSION",
-    "_PY_SPDX_LICENSE_VERSION",
-    "_SPDX_LICENSE_EXPR_KEYWORDS_RE",
-    "_SPDX_LICENSE_ID_RE",
-    "_SPDX_OPERATOR_CASING_RE",
-    "_looks_like_spdx_license_expression",
-    "_looks_like_spdx_license_id",
-    "_read_license_from_citation_cff",
-    "_read_license_from_codemeta_json",
-    "_with_tool_tag",
-    "canonicalize_license_id",
-    "collect_license_candidates",
+    "add_file_licences",
+    "apply_in_package_license",
+    "apply_in_package_license_files",
+    "classify_license",
+    "clear_resolution_cache",
     "detect_independent_license",
     "detect_license_for_project",
-    "detect_license_from_text",
-    "find_license_files",
-    "normalize_license_expression",
-    "resolve_license_concluded",
-    "resolve_license_file_entries",
+    "empty_blank_lines",
+    "licence_file_text",
+    "is_weak_licence",
+    "resolve_declared_value",
+    "stated_license",
+    "stated_license_entry",
+    "stating_file",
+    "tag_deprecated_license_ids",
     "tag_license_normalization",
+    "warn_unless_expression",
 ]
 
-#: Matches AND/OR/WITH/NOT only when they stand alone as their own token
-_SPDX_OPERATOR_CASING_RE = re.compile(
-    r"(?<![\w-])(and|or|with|not)(?![\w-])", re.IGNORECASE
-)
 
-# Detects compound SPDX expressions: "MIT OR Apache-2.0", "GPL-2.0 WITH ..."
-_SPDX_LICENSE_EXPR_KEYWORDS_RE = re.compile(r"\s+(OR|AND|WITH)\s+", re.IGNORECASE)
-
-
-@functools.lru_cache(maxsize=1)
-def _get_matcher() -> AggregatedLicenseMatcher:
-    """Return a process-wide shared matcher instead of one per lookup --
-    each construction opens a sqlite3 connection, wasteful at project scale."""
-    return AggregatedLicenseMatcher()
+def licence_file_text(text: str | None) -> str | None:
+    """*text*, of the file a ``[project]`` table's ``license.file`` names, as
+    the package's licence: ``None`` when the file is no text (a PDF, RTF),
+    as when it cannot be read, unless a known licence's words are in it."""
+    if text is None or is_plain_text(text):
+        return text
+    found = read_statement(text, StatementSource("license"))
+    named = found is not None and (found.expression or found.candidates)
+    return text if named else None
 
 
-def _looks_like_spdx_license_expression(value: str) -> bool:
-    """Return True when *value* looks like a compound SPDX License Expression."""
-    stripped = value.strip()
-    if "\n" in stripped or len(stripped) > 200:
-        return False
-    return bool(_SPDX_LICENSE_EXPR_KEYWORDS_RE.search(stripped))
+def license_from_candidates(
+    candidates: Sequence[LicenseCandidate], *, stated: str | None = None
+) -> tuple[str, str] | None:
+    """A dependency's licence from its own files: ``(id, provenance)``
+    from the first of *candidates* (see
+    :func:`~pitloom.extract._license_detect.license_candidates_from_members`)
+    that states an id or expression, or whose text LicenseID identifies
+    (the manifest's *stated* licence winning among the licences ranked
+    first, see
+    :func:`read_license_text`); ``None`` when none does, or when a licence
+    file holding several licences comes first: a later file names one
+    licence of several, not the project's. The provenance is the entry of
+    the claim that the candidate's origin states or holds the licence
+    (:mod:`pitloom.extract._license_entries`), with the rule that decided
+    (``Rule``, :mod:`pitloom.extract._license_rules`). A file
+    of several licences, or only a notice of a licence nothing stated
+    agrees with, is said
+    (:func:`~pitloom.extract._license_text_match.say_reading`); after a
+    notice the search moves on.
 
-
-_MIN_LICENSE_TEXT_LENGTH = 100
-"""Below this length, *text* is a short label (e.g. ``"MIT License
-(MIT)"``, seen in real-world ``[project.license].text`` values), not an
-actual license body -- similarity-matching it against ``licenseid``'s
-database is unreliable at this length and can score a coincidental
-false positive above the match threshold. Every real SPDX license
-text is well over this length (0BSD, the shortest, is ~500 characters),
-so this only ever excludes non-license-body input, never a genuine
-short license."""
-
-
-def detect_license_from_text(text: str, threshold: float = 0.85) -> str | None:
-    """Detect SPDX License ID from *text* using the licenseid library.
-
-    Returns the top-ranked SPDX License ID when its score meets *threshold*, or
-    ``None`` when the database is not populated, *text* is too short to be a
-    real license body, or no match exceeds the threshold.
-    """
-    try:
-        matcher = _get_matcher()
-        if not matcher.match(license_id="MIT"):
-            _logger.warning(
-                "licenseid database appears empty -- "
-                "run 'licenseid update' to enable license text detection"
-            )
-            return None
-        if len(text.strip()) < _MIN_LICENSE_TEXT_LENGTH:
-            return None
-        results = matcher.match(text)
-        filtered = [r for r in results if r["score"] >= threshold]
-        return str(filtered[0]["license_id"]) if filtered else None
-    # pylint: disable=broad-exception-caught
-    except Exception as exc:
-        _logger.debug("licenseid detection failed: %s", exc)
-        return None
-
-
-def canonicalize_license_id(raw: str) -> str:
-    """Return the canonical SPDX License ID for *raw*, or *raw* unchanged."""
-    try:
-        results = _get_matcher().match(license_id=raw)
-        if results:
-            return str(results[0]["license_id"])
-    # pylint: disable=broad-exception-caught
-    except Exception as exc:
-        _logger.debug("Failed to canonicalize license id %r: %s", raw, exc)
-    return raw
-
-
-def normalize_license_expression(raw: str) -> str:
-    """Return *raw* normalized to a canonical SPDX license expression."""
-    operator_cased = _SPDX_OPERATOR_CASING_RE.sub(
-        lambda m: m.group(1).upper(), raw.strip()
-    )
-    try:
-        node = parse_spdx_expression(operator_cased, allow_unknown=True)
-        return str(node.sort().to_string())
-    except SpdxExpressionParseError as exc:
-        _logger.debug("Failed to parse SPDX expression %r: %s", raw, exc)
-    # pylint: disable=broad-exception-caught
-    except Exception as exc:
-        # py-spdx-license can raise other than ParseError on malformed
-        # input (e.g. unbalanced ")" -> IndexError); degrade gracefully
-        # either way, same as canonicalize_license_id's fallback below.
-        _logger.debug("SPDX expression parser raised unexpectedly for %r: %s", raw, exc)
-    return canonicalize_license_id(raw)
-
-
-def tag_license_normalization(provenance: str, raw: str, normalized: str) -> str:
-    """Append a note to *provenance* when normalization changed the value."""
-    if raw.strip() == normalized:
-        return provenance
-    note = f"{provenance} | Normalized-From: {raw.strip()}"
-    if _PY_SPDX_LICENSE_VERSION is None:
-        return note
-    return f"{note} | Normalizer: py-spdx-license=={_PY_SPDX_LICENSE_VERSION}"
-
-
-def _with_tool_tag(provenance: str) -> str:
-    """Append the ``licenseid`` library version to a detection provenance string."""
-    if _LICENSEID_VERSION is None:
-        return provenance
-    return f"{provenance} | Tool: licenseid=={_LICENSEID_VERSION}"
-
-
-def detect_independent_license(project_dir: Path) -> tuple[str | None, str | None]:
-    """Detect a license purely from project-directory files."""
-    candidates = collect_license_candidates(project_dir)
-    for value, source in candidates:
+    A file that states only a placeholder (``NOASSERTION``, ``UNKNOWN``:
+    :func:`~pitloom.extract._license_classify.is_weak_licence`) is no
+    claim: the search moves on, and the first such file is the answer only
+    when no later file states a licence."""
+    weak: tuple[str, str] | None = None
+    for candidate in candidates:
+        value, origin = candidate.value, candidate.origin
         if _looks_like_spdx_license_id(value) or _looks_like_spdx_license_expression(
             value
         ):
-            return value, source
-        detected = detect_license_from_text(value)
-        if detected:
-            return detected, _with_tool_tag(f"{source} | Method: licenseid_detection")
-    return None, None
+            entry = stated_licence_entry(origin, rule=STATED_IN_FILE)
+            if not is_weak_licence(value.strip()):
+                return value, entry
+            weak = weak or (value, entry)
+            continue
+        reading = read_license_text(value, stated=stated)
+        say_reading(reading, value, candidate.file)
+        if reading.several_texts:
+            return weak
+        if reading.expression:
+            entry = matched_licence_entry(origin, rule=reading.rule)
+            return reading.expression, entry
+    return weak
 
 
-def resolve_license_concluded(
-    has_declared_license: bool, project_dir: Path
-) -> tuple[str | None, str | None]:
-    """Return ``(concluded_id, concluded_provenance)`` (G2 second opinion)."""
-    if not has_declared_license:
-        return None, None
-    return detect_independent_license(project_dir)
+def _licence_and_file(
+    candidates: Sequence[LicenseCandidate],
+) -> tuple[str, str, str] | None:
+    """``(licence, provenance, file)`` of the first of *candidates*, the
+    project's own files, that declares a licence, each read alone
+    (:func:`~pitloom.extract._license_statement.read_statement`): an id or
+    expression as written, or the licence LicenseID matches its text to, a
+    variant the text does not state left out (``GPL-2.0``). The provenance
+    is the entry of the claim that the candidate's origin states or holds
+    the licence (:mod:`pitloom.extract._license_entries`); the file is
+    :attr:`~pitloom.extract._license_detect.LicenseCandidate.file`.
+
+    When no candidate declares a licence, the first that states a value
+    naming none (``Proprietary``) is the answer, else the first that states
+    a placeholder (``NOASSERTION``, ``UNKNOWN``:
+    :func:`~pitloom.extract._license_classify.is_weak_licence`), which is
+    no claim."""
+    named: tuple[str, str, str] | None = None
+    weak: tuple[str, str, str] | None = None
+    for candidate in candidates:
+        value, origin = candidate.value, candidate.origin
+        read = read_statement(value, StatementSource(origin.ref.label, candidate.file))
+        if read is not None and read.expression is not None:
+            if read.written is not None:
+                return value, stated_licence_entry(origin), candidate.file
+            return read.expression, matched_licence_entry(origin), candidate.file
+        if _looks_like_spdx_license_id(value) or _looks_like_spdx_license_expression(
+            value
+        ):
+            found = value, stated_licence_entry(origin), candidate.file
+            if is_weak_licence(value.strip()):
+                weak = weak or found
+            else:
+                named = named or found
+    return named or weak
+
+
+def detect_independent_license(project_dir: Path) -> tuple[str | None, str | None]:
+    """Detect a licence purely from project-directory files
+    (:func:`_licence_and_file`)."""
+    found = _licence_and_file(collect_license_candidates(project_dir))
+    return found[:2] if found is not None else (None, None)
+
+
+def add_file_licences(
+    metadata: ProjectMetadata, candidates: Iterable[LicenseCandidate]
+) -> None:
+    """Add what each of *candidates*, the project's own files, says of the
+    licence to *metadata*'s stated licences: every file, not only the one
+    :func:`_licence_and_file` stops at."""
+    metadata.stated_licences = joined_licences(
+        metadata.stated_licences, map(candidate_licence, candidates)
+    )
+
+
+def apply_in_package_license(
+    metadata: ProjectMetadata,
+    candidates: Sequence[LicenseCandidate],
+    project: PurePath | str,
+    tried: LicenceFilesTried | None = None,
+) -> None:
+    """Record what the project's own licence files say (*candidates*, see
+    :func:`_licence_and_file`) on *metadata*, the one rule for every
+    project reader (:func:`apply_in_package_license_files`): each is added
+    to the stated licences (:func:`add_file_licences`), and when the
+    manifest is silent (``license_name`` blank) the first that declares a
+    licence is the declared licence. A stated licence stays as it is;
+    what the statements conclude is decided when the SBOM is written
+    (:func:`~pitloom.extract._license_root.read_root_licences`).
+    A placeholder (``UNKNOWN``, ``NOASSERTION``:
+    :func:`~pitloom.extract._license_classify.is_weak_licence`) is no claim:
+    it gives way to a file's licence, as a dependency's does to its own
+    licence files, with one ``INFO:``
+    (``metadata-no-effect/placeholder``) naming *project*, the project
+    directory or archive, once per project, file and value. A file that
+    states only a placeholder never replaces one. *tried*: the files the
+    reader went to, those not read included, for their source outcomes."""
+    add_file_licences(metadata, candidates)
+    metadata.licence_files_tried = joined_tried(metadata.licence_files_tried, tried)
+    stated = (metadata.license_name or "").strip()
+    placeholder = is_weak_licence(stated)
+    if stated and not placeholder:
+        return
+    found = _licence_and_file(candidates)
+    if found is None:
+        return
+    detected, provenance, file = found
+    if stated and is_weak_licence(detected.strip()):
+        return
+    if placeholder:
+        # Any: emit() also has typed keywords, which a dict cannot match.
+        named: dict[str, Any]
+        named = {"archive" if is_sdist_archive(Path(project)) else "dir": project}
+        emit(
+            log,
+            METADATA_NO_EFFECT_PLACEHOLDER,
+            logging.INFO,
+            once=f"licence-placeholder|{project}|{file}|{stated}",
+            field="license",
+            license=stated,
+            source=stating_file(metadata.provenance.get("license")),
+            expression=detected.strip(),
+            file=file,
+            **named,
+        )
+    metadata.license_name = detected
+    metadata.provenance["license"] = provenance
+
+
+#: What a line names as the file stating a licence its provenance does not
+#: name.
+_UNNAMED_SOURCE = "the project metadata"
+
+#: The ``pyproject.toml`` tables a licence's provenance location can name.
+_PYPROJECT_TABLES = ("project.", "tool.")
+
+
+def stating_file(provenance: str | None) -> str:
+    """The file that states the licence *provenance* records, relative to
+    the project directory or archive: ``demo.egg-info/PKG-INFO`` for an
+    in-tree installed copy (its folder by name: a ``src/`` before it is not
+    known), ``PKG-INFO`` for an sdist's, ``pyproject.toml``
+    for a key of its tables (the Hatchling hook names its backend as the
+    source), else the source (``setup.py``)."""
+    record = parse_provenance_value(provenance or "")
+    source, member = record.get("source", ""), record.get("file")
+    if member and source.endswith((".egg-info", ".dist-info")):
+        return f"{source}/{member}"
+    if member and member.endswith((".egg-info", ".dist-info")):
+        return f"{member}/{source}"
+    if record.get("location", "").startswith(_PYPROJECT_TABLES):
+        return "pyproject.toml"
+    sdist, _, name = source.partition(" ")
+    if sdist == "sdist" and name:
+        return name
+    return source or _UNNAMED_SOURCE
+
+
+def apply_in_package_license_files(
+    metadata: ProjectMetadata,
+    members: Mapping[str, bytes],
+    archive: str | None = None,
+    *,
+    project: PurePath | str,
+    tried: LicenceFilesTried | None = None,
+) -> None:
+    """Record what the project's own licence sources say on *metadata*,
+    the one call each route (directory, Hatchling hook, sdist) makes once
+    every metadata source is settled, so a licence file never fills a
+    placeholder another source states a licence over: its licence
+    (:func:`apply_in_package_license`) and the copyright notices found
+    (:func:`~pitloom.extract.copyright_notices.\
+apply_in_package_copyright`). *members* maps a root-level name to its bytes
+    (:func:`~pitloom.extract._license_detect.read_license_sources` for a
+    directory), *tried* every file the reader went to; *archive* names the
+    archive they come from; *project* is the project directory or archive,
+    which a line names."""
+    apply_in_package_license(
+        metadata,
+        license_candidates_from_members(members, archive, project=project),
+        project,
+        tried,
+    )
+    apply_in_package_copyright(metadata, members, archive)
 
 
 def detect_license_for_project(
     project_dir: Path,
     license_hint: str | None = None,
+    hint_source: str = "",
 ) -> tuple[str | None, str | None]:
-    """Detect an SPDX license ID for a project, returning ``(id, provenance)``."""
-    if license_hint:
-        hint = license_hint.strip()
-        if _looks_like_spdx_license_id(hint) or _looks_like_spdx_license_expression(
-            hint
-        ):
-            return hint, None
+    """Detect an SPDX license ID for a project, returning ``(id, provenance)``.
 
-        detected = detect_license_from_text(hint)
-        if detected:
-            return detected, _with_tool_tag("Method: licenseid_detection")
-
-    directory_id, directory_prov = detect_independent_license(project_dir)
-    if directory_id:
-        return directory_id, directory_prov
-
-    if license_hint and license_hint.strip():
-        return license_hint.strip(), None
-
-    return None, None
-
-
-def resolve_license_file_entries(
-    project_dir: Path,
-    name: str,
-    version: str | None,
-    license_files: list[str],
-) -> list[ProjectFile]:
-    """Build a :class:`~pitloom.core.project.ProjectFile` for each PEP 639
-    ``[project.license-files]`` entry, ready to merge into
-    :attr:`~pitloom.core.project.ProjectMetadata.files`.
-
-    Pitloom's file discovery (``get_wheel_files()`` /
-    ``_discover_included_files()``) never reproduces
-    ``<name>-<version>.dist-info/licenses/<path>`` entries a real build's
-    ``WheelBuilder.add_licenses()`` would add: by default it's a static,
-    config-driven file-selection walk that never touches ``.dist-info`` at
-    all, and even ``--allow-build``'s build-and-read mechanism (which does
-    invoke a real build) deliberately filters every ``.dist-info/*`` entry
-    back out of its result, to keep every backend's ``IncludedFile``
-    contract limited to pre-build source files -- see
-    ``pitloom.core._models_wheel_build_and_read``. This fills that gap
-    directly: called by the CLI/library generation path
-    (:mod:`pitloom.assemble._generators`) and the Hatchling build hook
-    (:mod:`pitloom.plugins.hatch`) after they've resolved ``project_dir`` and
-    ``metadata.license_files``, so the resulting entries survive those call
-    sites' ``metadata.files = project_files`` overwrite instead of being
-    built too late for it.
-
-    ``distribution_path`` uses the same name/version escaping every wheel
-    build produces for its ``dist-info`` directory, per the current
-    `Binary Distribution Format spec
-    <https://packaging.python.org/en/latest/specifications/binary-distribution-format/#escaping-and-unicode>`_:
-    regular name normalization (PEP 503, :func:`packaging.utils.canonicalize_name`)
-    followed by replacing every ``-`` with ``_`` -- independent of which
-    build backend actually produced *license_files*. A path that can't be
-    read (already deleted, a broken glob match) is skipped with a warning
-    rather than raising, since a project's SBOM generation should not
-    hard-fail over one missing license file. A *version* that can't be
-    resolved (e.g. a dynamic/SCM version outside a git checkout) is
-    likewise a skip-with-warning for every entry, rather than fabricating
-    one -- there is no real wheel filename to reproduce a path from.
+    A stated *license_hint* is the manifest's own licence: an id or an
+    expression is returned stripped; text that LicenseID identifies gives
+    the id, with *hint_source* and the method in the provenance; other text
+    is returned as written, with no provenance (no detection happened). The
+    project directory is read only when no hint is stated.
     """
-    if not license_files:
-        return []
-    if version is None:
-        _logger.warning(
-            "NAME=%s: project version could not be resolved -- skipping %d "
-            "declared license-files entr%s (no real `.dist-info/licenses/` "
-            "path to reproduce without a version)",
-            name,
-            len(license_files),
-            "y" if len(license_files) == 1 else "ies",
-        )
-        return []
-    escaped_name = canonicalize_name(name).replace("-", "_")
-    dist_info_prefix = f"{escaped_name}-{version}.dist-info"
-    entries: list[ProjectFile] = []
-    seen: set[str] = set()
-    for rel_path in license_files:
-        if rel_path in seen:
-            continue
-        seen.add(rel_path)
-        source = project_dir / rel_path
-        try:
-            raw_bytes = source.read_bytes()
-        except OSError as exc:
-            _logger.warning(
-                "FILE=%s: could not read declared license-files entry; %s",
-                rel_path,
-                exc,
-            )
-            continue
-        posix_rel = rel_path.replace("\\", "/")
-        entries.append(
-            ProjectFile(
-                physical_path=rel_path,
-                distribution_path=f"{dist_info_prefix}/licenses/{posix_rel}",
-                digest_sha256=hashlib.sha256(raw_bytes).hexdigest(),
-                is_license_file=True,
-            )
-        )
-    return entries
+    if not (license_hint or "").strip():
+        return detect_independent_license(project_dir)
+    return stated_license(license_hint, hint_source)
+
+
+def _stated_reading(license_hint: str | None) -> tuple[str | None, bool]:
+    """``(licence, matched)`` for the licence a manifest states,
+    *license_hint*: an id or an expression stripped; text that LicenseID
+    identifies, the id, *matched*, with no variant the text does not state
+    (:func:`~pitloom.extract._license_statement.read_statement`); other
+    text as written. ``None`` when
+    blank, or when the whole hint is a Git LFS pointer (a licence file not
+    pulled, read by a build backend as its text: no licence text)."""
+    hint = (license_hint or "").strip()
+    if not hint or is_pointer_text(license_hint or ""):
+        return None, False
+    if _looks_like_spdx_license_id(hint) or _looks_like_spdx_license_expression(hint):
+        return hint, False
+    read = read_statement(hint, StatementSource("license"))
+    if read is not None and read.written is None and read.expression is not None:
+        return read.expression, True
+    return license_hint, False
+
+
+def stated_license(
+    license_hint: str | None, hint_source: str = ""
+) -> tuple[str | None, str | None]:
+    """``(id, provenance)`` for the licence a manifest states, *license_hint*
+    (:func:`_stated_reading`), for a caller that holds its source as a
+    string, *hint_source*: the provenance is that string with the method
+    and the tool (:func:`~pitloom.extract._licenseid_tool.with_tool`)
+    when LicenseID identified the text, else ``None``. The project's own
+    files are not read here (:func:`apply_in_package_license`)."""
+    value, matched = _stated_reading(license_hint)
+    if not matched:
+        return value, None
+    method = f"Method: {DETECTION_METHOD}"
+    return value, with_tool(f"{hint_source} | {method}" if hint_source else method)
+
+
+def stated_license_entry(
+    license_hint: str | None, origin: LicenceOrigin
+) -> tuple[str | None, str | None]:
+    """:func:`stated_license` for a caller that names where the manifest
+    states the licence, *origin*: the provenance is the entry of the claim
+    that LicenseID matched its text
+    (:func:`~pitloom.extract._license_entries.matched_licence_entry`)."""
+    value, matched = _stated_reading(license_hint)
+    if not matched:
+        return value, None
+    return value, matched_licence_entry(origin)

@@ -3,9 +3,9 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for the defensive ``if <relationship>:`` guards in
+"""The defensive ``if <relationship>:`` guards in
 ``pitloom.assemble.spdx3.deps.add_dependencies`` and
-``add_phantom_dependencies``.
+``pitloom.assemble.spdx3.deps_phantom.add_phantom_dependencies``.
 
 See also: test_deps_enrichment_pypi_fallback.py,
 test_deps_enrichment_originator_license.py, test_deps_enrichment_prefetch.py,
@@ -32,14 +32,15 @@ from typing import Any
 import pytest
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom.assemble.spdx3 import deps as deps_module
-from pitloom.assemble.spdx3.deps import add_dependencies, add_phantom_dependencies
+from pitloom.assemble.spdx3 import deps_phantom as phantom_module
+from pitloom.assemble.spdx3.deps import add_dependencies
+from pitloom.assemble.spdx3.deps_phantom import add_phantom_dependencies
 from pitloom.core.models import (
     _clear_doc_counters,
     build_relationship,
     compute_doc_uuid,
 )
-from pitloom.core.project import PhantomDependency
+from pitloom.core.phantom_dependency import PhantomDependency
 from pitloom.export.spdx3_json import Spdx3JsonExporter
 
 from .conftest import _make_ci
@@ -78,15 +79,21 @@ def test_add_dependencies_none_main_package_id_skips_relationship() -> None:
     )
 
 
-def test_add_phantom_dependencies_none_main_package_id_skips_depends_on() -> None:
-    """Same guard as above, for ``add_phantom_dependencies``' ``dependsOn``
-    edge. Also uses a phantom dependency with no ``digest_sha256`` to
-    exercise the "no hash to assert" branch in the same pass."""
+@pytest.mark.parametrize("vendored", [True, False])
+def test_add_phantom_dependencies_none_main_package_id_skips_the_edge(
+    vendored: bool,
+) -> None:
+    """Same guard as above, for ``add_phantom_dependencies``' edge from the
+    main package (``dependsOn`` or ``contains``). Also uses a phantom
+    dependency with no ``digest_sha256`` to exercise the "no hash to assert"
+    branch in the same pass."""
     doc_uuid = compute_doc_uuid("phantomnorelid", "1.0", [])
     _clear_doc_counters(doc_uuid)
     exporter = Spdx3JsonExporter()
     ci = _make_ci()
-    phantom = PhantomDependency(name="libfoo", file_path="pkg/libfoo.so")
+    phantom = PhantomDependency(
+        name="libfoo", file_path="pkg/libfoo.so", vendored=vendored
+    )
 
     add_phantom_dependencies(
         [phantom],
@@ -103,12 +110,9 @@ def test_add_phantom_dependencies_none_main_package_id_skips_depends_on() -> Non
     ]
     dep = next(p for p in packages if p.name == "libfoo")
     assert not dep.verifiedUsing
-    relationships = [
+    assert not [
         o for o in exporter.object_set.objects if isinstance(o, spdx3.Relationship)
     ]
-    assert not any(
-        r.relationshipType == spdx3.RelationshipType.dependsOn for r in relationships
-    )
 
 
 def test_add_phantom_dependencies_skips_falsy_file_containment_relationship(
@@ -118,7 +122,7 @@ def test_add_phantom_dependencies_skips_falsy_file_containment_relationship(
     falsy value (defensive guard, mirrors the ``dependsOn`` guard above),
     ``add_phantom_dependencies`` must skip adding it without raising --
     exercised by patching ``build_relationship`` in the calling module
-    (``pitloom.assemble.spdx3.deps``) to return ``None`` only for the
+    (``pitloom.assemble.spdx3.deps_phantom``) to return ``None`` only for the
     ``contains`` relationship type, delegating to the real implementation
     otherwise so the ``dependsOn`` edge still builds normally."""
 
@@ -127,7 +131,7 @@ def test_add_phantom_dependencies_skips_falsy_file_containment_relationship(
             return None
         return build_relationship(*args, **kwargs)
 
-    monkeypatch.setattr(deps_module, "build_relationship", _fake_build_relationship)
+    monkeypatch.setattr(phantom_module, "build_relationship", _fake_build_relationship)
 
     doc_uuid = compute_doc_uuid("phantomfilerel", "1.0", [])
     _clear_doc_counters(doc_uuid)
@@ -140,13 +144,16 @@ def test_add_phantom_dependencies_skips_falsy_file_containment_relationship(
     )
     exporter.add_package(main_pkg)
     phantom = PhantomDependency(
-        name="libfoo", file_path="pkg/libfoo.so", digest_sha256="a" * 64
+        name="libfoo",
+        file_path="pkg.libs/libfoo.so",
+        digest_sha256="a" * 64,
+        vendored=True,
     )
 
     add_phantom_dependencies(
         [phantom],
         "http://spdx.org/spdxdocs/main-pkg",
-        {"pkg/libfoo.so": "http://spdx.org/spdxdocs/file-1"},
+        {"pkg.libs/libfoo.so": "http://spdx.org/spdxdocs/file-1"},
         ci,
         "phantomfilerel",
         doc_uuid,

@@ -120,8 +120,8 @@ jobs:
               for e in graph
               if e.get("type") == "software_Package"
           ]
-          # metadata_from_hatchling() uses core.raw_name (the un-normalized
-          # name), not Hatchling's PEP-503-normalized core.name, so the
+          # metadata_from_hatchling() uses core.raw_name (the un-normalised
+          # name), not Hatchling's PEP-503-normalised core.name, so the
           # package name in the SBOM is "sampleproject_hatchling" -- exactly
           # the spelling written in pyproject.toml's [project] name --
           # matching what the CLI (read_pyproject) would report.
@@ -238,7 +238,7 @@ jobs:
 
       - name: Upload wheel and SBOM artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: hatch-integration-py${{ matrix.python-version }}-hatchling${{ matrix.hatchling-version || 'latest' }}
           path: |

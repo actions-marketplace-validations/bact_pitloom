@@ -7,43 +7,50 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import Final
 
-from pitloom.core.project import PhantomDependency, ProjectFile
+from pitloom.core.phantom_dependency import PhantomDependency
+from pitloom.core.project import ProjectFile
+
+#: A shared library's file name: what stands before the suffix, which an ELF
+#: library may follow with its ABI version (``libgfortran.so.5.0.0``,
+#: ``libcrypto.so.1.0.2k``). A Windows name is read in any case. A ``.pyd`` is a
+#: Windows extension module.
+_LIBRARY_RE: Final = re.compile(
+    r"(?P<stem>.+)(?:\.so(?P<abi>(?:\.[0-9]+[a-z]?)*)|\.dylib|\.(?i:dll))"
+)
+#: How the name of an extension module ends: the tag of the interpreter or
+#: of the stable ABI (PEP 3149, ``_rust.abi3.so``, ``x.pypy311-pp73-....so``),
+#: then ``.so`` alone: ``libpyside6.abi3.so.6.8`` is a library.
+_MODULE_RE: Final = re.compile(r".+\.(?:cpython-|abi3|pypy[0-9]|graalpy)[^.]*\.so")
 
 
-def _is_phantom_binary(filename: str) -> bool:
-    """Determine if a filename looks like a bundled third-party binary dependency.
+def _library_name(filename: str) -> str | None:
+    """The name of the shared library the file *filename* is by its name: its
+    last part less the suffix, but whole (an ELF ``SONAME``, as a rule) when it
+    ends with an ABI version: ``libz.so.1`` and ``libz.so.2`` are two, and the
+    version is no release. ``None`` for any other file and for an extension
+    module, the project's own code.
 
-    A binary is considered a "phantom dependency" if it is bundled inside the wheel
-    (e.g., via auditwheel, delocate, delvewheel) rather than being a project-owned
-    extension module (e.g. .cpython-310-x86_64-linux-gnu.so or .pyd).
-    """
-    path = Path(filename)
-    name = path.name
+    A library is a candidate in a vendoring tool's directory
+    (:func:`in_vendor_directory`) or not."""
+    base = Path(filename).name
+    found = _LIBRARY_RE.fullmatch(base)
+    if found is None or _MODULE_RE.fullmatch(base):
+        return None
+    return found[0] if found["abi"] else found["stem"]
 
-    # Pre-compiled binaries usually have these extensions.
-    if not name.endswith((".so", ".dylib", ".dll")):
-        # .pyd (Windows extension modules) is deliberately excluded here;
-        # bundled third-party binaries on Windows are .dll.
-        return False
 
-    # Exclude typical Python extension modules (e.g. built by setuptools/hatch)
-    if ".cpython-" in name or ".abi3-" in name:
-        return False
-
-    # Check if it is in a known bundled dependency directory
-    # - auditwheel puts them in <package>.libs/
-    # - delocate puts them in <package>/.dylibs/
-    # - delvewheel puts them in <package>.libs/
-    parts = path.parts
-    for part in parts[:-1]:
+def in_vendor_directory(filename: str) -> bool:
+    """Whether *filename* is in a directory a vendoring tool writes:
+    auditwheel and delvewheel ``<package>.libs/``, delocate
+    ``<package>/.dylibs/``."""
+    for part in Path(filename).parts[:-1]:
         if part.endswith(".libs") or part == ".dylibs":
             return True
-
-    # As a fallback, any shared library that isn't an extension module
-    # is a strong candidate for being a phantom dependency.
-    return True
+    return False
 
 
 def find_phantom_dependencies(files: list[ProjectFile]) -> list[PhantomDependency]:
@@ -59,14 +66,17 @@ def find_phantom_dependencies(files: list[ProjectFile]) -> list[PhantomDependenc
     phantom_deps: list[PhantomDependency] = []
 
     for file in files:
-        if _is_phantom_binary(file.distribution_path):
-            name = Path(file.distribution_path).stem
+        name = _library_name(file.distribution_path)
+        if name is not None:
             phantom_deps.append(
                 PhantomDependency(
                     name=name,
                     file_path=file.distribution_path,
                     digest_sha256=file.digest_sha256,
+                    digest_sha512=file.digest_sha512,
                     version=None,
+                    digest_stated=file.stand_in_pointer is not None,
+                    vendored=in_vendor_directory(file.distribution_path),
                 )
             )
 

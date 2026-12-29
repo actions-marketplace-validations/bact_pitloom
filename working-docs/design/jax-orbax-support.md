@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-10
-Last-Modified: 2026-09-10
+Last-Modified: 2026-11-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -13,7 +13,9 @@ full planned-format table this splits out of, and
 [implementation/model-metadata-extraction.md](../implementation/model-metadata-extraction.md)
 for the shipped-extractor pattern this format follows
 (`read_<format>(model_path: Path) -> AiModelMetadata`, registered in
-`pitloom.extract.ai_model.REGISTRY`).
+`pitloom.extract.ai_model.REGISTRY`), and
+[tensorflow-lite-savedmodel-support.md](tensorflow-lite-savedmodel-support.md)
+for the TensorFlow formats (SavedModel shares the directory-target gap).
 
 ## Why this needs its own file
 
@@ -108,7 +110,7 @@ API:
   `<step>/metrics/metrics` (JSON), readable via
   `CheckpointManager(dir, options=...).metrics(step)`.
 - `"performance_metrics"` is **not** model performance (accuracy/loss/etc).
-  It deserializes to Orbax's own `SaveStepStatistics` dataclass -- timing of
+  It deserialises to Orbax's own `SaveStepStatistics` dataclass -- timing of
   the checkpoint *save I/O operation itself* (wait times, blocking
   duration). Not useful for G7's model-performance elements; do not map it
   there.
@@ -151,11 +153,11 @@ relies on it, to confirm this is cosmetic and not a real restore attempt.
 
 | Signal | Source | Reliability |
 | :--- | :--- | :--- |
-| Parameter count | Sum of element counts across `item_metadata(step).tree` leaf shapes | Reliable -- always derivable from any valid checkpoint |
+| Parameter count | Sum of element counts across `item_metadata(step).tree` leaf shapes -> `AiModelMetadata.parameter_count`, through `derived_parameter_count()` as the other readers do (PR #306) | Reliable -- always derivable from any valid checkpoint |
 | Per-array shape/dtype | Same, per leaf -> `AiModelMetadata.inputs` | Reliable |
 | Framework | Hardcoded `"jax"` / `"orbax"` | Reliable |
 | Model name / architecture / version | `StepMetadata.custom_metadata`, *iff* the training code populated it via `.save(custom_metadata=...)` | Not guaranteed -- same "open properties bag" situation as GGUF `general.*` / Safetensors `__metadata__`, not a structural guarantee |
-| Performance metrics (loss/accuracy/etc, G7 "Model properties") | `CheckpointManager.metrics(step)` / `<step>/metrics/metrics`, *iff* `best_fn` tracking was enabled **and** metrics were passed at save time | Double-conditional -- likely absent in most real checkpoints; when present, this is a genuine, currently-unique-among-extractors way to close a G7 gap flagged elsewhere as **not automatable** (see `skills/sbom-enrich/references/minimum-elements.md`'s "Operational performance KPIs" row) |
+| Performance metrics (loss/accuracy/etc, G7 "Model properties") | `CheckpointManager.metrics(step)` / `<step>/metrics/metrics`, *iff* `best_fn` tracking was enabled **and** metrics were passed at save time | Double-conditional -- likely absent in most real checkpoints; when present, this is a genuine, currently-unique-among-extractors way to close a G7 gap flagged elsewhere as **not automatable** (see `skills/sbom-enrich/references/minimum-elements-g7.md`'s KPI cluster) |
 | Checkpoint init/commit timestamps | `_CHECKPOINT_METADATA.init_timestamp_nsecs`/`commit_timestamp_nsecs` | Reliable, but informational provenance only -- must not feed `CreationInfo.created` (the SBOM's own build timestamp) or any other "when was this generated" field; these describe the checkpoint's own history, not the SBOM's |
 
 ### Error handling / graceful degradation
@@ -172,12 +174,12 @@ checkpoint at all) is a different, prior failure mode --
 `detect_ai_model_format()` simply doesn't return `AiModelFormat.JAX` for
 it, same as any other format's magic-byte miss.
 
-No new SPDX3 `ExternalRef`/`ExternalIdentifier` vocabulary term is needed
+No new SPDX 3 `ExternalRef`/`ExternalIdentifier` vocabulary term is needed
 (resolved in conversation, not yet written up elsewhere): the codebase's
 existing `other` + explanatory `comment` convention
 (`src/pitloom/assemble/spdx3/_ai_package.py`'s DOI/arXiv handling) already
 covers "no vocab term fits", and `format_version`/`framework`/
-`framework_version` are pre-existing unmapped-to-SPDX3 gaps tracked in
+`framework_version` are pre-existing unmapped-to-SPDX 3 gaps tracked in
 `working-docs/design/sbom-enrichment.md`, not something JAX-specific.
 
 ## Fixture plan
@@ -206,31 +208,31 @@ committed test fixture, per the project's existing preference for small
 synthetic fixtures over vendored real ones outside the Hub-sourced
 ONNX/Safetensors/GGUF fixtures that already have a stable pinned source).
 
-**License verification** (checked against the GitHub API and raw repo
+**Licence verification** (checked against the GitHub API and raw repo
 content, not taken at face value): `google/flax` -- Apache-2.0;
 `octo-models/octo` -- MIT; `Physical-Intelligence/openpi` -- Apache-2.0;
 `texttron/tevatron` -- Apache-2.0; `RoboTwin-Platform/RoboTwin` -- MIT;
 `google/orbax` (docs/notebooks only, not a fixture source) -- Apache-2.0.
 **`vwxyzjn/cleanrl` is not simply MIT** despite the common claim -- GitHub's
-own license detector flags it `NOASSERTION`/"Other", and its `LICENSE` file
+own licence detector flags it `NOASSERTION`/"Other", and its `LICENSE` file
 confirms why: MIT is the default, but specific files carry their own
 Apache-2.0 or BSD-style exceptions for adapted code (e.g. the Procgen
 scripts under Apache-2.0). The JAX/Flax PPO/DQN scripts' own per-file
-license wasn't confirmed from the LICENSE file's exception list alone --
+licence wasn't confirmed from the LICENSE file's exception list alone --
 would need that specific script's own header checked before ever treating
 it as clean MIT. A concrete illustration of why vendoring a real repo's
-output costs more than a repo-level license badge suggests, and another
-data point favoring the synthetic-generation plan above over vendoring any
+output costs more than a repo-level licence badge suggests, and another
+data point favouring the synthetic-generation plan above over vendoring any
 of these.
 
-**Code license vs. artifact license -- these are two separate questions,
-not one.** A trained checkpoint is a distinct artifact from the training
-script that produced it; a permissive code license (Apache-2.0/MIT) on the
+**Code licence vs. artefact licence -- these are two separate questions,
+not one.** A trained checkpoint is a distinct artefact from the training
+script that produced it; a permissive code licence (Apache-2.0/MIT) on the
 script does not automatically extend to, or clear, the weights file. A
-project that publishes weights separately (e.g. on Hugging Face) licenses
+project that publishes weights separately (e.g. on Hugging Face) licences
 them on their own terms, which need independent checking, same as the code
 was checked above. A project that doesn't publish weights at all (true of
-every repo in this list except Octo) has no artifact to vendor in the first
+every repo in this list except Octo) has no artefact to vendor in the first
 place -- getting one means running their code, which reopens the same
 stability/provenance problem "Fixture plan" above already ruled out (no
 fixed, pinned, versioned source; "whatever running the script today
@@ -239,12 +241,36 @@ itself, calling `jax`/`orbax-checkpoint` directly rather than reusing any
 of these repos' code, sidesteps both questions at once -- same footing as
 the project's existing CC0-1.0 "Generated for testing purposes" fixtures.
 
+## Flax msgpack files (`flax_model.msgpack`)
+
+A second JAX artefact, separate from Orbax: a single file written by
+`flax.serialization.to_bytes()`, the form Hugging Face repositories ship as
+`flax_model.msgpack` (for example `google-bert/bert-base-uncased`, 438 MB).
+Not built; `.msgpack` is not a model-candidate suffix and `AiModelFormat`
+has no member for it.
+
+Verified 2026-10-23 on the first 64 bytes of that file (a ranged request,
+not the whole file): a msgpack map nested by module name
+(`bert` -> `embeddings` -> `word_embeddings` -> `embedding`), with each array
+stored as a msgpack extension (`ext 32`, type code 1) whose payload starts
+with an array of shape (`[30522, 768]`) and dtype name (`float32`) before the
+raw bytes. The ext header gives the payload length, so a reader can walk the
+tree and read shapes and dtypes while skipping every tensor's bytes, as the
+Safetensors and NumPy readers do. That is enough for a parameter count; the
+bytes seen state no name, licence or version (in a Hub repository those are
+in the card and other files).
+
+Not verified: other extension codes (scalars, complex values), files saved by
+other Flax versions, and sharded files with an index JSON. Detection would be
+by content (a top-level msgpack map whose leaves are type-1 extensions), not
+by suffix alone, since `.msgpack` is a general data format.
+
 ## Open questions before implementation
 
 Not platform-blocked -- answerable on any machine with careful test code:
 
 1. `item_metadata(step)`'s `WARNING:absl` about `CheckpointHandlerRegistry`
-   -- confirm cosmetic, not a real behavior change needed.
+   -- confirm cosmetic, not a real behaviour change needed.
 2. Multi-item checkpoints (e.g. separate `params`/`opt_state` items saved
    under one step) -- confirm the extractor sums parameter counts across
    all items' trees, not just a hardcoded `"default"` item name.
@@ -269,9 +295,10 @@ Not platform-blocked -- answerable on any machine with careful test code:
    `scan_project_for_ai_models` doesn't walk the filesystem itself -- it
    iterates a flat list of individual files the build backend's own
    include/exclude discovery already produced (e.g. `get_wheel_files` in
-   `core/_models_wheel.py`), then `_scan_single_file_for_model`
-   (`extract/scanner.py:37`) filters each by `suffix in _ALLOWED_EXTS`
-   *before* calling `detect_ai_model_format()` at all. An Orbax checkpoint's
+   `core/_models_wheel.py`), then `discover_ai_models`
+   (`extract/scanner.py`) filters each by
+   `is_model_candidate_name(distribution_path)` *before* sniffing its header
+   or detecting its format at all. An Orbax checkpoint's
    inner files (`_CHECKPOINT_METADATA`, `_METADATA`, `manifest.ocdbt`) have
    no matching suffix, so they're silently skipped -- not misdetected, but
    never seen either. Registering `AiModelFormat.JAX` and shipping
@@ -285,7 +312,7 @@ Not platform-blocked -- answerable on any machine with careful test code:
 Blocked on this Intel Mac, open pending an Apple Silicon (or Linux) machine
 with a current jaxlib wheel:
 
-5. Whether the v1-API docs page's claims (`orbax.checkpoint` marker file,
+6. Whether the v1-API docs page's claims (`orbax.checkpoint` marker file,
    `commit_success.txt`, `ocp.metadata()`, the `_CHECKPOINT_METADATA` key
    set it lists) hold up under the same install-and-verify treatment the v0
    claims got here. Matters even though this design targets v0: if v1

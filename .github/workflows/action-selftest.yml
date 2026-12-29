@@ -59,8 +59,9 @@ jobs:
           editable: "true"
 
       - name: Build licenseid database
-        run: licenseid update
-        continue-on-error: true
+        # Offline, from the SPDX License List the licenseid wheel ships; a
+        # failure must fail the job, not weaken the self-test SBOM.
+        run: licenseid update --source packaged
 
       - name: Run Pitloom action against this repository
         id: pitloom

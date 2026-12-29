@@ -15,14 +15,22 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import os
+import sys
 import tempfile
+import types
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from pitloom import _loom_caller, loom
-from pitloom.ids import EntityEntry, FileEntry, IdRegistry
+from pitloom._loom_claims import LoomCaller
+from pitloom.logging_config import CODE_ATTR
+from tests.registry_helpers import make_registry
+
+# A POSIX system lets a process keep a current directory that was removed.
+_POSIX = sys.platform != "win32"
 
 
 def test_loom_functions_raise_runtime_error_without_active_run() -> None:
@@ -60,7 +68,7 @@ def test_loom_module_level_helpers_inside_active_run() -> None:
             loom.add_input_dataset("raw_corpus.txt", dataset_type="text")
             loom.add_output_dataset(
                 "tokenized.bin",
-                dataset_type="binary",
+                dataset_type="other",
                 data_preprocessing=["tokenization", "subword"],
                 input_datasets=["raw_corpus.txt"],
             )
@@ -96,8 +104,8 @@ def test_loom_nested_runs_restore_previous_run() -> None:
         assert inner_file.exists()
 
 
-def test_caller_info_module_level_and_external_path(tmp_path: Path) -> None:
-    """_get_caller_info formats '<module>' and paths outside cwd properly."""
+def test_caller_module_level_and_external_path(tmp_path: Path) -> None:
+    """_get_caller names '<module>', and a file outside cwd by its name."""
     fake_frame = collections.namedtuple(
         "fake_frame", ["filename", "function", "lineno"]
     )
@@ -111,9 +119,8 @@ def test_caller_info_module_level_and_external_path(tmp_path: Path) -> None:
     )
     with patch("pitloom._loom_caller.inspect.stack", return_value=[frame]):
         # pylint: disable=protected-access
-        info = _loom_caller._get_caller_info()
-        assert "train_script.py" in info
-        assert "function: <module>" in info
+        found = _loom_caller._get_caller()
+        assert found == LoomCaller("train_script.py", "<module>")
 
     # Frame with a named function outside cwd
     frame2 = fake_frame(
@@ -123,20 +130,57 @@ def test_caller_info_module_level_and_external_path(tmp_path: Path) -> None:
     )
     with patch("pitloom._loom_caller.inspect.stack", return_value=[frame2]):
         # pylint: disable=protected-access
-        info2 = _loom_caller._get_caller_info()
-        assert "eval_script.py" in info2
-        assert "function: evaluate" in info2
+        found2 = _loom_caller._get_caller()
+        assert found2 == LoomCaller("eval_script.py", "evaluate")
 
 
-def test_caller_info_all_frames_skipped_returns_fallback() -> None:
-    """_get_caller_info falls through to the fallback when every frame on the
-    stack belongs to the loom/caller modules themselves (never a match)."""
+def test_caller_all_frames_skipped_is_said_and_gives_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With every frame of the stack in a file named as a loom module (a
+    script called ``loom.py``), no caller is found: said, never a stand-in
+    label."""
     fake_frame = collections.namedtuple("fake_frame", ["filename"])
     frames = [fake_frame(filename="loom.py"), fake_frame(filename="_loom_caller.py")]
     with patch("pitloom._loom_caller.inspect.stack", return_value=frames):
         # pylint: disable=protected-access
-        info = _loom_caller._get_caller_info()
-    assert info == "Source: unknown | Method: inspect_caller (tool: pitloom.loom)"
+        assert _loom_caller._get_caller() is None
+    (said,) = caplog.records
+    assert said.levelno == logging.WARNING
+    assert getattr(said, CODE_ATTR) == "caller-info-unreadable"
+
+
+_RUNNER = str(Path(tempfile.gettempdir(), "lib", "runpy.py"))
+
+
+def _runpy(file: str | None) -> types.ModuleType:
+    module = types.ModuleType("runpy")
+    if file is not None:
+        module.__file__ = file
+    return module
+
+
+@pytest.mark.parametrize(
+    ("runpy", "frame"),
+    [(_runpy(_RUNNER), _RUNNER), (_runpy(None), "<frozen runpy>")],
+    ids=["file", "frozen"],
+)
+def test_the_search_for_the_caller_ends_at_the_interpreters_own_code(
+    runpy: types.ModuleType, frame: str, tmp_path: Path
+) -> None:
+    """The runner of ``python -m`` and the import system: neither is the
+    caller or the script, nor is a file below, which only started or
+    imported the one above."""
+    fake_frame = collections.namedtuple("fake_frame", ["filename", "function"])
+    script = tmp_path / "driver.py"
+    script.write_bytes(b"")
+    below = fake_frame(str(script), "main")
+    frames = [fake_frame("loom.py", "f"), fake_frame(frame, "_run_code"), below]
+    # pylint: disable=protected-access
+    with patch.dict(sys.modules, {"runpy": runpy}):
+        with patch("pitloom._loom_caller.inspect.stack", return_value=frames):
+            assert _loom_caller._get_caller() is None
+            assert _loom_caller._get_caller_script_path() is None
 
 
 def test_caller_script_path_all_frames_skipped_returns_none() -> None:
@@ -196,46 +240,13 @@ def test_caller_info_warns_once_then_downgrades_to_debug(
     with patch("pitloom._loom_caller.inspect.stack", side_effect=RuntimeError("fail")):
         with caplog.at_level(logging.DEBUG, logger="pitloom.loom"):
             # pylint: disable=protected-access
-            _loom_caller._get_caller_info()
-            _loom_caller._get_caller_info()
+            _loom_caller._get_caller()
+            _loom_caller._get_caller()
 
-    matching = [
-        r for r in caplog.records if "Failed to determine caller info" in r.message
-    ]
+    matching = [r for r in caplog.records if "caller info not determined" in r.message]
     assert len(matching) == 2
     assert matching[0].levelname == "WARNING"
     assert matching[1].levelname == "DEBUG"
-
-
-def test_hash_and_registry_lookup_content_changed_warning(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """_hash_and_registry_lookup logs a warning when a file's hash changed."""
-    with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
-        f.write(b"modified content")
-        file_path = f.name
-
-    try:
-        registry = IdRegistry(
-            namespace="https://spdx.org/spdxdocs/test",
-            files={
-                file_path: FileEntry(
-                    spdx_id="https://spdx.org/spdxdocs/doc/test-File-1",
-                    sha256="0" * 64,
-                )
-            },
-            entities={},
-        )
-        with caplog.at_level(logging.WARNING, logger="pitloom.loom"):
-            # pylint: disable=protected-access
-            hash_elem, registered_id = _loom_caller._hash_and_registry_lookup(
-                file_path, registry
-            )
-            assert hash_elem is not None
-            assert registered_id is None
-            assert any("content changed" in r.message for r in caplog.records)
-    finally:
-        Path(file_path).unlink(missing_ok=True)
 
 
 def test_active_run_set_model_registry_type_mismatch_warning(
@@ -244,21 +255,23 @@ def test_active_run_set_model_registry_type_mismatch_warning(
     """ActiveRun.set_model logs warning when an entity has a different type."""
     with tempfile.TemporaryDirectory() as tmpdir:
         output_file = Path(tmpdir) / "type_mismatch.spdx3.json"
-        registry = IdRegistry(
-            namespace="https://spdx.org/spdxdocs/test",
-            files={},
-            entities={
-                "my_model": EntityEntry(
-                    type="software_Package",  # Different from ai_AIPackage
-                    spdx_id="https://spdx.org/spdxdocs/doc/test-Package-1",
+        registry = make_registry(
+            {
+                # Different from ai_AIPackage
+                ("software_Package", "my_model"): (
+                    "https://spdx.org/spdxdocs/doc/test-Package-1",
+                    None,
                 )
             },
+            namespace="https://spdx.org/spdxdocs/test",
         )
         with caplog.at_level(logging.WARNING, logger="pitloom.loom"):
-            with loom.run(output_file, registry=registry) as run:
+            with loom.run(output_file, id_registry=registry) as run:
                 run.set_model("my_model")
 
-            assert any("different type" in r.message for r in caplog.records)
+            assert any(
+                "is held under another type" in r.message for r in caplog.records
+            )
 
 
 def test_active_run_resolve_input_ids_missing_dataset_warning(
@@ -276,10 +289,51 @@ def test_active_run_resolve_input_ids_missing_dataset_warning(
                 )
 
             assert any(
-                "no add_input_dataset('nonexistent_input.txt') was declared"
-                in r.message
+                "names input_datasets='nonexistent_input.txt', which no "
+                "add_input_dataset of this run declared" in r.message
                 for r in caplog.records
             )
+
+
+def test_active_run_no_inputs_output_naming_input_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An output naming an input is reported when the run declares no input."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_file = Path(tmpdir) / "no_input_ds.spdx3.json"
+        with caplog.at_level(logging.WARNING, logger="pitloom.loom"):
+            with loom.run(output_file) as run:
+                run.add_output_dataset("output_b.txt", input_datasets=["gone.txt"])
+            assert (
+                sum(
+                    "names input_datasets='gone.txt'" in r.message
+                    for r in caplog.records
+                )
+                == 1
+            )
+    caplog.clear()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with caplog.at_level(logging.WARNING, logger="pitloom.loom"):
+            with loom.run(Path(tmpdir) / "plain.spdx3.json") as run:
+                run.add_output_dataset("output_b.txt")
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.skipif(not _POSIX, reason="a removed current directory is POSIX only")
+def test_cwd_relative_label_with_current_directory_removed(tmp_path: Path) -> None:
+    """A current directory gone leaves the bare name as label, not an error."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    previous = os.getcwd()
+    os.chdir(gone)
+    try:
+        gone.rmdir()
+        with pytest.raises(OSError):
+            os.getcwd()
+        assert _loom_caller.cwd_relative_label("sub/data.csv") == "data.csv"
+        assert _loom_caller.cwd_relative_label("../up/data.csv") == "data.csv"
+    finally:
+        os.chdir(previous)
 
 
 def test_active_run_use_model_has_data_file_relationship() -> None:
@@ -328,7 +382,7 @@ def test_active_run_set_model_hyperparameters_without_model_raises() -> None:
     """ActiveRun.set_model_hyperparameters raises when no model is set."""
     with tempfile.TemporaryDirectory() as tmpdir:
         output_file = Path(tmpdir) / "no_model.spdx3.json"
-        with pytest.raises(RuntimeError, match="No model set"):
+        with pytest.raises(RuntimeError, match="no model set"):
             with loom.run(output_file) as run:
                 run.set_model_hyperparameters({"lr": "0.01"})
 

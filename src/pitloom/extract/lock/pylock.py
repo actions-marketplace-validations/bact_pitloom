@@ -31,11 +31,15 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from packaging.markers import InvalidMarker, Marker
+from packaging.markers import InvalidMarker
 from packaging.utils import canonicalize_name
 
-from pitloom.extract.lock._common import (
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.marker_tree import evaluate_marker_tree
+from pitloom.core.pep508 import parse_marker
+from pitloom.extract.lock.common import (
     find_first_present_key,
+    is_usable_name,
     is_usable_version,
     load_lock_toml,
     resolve_pinned_dependencies,
@@ -45,10 +49,28 @@ from pitloom.extract.lock._common import (
     warn_non_registry_source,
     warn_top_level_key_wrong_type,
 )
+from pitloom.messages.lock_files import (
+    FORMAT_MARKER_LINE,
+    KEY_TEXT_LINE,
+    MARKER_LINE,
+    TOP_GROUPS_ITEMS_LINE,
+    TOP_GROUPS_LINE,
+    TOP_KEY_BLANK_LINE,
+    TOP_KEY_MISSING_LINE,
+    TOP_KEY_TEXT_LINE,
+    VERSION_MAJOR_LINE,
+    VERSION_MINOR_LINE,
+    VERSION_SHAPE_LINE,
+    say_lock_entry,
+    say_lock_file,
+)
 
 log = logging.getLogger(__name__)
 
 __all__ = ["extract_pylock_dependencies"]
+
+#: How a line names this lock.
+_LOCK_NAME = "pylock.toml"
 
 _NON_REGISTRY_SOURCE_KEYS = ("vcs", "directory", "archive")
 
@@ -58,7 +80,8 @@ _NON_REGISTRY_SOURCE_KEYS = ("vcs", "directory", "archive")
 #: :func:`_group_marker_excludes`). Every other PEP 508 marker variable
 #: (``python_version``, ``sys_platform``, etc.) is deliberately left
 #: unevaluated, the same "no marker evaluation" limitation this format
-#: shares with every sibling lock format -- evaluating those against
+#: shares with every sibling lock format (a declared pin's marker is
+#: evaluated: :mod:`pitloom.core.marker_here`) -- evaluating those against
 #: Pitloom's own running interpreter/platform would make the SBOM's
 #: contents depend on which machine generated it, violating this repo's
 #: determinism requirement.
@@ -70,7 +93,7 @@ _GROUP_MARKER_VARIABLES = frozenset({"extra", "extras", "dependency_groups"})
 #: 2.x could change the schema incompatibly) but may still read a newer
 #: *minor* version within the same major (additive, backward-compatible
 #: fields only, per PEP 751) -- with a warning that some of its content
-#: may go unrecognized.
+#: may go unrecognised.
 _SUPPORTED_LOCK_FILE_VERSION = (1, 0)
 
 
@@ -86,6 +109,27 @@ def _parse_lock_version(lock_version: str) -> tuple[int, int] | None:
     return int(parts[0]), int(parts[1])
 
 
+def _names_its_creator(lock_path: Path, data: dict[str, Any]) -> bool:
+    """Whether *data* has the ``created-by`` PEP 751 requires, a text that is
+    not blank; ``False`` after a ``WARNING:``."""
+    created_by = data.get("created-by")
+    if isinstance(created_by, str):
+        if created_by.strip():
+            return True
+        say_lock_file(log, TOP_KEY_BLANK_LINE, file=lock_path, lock_key="created-by")
+    elif created_by is None:
+        say_lock_file(log, TOP_KEY_MISSING_LINE, file=lock_path, lock_key="created-by")
+    else:
+        say_lock_file(
+            log,
+            TOP_KEY_TEXT_LINE,
+            file=lock_path,
+            lock_key="created-by",
+            value_type=created_by,
+        )
+    return False
+
+
 def _extract_validated_packages(
     lock_path: Path, data: dict[str, Any]
 ) -> list[object] | None:
@@ -97,59 +141,50 @@ def _extract_validated_packages(
         else None
     )
     if parsed_version is None:
-        log.warning(
-            "%s: missing or malformed top-level 'lock-version' key "
-            "(%r, expected a 'major.minor' string) -- ignoring pylock.toml",
-            lock_path,
-            raw_lock_version,
-        )
+        if isinstance(raw_lock_version, str):
+            say_lock_file(
+                log,
+                VERSION_SHAPE_LINE,
+                file=lock_path,
+                lock_key="lock-version",
+                lock_value=raw_lock_version,
+            )
+        else:
+            say_lock_file(
+                log, FORMAT_MARKER_LINE, file=lock_path, lock_key="lock-version"
+            )
         return None
     major, minor = parsed_version
     supported_major, supported_minor = _SUPPORTED_LOCK_FILE_VERSION
     if major != supported_major:
-        log.warning(
-            "%s: 'lock-version' %r is major version %d, but this Pitloom "
-            "release only understands major version %d -- ignoring "
-            "pylock.toml",
-            lock_path,
-            raw_lock_version,
-            major,
-            supported_major,
+        say_lock_file(
+            log,
+            VERSION_MAJOR_LINE,
+            file=lock_path,
+            lock_key="lock-version",
+            lock_value=raw_lock_version,
+            number=supported_major,
         )
         return None
     if minor > supported_minor:
-        log.warning(
-            "%s: 'lock-version' %r is newer than the %d.%d schema this "
-            "Pitloom release knows -- reading it anyway (PEP 751 minor "
-            "versions are additive), but newer fields may be ignored",
-            lock_path,
-            raw_lock_version,
-            supported_major,
-            supported_minor,
+        say_lock_file(
+            log,
+            VERSION_MINOR_LINE,
+            file=lock_path,
+            lock_key="lock-version",
+            lock_value=raw_lock_version,
         )
 
-    created_by = data.get("created-by")
-    if not isinstance(created_by, str) or not created_by.strip():
-        log.warning(
-            "%s: missing or malformed top-level 'created-by' key "
-            "(expected a non-empty string) -- ignoring pylock.toml",
-            lock_path,
-        )
+    if not _names_its_creator(lock_path, data):
         return None
 
     if "packages" not in data:
-        log.warning(
-            "%s: missing top-level 'packages' key (expected a list) -- "
-            "ignoring pylock.toml",
-            lock_path,
-        )
+        say_lock_file(log, TOP_KEY_MISSING_LINE, file=lock_path, lock_key="packages")
         return None
 
     packages = data["packages"]
     if not isinstance(packages, list):
-        warn_top_level_key_wrong_type(
-            lock_path, "packages", packages, "a list", "pylock.toml"
-        )
+        warn_top_level_key_wrong_type(lock_path, "packages", packages, "list")
         return None
     return packages
 
@@ -192,7 +227,7 @@ def extract_pylock_dependencies(project_dir: Path) -> list[str] | None:
         for pair in (_pinned_pair_for_package(pkg, environment) for pkg in packages)
         if pair is not None
     ]
-    return resolve_pinned_dependencies(pairs, "pylock.toml")
+    return resolve_pinned_dependencies(pairs, _LOCK_NAME)
 
 
 def _default_group_environment(
@@ -206,14 +241,18 @@ def _default_group_environment(
     key is treated as ``[]`` (no default group at all) with a
     ``WARNING:``, rather than silently keeping every group active."""
     default_groups = data.get("default-groups", [])
-    if not isinstance(default_groups, list) or not all(
-        isinstance(g, str) for g in default_groups
-    ):
-        log.warning(
-            "%s: top-level 'default-groups' key is %r, expected a list of "
-            "strings -- treating as empty (no default dependency-group)",
-            lock_path,
-            default_groups,
+    if not isinstance(default_groups, list):
+        say_lock_file(
+            log,
+            TOP_GROUPS_LINE,
+            file=lock_path,
+            lock_key="default-groups",
+            value_type=default_groups,
+        )
+        default_groups = []
+    elif not all(isinstance(group, str) for group in default_groups):
+        say_lock_file(
+            log, TOP_GROUPS_ITEMS_LINE, file=lock_path, lock_key="default-groups"
         )
         default_groups = []
     return {
@@ -268,53 +307,6 @@ def _evaluate_group_leaf(
     return member if op in ("==", "in") else not member
 
 
-def _all3(values: list[bool | None]) -> bool | None:
-    """3-valued ``all()``: ``False`` if any value is ``False``, else
-    ``None`` if any value is ``None``, else ``True``."""
-    if any(v is False for v in values):
-        return False
-    return None if any(v is None for v in values) else True
-
-
-def _any3(values: list[bool | None]) -> bool | None:
-    """3-valued ``any()``: ``True`` if any value is ``True``, else
-    ``None`` if any value is ``None``, else ``False``."""
-    if any(v is True for v in values):
-        return True
-    return None if any(v is None for v in values) else False
-
-
-def _evaluate_group_node(
-    node: Any, environment: dict[str, frozenset[str]]
-) -> bool | None:
-    """Recursively evaluate one node of a parsed
-    ``packaging.markers.Marker``'s tree (a leaf tuple, or a list of
-    nodes interleaved with ``"and"``/``"or"`` operator strings) using
-    3-valued group/extras-only logic -- see :func:`_group_marker_excludes`.
-
-    PEP 508 gives ``and`` higher precedence than ``or``, but
-    ``Marker()._markers`` doesn't nest same-precedence-level terms to
-    reflect that -- an unparenthesized ``A or B and C`` is one flat list
-    ``[A, "or", B, "and", C]``, not ``[A, "or", [B, "and", C]]``. A plain
-    left-to-right fold over that list would compute ``(A or B) and C``
-    instead of the correct ``A or (B and C)``. Grouping every term at
-    each ``"or"`` boundary into its own list -- mirroring
-    ``packaging.markers._evaluate_markers()``'s own ``groups``
-    algorithm, just with 3-valued ``all``/``any`` instead of Python's
-    real ones -- restores that precedence regardless of how flat or
-    nested the parsed tree is.
-    """
-    if isinstance(node, tuple):
-        return _evaluate_group_leaf(node, environment)
-    groups: list[list[bool | None]] = [[]]
-    for item in node:
-        if item == "or":
-            groups.append([])
-        elif item != "and":
-            groups[-1].append(_evaluate_group_node(item, environment))
-    return _any3([_all3(group) for group in groups])
-
-
 def _group_marker_excludes(
     marker_str: str, environment: dict[str, frozenset[str]], name: str
 ) -> bool:
@@ -323,7 +315,8 @@ def _group_marker_excludes(
     *environment* -- ``True`` only when that's certain from the group/
     extras clauses alone.
 
-    Uses 3-valued logic over the marker's parsed tree: a clause testing
+    Uses 3-valued logic over the marker's parsed tree
+    (:func:`~pitloom.core.marker_tree.evaluate_marker_tree`): a clause testing
     ``extras``/``dependency_groups`` membership evaluates to a concrete
     ``True``/``False`` against *environment*; every other PEP 508 marker
     variable (``python_version``, ``sys_platform``, etc.) evaluates to
@@ -339,16 +332,22 @@ def _group_marker_excludes(
     non-group markers.
     """
     try:
-        # pylint: disable=protected-access
-        tree = Marker(marker_str)._markers  # noqa: SLF001
-        return _evaluate_group_node(tree, environment) is False
-    except (InvalidMarker, RecursionError, TypeError, ValueError) as exc:
-        log.warning(
-            "Skipping pylock.toml entry %r's 'marker' %r: %s -- treating "
-            "as an unconstrained (included) marker",
-            name,
-            marker_str,
-            exc,
+        marker = parse_marker(marker_str)
+        judged = evaluate_marker_tree(
+            marker, lambda leaf: _evaluate_group_leaf(leaf, environment)
+        )
+        return judged is False
+    except (InvalidMarker, TypeError, ValueError) as exc:
+        reraise_internal(exc)
+        # The parser's message goes on with the marker and a caret line: its
+        # first line says what is wrong.
+        say_lock_entry(
+            log,
+            MARKER_LINE,
+            file=_LOCK_NAME,
+            package=name,
+            lock_value=marker_str,
+            failure=ValueError(str(exc).split("\n", 1)[0]),
         )
         return False
 
@@ -358,11 +357,13 @@ def _is_marker_excluded(
 ) -> bool:
     """Return True if marker is non-string (malformed) or excludes the entry."""
     if not isinstance(marker, str):
-        log.warning(
-            "Skipping malformed pylock.toml [[packages]] entry %r: "
-            "'marker' is %s, expected a string",
-            name,
-            type(marker).__name__,
+        say_lock_entry(
+            log,
+            KEY_TEXT_LINE,
+            file=_LOCK_NAME,
+            package=name,
+            lock_key="marker",
+            value_type=marker,
         )
         return True
     return _group_marker_excludes(marker, environment, name)
@@ -386,7 +387,7 @@ def _pinned_pair_for_package(
 
     Returning the raw pair (not the formatted ``name==version`` string)
     lets the caller group same-name entries via
-    :func:`pitloom.extract.lock._common.group_versions_by_canonical_name`
+    :func:`pitloom.extract.lock.common.resolve_pinned_dependencies`
     and skip a name that resolves to more than one distinct version --
     reachable here specifically because this extractor's marker handling
     only evaluates ``extras``/``dependency_groups`` clauses (see
@@ -409,11 +410,11 @@ def _pinned_pair_for_package(
     validate.
     """
     if not isinstance(pkg, dict):
-        warn_malformed_entry_not_table("pylock.toml", "[[packages]]", pkg)
+        warn_malformed_entry_not_table(_LOCK_NAME, "packages", pkg)
         return None
     name = pkg.get("name")
-    if not isinstance(name, str) or not name.strip():
-        warn_missing_name("Skipping malformed pylock.toml [[packages]] entry", name)
+    if not is_usable_name(name):
+        warn_missing_name(_LOCK_NAME, "packages", name)
         return None
     marker = pkg.get("marker")
     marker_excluded = marker is not None and _is_marker_excluded(
@@ -422,10 +423,10 @@ def _pinned_pair_for_package(
     non_registry_source = find_first_present_key(pkg, _NON_REGISTRY_SOURCE_KEYS)
     if non_registry_source is not None:
         if not marker_excluded:
-            warn_non_registry_source("pylock.toml", name, non_registry_source)
+            warn_non_registry_source(_LOCK_NAME, name, non_registry_source)
         return None
     version = pkg.get("version")
     if not is_usable_version(version):
-        warn_missing_version("pylock.toml", name)
+        warn_missing_version(_LOCK_NAME, name)
         return None
     return None if marker_excluded else (name, version)

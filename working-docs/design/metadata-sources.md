@@ -1,6 +1,6 @@
 ---
 Created: 2026-04-14
-Last-Modified: 2026-09-19
+Last-Modified: 2026-11-06
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -86,9 +86,9 @@ Syft's cataloger split maps cleanly onto pitloom's two paths:
 
 | Pitloom path | Syft analogue | Primary metadata source |
 | :--- | :--- | :--- |
-| Hatchling / setuptools build hook | installed-package cataloger | `.dist-info/METADATA` (inside wheel) |
+| Hatchling build hook | installed-package cataloger | `.dist-info/METADATA` (inside wheel) |
 | CLI (`loom <project_dir>`) | source-file cataloger | `pyproject.toml` -> `setup.cfg` -> `setup.py` |
-| Remote CLI (`loom project <url>`) | remote repository cataloger | Remote forge archive (`pitloom.extract.remote`) -> `read_project()` (see [remote-source-ingestion.md](remote-source-ingestion.md)) |
+| Git URL (`loom project <url>`) | remote repository cataloger | Shallow `git` checkout (`pitloom.extract.remote.git`) -> `read_project()` (see [remote-git-ingestion.md](../implementation/remote-git-ingestion.md)) |
 
 The CLI should additionally consider checking for an existing `.dist-info` or
 `.egg-info` directory (from an editable install) as a high-fidelity supplement
@@ -203,8 +203,9 @@ should use the same subprocess approach, not in-process `ProjectBuilder`.
 
 ## Recommended metadata source priority for pitloom
 
-**Correction (see `working-docs/design/installed-dist-info-source.md`):**
-"installed `.dist-info`/`.egg-info`" is not one source ranked strictly
+**Correction (see
+`working-docs/implementation/installed-dist-info-source.md`):** "installed
+`.dist-info`/`.egg-info`" is not one source ranked strictly
 above `pyproject.toml`/`setup.cfg`/`setup.py` -- it splits into two
 genuinely different things with two different priority rules:
 
@@ -218,12 +219,12 @@ genuinely different things with two different priority rules:
   resolved) -- on a genuine disagreement, the static source stays
   authoritative and the disagreement is recorded as an SPDX G2 conflict
   Annotation, never silently substituted. See
-  `working-docs/design/installed-dist-info-source.md`.
+  `working-docs/implementation/installed-dist-info-source.md`.
 - **Real installed dist-info** (a venv's `site-packages/<name>-<version>.dist-info/`,
   the record any `pip install` -- editable or not, any backend -- actually
   produces) -- **deferred**, not yet built. See "Deferred: real installed
   dist-info (site-packages)" in
-  `working-docs/design/installed-dist-info-source.md`.
+  `working-docs/design/installed-dist-info-site-packages.md`.
 
 Priority order for project metadata resolution:
 
@@ -249,17 +250,18 @@ Priority order for project metadata resolution:
 ```
 
 Tiers 3-5 are implemented as a single existence-based priority (not a
-field-level merge across tiers) in
-`pitloom.extract.project.read_project()`, used by both the CLI and
+field-level merge across tiers; a `pyproject.toml` that yields no name falls
+back to `setup.cfg`/`setup.py`) in
+`pitloom.extract.project.reader.read_project()`, used by both the CLI and
 `generate_project_sbom()`'s default parsing path. Tier 1 and the deferred
 site-packages tier 2 remain future work -- see
 `working-docs/implementation/setuptools-support.md` for the current
 conflict-resolution behaviour and its known limitations.
 
-Sources 3–5 are combined via `merge_metadata(primary, secondary)` so gaps at
-one level are filled by the next without overwriting already-resolved fields.
-Source 1 (when implemented) will be treated the same way -- as a
-higher-priority primary passed to `merge_metadata`. The in-tree installed
+Sources 4 and 5 are merged per option as setuptools merges them: a given
+`setup()` keyword over the `setup.cfg` option (see
+`working-docs/implementation/setuptools-support.md`, "Precedence"); their
+order in the list above is only the file-read order. The in-tree installed
 source (implemented) and the deferred site-packages source instead use the
 static-wins-on-conflict rule described above, not a rank-based `merge_metadata`
 slot.

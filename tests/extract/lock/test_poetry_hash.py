@@ -20,9 +20,20 @@ from packaging.utils import canonicalize_name
 from pitloom.extract.lock.poetry import extract_poetry_lock_dependencies
 from pitloom.extract.lock.poetry_hash import (
     _filename_matches_version,
-    _legacy_metadata_files_by_canonical_name,
+    _legacy_candidates_by_canonical_name,
+    _parse_artifact_version,
     extract_poetry_lock_hashes,
+    normalize_distribution_name,
+    normalize_distribution_version,
 )
+
+
+def test_normalize_distribution_name_and_version() -> None:
+    assert normalize_distribution_name("foo.bar_baz-qux") == "foo_bar_baz_qux"
+    assert normalize_distribution_name("Flask") == "flask"
+    assert normalize_distribution_version("1.0.0") == "1.0.0"
+    assert normalize_distribution_version("2.0.0+cpu") == "2.0.0_cpu"
+
 
 REAL_WORLD_LOCKS = (
     Path(__file__).parent.parent.parent / "fixtures" / "real-world-locks" / "poetry"
@@ -59,7 +70,7 @@ def test_real_world_pendulum_six_wheel_hash_per_package_files() -> None:
 
     hashes = extract_poetry_lock_hashes(project_dir, deps)
     assert hashes is not None
-    assert hashes[canonicalize_name("six")] == _SIX_WHEEL_HASH
+    assert hashes[canonicalize_name("six")].digest == _SIX_WHEEL_HASH
 
 
 def test_real_world_pastel_appdirs_wheel_hash_legacy_metadata_files() -> None:
@@ -71,14 +82,13 @@ def test_real_world_pastel_appdirs_wheel_hash_legacy_metadata_files() -> None:
     # against the legacy `[metadata.files]` table directly.
     hashes = extract_poetry_lock_hashes(project_dir, ["appdirs==1.4.4"])
     assert hashes is not None
-    assert hashes[canonicalize_name("appdirs")] == _APPDIRS_WHEEL_HASH
+    assert hashes[canonicalize_name("appdirs")].digest == _APPDIRS_WHEEL_HASH
 
 
 def test_real_world_pastel_colorama_wheel_hash_matches_resolved_version() -> None:
-    """Regression: when `[metadata.files]` contains files for multiple
-    versions of the same package (e.g. across marker branches), hash
-    extraction must only pick files matching the resolved version, not
-    arbitrarily pick an older version's wheel."""
+    """When `[metadata.files]` holds files for several versions of one package
+    (e.g. across marker branches), hash extraction picks only files matching
+    the resolved version."""
     project_dir = REAL_WORLD_LOCKS / "pastel-0.2.1"
     colorama_043_hash = (
         "7d73d2a99753107a36ac6b455ee49046802e59d9d076ef8e47b61499fa29afff"
@@ -89,11 +99,11 @@ def test_real_world_pastel_colorama_wheel_hash_matches_resolved_version() -> Non
 
     hashes_043 = extract_poetry_lock_hashes(project_dir, ["colorama==0.4.3"])
     assert hashes_043 is not None
-    assert hashes_043[canonicalize_name("colorama")] == colorama_043_hash
+    assert hashes_043[canonicalize_name("colorama")].digest == colorama_043_hash
 
     hashes_041 = extract_poetry_lock_hashes(project_dir, ["colorama==0.4.1"])
     assert hashes_041 is not None
-    assert hashes_041[canonicalize_name("colorama")] == colorama_041_hash
+    assert hashes_041[canonicalize_name("colorama")].digest == colorama_041_hash
 
 
 def test_missing_dependency_omitted_not_error() -> None:
@@ -143,13 +153,13 @@ def test_filename_matches_version_unparseable_filename_falls_back_to_substring()
     None
 ):
     """A filename that's neither a valid wheel nor sdist filename (an
-    unrecognized extension) still falls back to the substring/suffix
+    unrecognised extension) still falls back to the substring/suffix
     heuristic rather than raising."""
     assert _filename_matches_version("pkg-1.0.0-linux.tar.bz2", "1.0.0")
     assert not _filename_matches_version("pkg-2.0.0-linux.tar.bz2", "1.0.0")
 
 
-def test_legacy_metadata_files_by_canonical_name_merges_casing_variations() -> None:
+def test_legacy_candidates_by_canonical_name_merges_casing_variations() -> None:
     data = {
         "metadata": {
             "files": {
@@ -164,7 +174,7 @@ def test_legacy_metadata_files_by_canonical_name_merges_casing_variations() -> N
             }
         }
     }
-    index = _legacy_metadata_files_by_canonical_name(data)
+    index = _legacy_candidates_by_canonical_name(data)
     assert len(index["pyyaml"]) == 2
     assert len(index["foo-bar"]) == 2
 
@@ -174,7 +184,7 @@ def test_filename_matches_version_supports_legacy_sdist_extensions() -> None:
     assert _filename_matches_version("foo-1.0.tgz", "1.0")
     assert _filename_matches_version("foo-1.0.tar.xz", "1.0")
     assert not _filename_matches_version("foo-2.0.tar.bz2", "1.0")
-    # PEP 440 normalization across trailing zeros
+    # PEP 440 normalisation across trailing zeros
     assert _filename_matches_version("foo-1.0.0.tar.bz2", "1.0")
     assert _filename_matches_version("foo-1.0.tar.bz2", "1.0.0")
     # Pre-release rejection
@@ -183,7 +193,7 @@ def test_filename_matches_version_supports_legacy_sdist_extensions() -> None:
 
 
 def test_filename_matches_version_supports_local_version_normalization() -> None:
-    """PEP 427/625 normalizes '+' in local versions to '_' in filenames."""
+    """PEP 427/625 normalises '+' in local versions to '_' in filenames."""
     assert _filename_matches_version(
         "torch-2.0.0_cpu-cp310-cp310-linux_x86_64.whl", "2.0.0+cpu"
     )
@@ -246,9 +256,7 @@ def test_filename_matches_version_case_insensitive_fallback() -> None:
 
 def test_parse_artifact_version_catches_invalid_filenames() -> None:
     """Invalid wheel or sdist filenames containing the target version string
-    are caught and swallowed during PEP 427/625 local version normalization."""
-    from pitloom.extract.lock.poetry_hash import _parse_artifact_version
-
+    are caught and swallowed during PEP 427/625 local version normalisation."""
     # A filename containing "-1.0_cpu-" but which is not a valid wheel (too few tags)
     assert _parse_artifact_version("pkg-1.0_cpu-invalid.whl", "1.0+cpu") is None
     # To trigger the sdist exception, we pass a version string that is
@@ -267,7 +275,7 @@ def test_legacy_metadata_files_skips_invalid_types() -> None:
             }
         }
     }
-    index = _legacy_metadata_files_by_canonical_name(data)
+    index = _legacy_candidates_by_canonical_name(data)
     assert list(index.keys()) == ["valid"]
 
 

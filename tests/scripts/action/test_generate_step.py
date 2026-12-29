@@ -8,91 +8,42 @@ The step's ``run:`` script is extracted from ``action.yml`` and run under
 bash with ``PATH`` limited to stubs (POSIX only), so the tests cover the
 argument handling, output/annotation capture and exit-code propagation
 without installing Pitloom.
+
+See also: :mod:`tests.scripts.action.test_generate_step_inputs` (the
+inputs' wiring and the byte caps),
+:mod:`tests.scripts.action.test_generate_step_id_registry`
+(the ``id-registry``/``update-id-registry`` input tests, split out to
+keep this file under this repo's file-size guidance) -- both share the
+``generate`` fixture and wheel-building helpers from
+:mod:`tests.scripts.action._generate_step_shared`.
 """
 
 import itertools
-import sys
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import pytest
-import yaml
+
+from tests.scripts.action._generate_step_shared import (
+    EMBED_STDOUT,
+    _make_wheel,
+    _Result,
+)
+
+# Re-exported (not just imported for its side effect of registering with
+# pytest): pytest discovers a fixture by the module attribute carrying
+# it, so this module needs its own reference to the shared "generate"
+# fixture, not just test_generate_step_id_registry.py's.
+# The alias keeps ruff from merging this re-export into the import above.
+# pylint: disable-next=unused-import,useless-import-alias
+from tests.scripts.action._generate_step_shared import (  # noqa: F401
+    generate_fixture as generate_fixture,
+)
 
 if TYPE_CHECKING:
     from tests.scripts.action.conftest import StubBin
-
-# Stub env: LOOM_ARGS_FILE, LOOM_EXIT, LOOM_STDOUT, LOOM_STDERR (printf formats).
-LOOM_STUB = """\
-printf '%s\\0' "$@" > "${LOOM_ARGS_FILE}"
-printf "${LOOM_STDOUT-PITLOOM_SBOM_OUTPUT_PATH=out/sbom.spdx3.json\\\\n}"
-printf "${LOOM_STDERR-}" >&2
-exit "${LOOM_EXIT:-0}"
-"""
-
-
-EMPTY_INPUTS = dict.fromkeys(
-    "PL_EMBED_WHEEL PL_MODEL PL_OUTPUT PL_PRETTY PL_ENRICH "
-    "PL_EXTRACT_FILE_HEADER PL_CONTENT_TYPE PL_CONTENT_TYPE_METHOD "
-    "PL_MAX_SOURCE_METADATA_BYTES PL_CONFIG PL_OFFLINE PL_USE_LOCKFILE "
-    "PL_ALLOW_BUILD PL_NO_BUILD_ISOLATION PL_BUILD_TIMEOUT".split(),
-    "",
-)
-
-
-class _Result(NamedTuple):
-    returncode: int
-    output: str  # the step's stdout and stderr, as the runner would log them
-    sbom_path: str | None
-    loom_args: list[str]
-
-
-def _generate_script(action_yml: Path) -> str:
-    steps = yaml.safe_load(action_yml.read_text(encoding="utf-8"))["runs"]["steps"]
-    return str(next(step["run"] for step in steps if step.get("id") == "generate"))
-
-
-@pytest.fixture(name="generate")
-def generate_fixture(
-    stub_bin: "StubBin", tmp_path: Path, scripts_dir: Path
-) -> Callable[..., _Result]:
-    """Return ``generate(args, *, with_python, **env)``."""
-    script = tmp_path / "generate.sh"
-    script.write_text(_generate_script(scripts_dir.parent / "action.yml"), "utf-8")
-    stub_bin.link("tee", "tr", "sed", "head", "basename", "mktemp", "rm")
-    stub_bin.add("loom", LOOM_STUB)
-    github_output = tmp_path / "github-output"
-    args_file = tmp_path / "loom-args"
-    workdir = tmp_path / "work"
-    workdir.mkdir()
-    stub_bin.cwd = workdir
-
-    def run(args: str = "", *, with_python: bool = True, **env: str) -> _Result:
-        if with_python:
-            stub_bin.add("python", f'exec "{sys.executable}" "$@"\n')
-        github_output.write_text("", encoding="utf-8")
-        result = stub_bin.run(
-            ["-eo", "pipefail", str(script)],
-            GITHUB_ACTION_PATH=str(scripts_dir.parent),
-            GITHUB_OUTPUT=str(github_output),
-            LOOM_ARGS_FILE=str(args_file),
-            PL_PROJECT_PATH=".",
-            PL_ARGS=args,
-            **{**EMPTY_INPUTS, **env},
-        )
-        written = github_output.read_text(encoding="utf-8").strip()
-        sbom_path = written.removeprefix("sbom-path=") if written else None
-        loom_args = (
-            args_file.read_bytes().decode("utf-8").split("\0")[:-1]
-            if args_file.exists()
-            else []
-        )
-        return _Result(
-            result.returncode, result.stdout + result.stderr, sbom_path, loom_args
-        )
-
-    return run
 
 
 def test_project_mode_reports_the_printed_sbom_path(
@@ -101,6 +52,16 @@ def test_project_mode_reports_the_printed_sbom_path(
     result = generate()
     assert result.returncode == 0
     assert result.sbom_path == "out/sbom.spdx3.json"
+    assert result.loom_args == ["project", "."]
+
+
+def test_empty_project_path_is_the_current_directory(
+    generate: Callable[..., _Result],
+) -> None:
+    """``project-path: ""`` keeps the input's default, ``.``: ``loom
+    project ""`` names nothing (``input-not-found``)."""
+    result = generate(PL_PROJECT_PATH="")
+    assert result.returncode == 0
     assert result.loom_args == ["project", "."]
 
 
@@ -119,6 +80,23 @@ def test_build_timeout_is_passed_through_verbatim(
     to accept or reject."""
     result = generate(PL_BUILD_TIMEOUT=value)
     assert result.loom_args == ["project", ".", "--build-timeout", value]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("", []),
+        ("true", ["--scan-model-usage"]),
+        ("false", ["--no-scan-model-usage"]),
+        ("yes", []),
+    ],
+)
+def test_scan_model_usage_input_is_tri_state(
+    generate: Callable[..., _Result], value: str, expected: list[str]
+) -> None:
+    """Only ``true``/``false`` become a flag; empty defers to the config."""
+    result = generate(PL_SCAN_MODEL_USAGE=value)
+    assert result.loom_args == ["project", ".", *expected]
 
 
 @pytest.mark.parametrize(
@@ -188,6 +166,43 @@ def test_build_input_matrix(
         warning = f"::warning::{flag} has no effect in model mode"
         assert result.output.count(warning) == (mode == "model" and given)
     assert _build_flags(result.loom_args) == expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "project_path"),
+    [
+        ("project", "."),
+        ("embed-wheel", "."),  # the input's default: --project-dir is added
+        ("embed-wheel", ""),
+        ("model", "."),
+    ],
+)
+@pytest.mark.parametrize("value", ["", "false", "true"])
+def test_trust_model_files_input(
+    generate: Callable[..., _Result],
+    tmp_path: Path,
+    mode: str,
+    project_path: str,
+    value: str,
+) -> None:
+    """``trust-model-files`` is passed on in every mode, and only when
+    ``"true"``; where it has no effect loom says so, not the step."""
+    env = {"PL_TRUST_MODEL_FILES": value, "PL_PROJECT_PATH": project_path}
+    if mode == "embed-wheel":
+        _make_wheel(tmp_path / "p-1.whl")
+        env.update(PL_EMBED_WHEEL=str(tmp_path / "*.whl"), LOOM_STDOUT=EMBED_STDOUT)
+    elif mode == "model":
+        env["PL_MODEL"] = "dummy.gguf"
+
+    result = generate(**env)
+
+    assert result.returncode == 0
+    assert result.loom_args[0] == mode
+    assert ("--trust-model-files" in result.loom_args) == (value == "true")
+    assert ("--project-dir" in result.loom_args) == (
+        mode == "embed-wheel" and bool(project_path)
+    )
+    assert "::warning::trust-model-files" not in result.output
 
 
 def test_build_inputs_follow_the_mode_actually_chosen(
@@ -331,6 +346,56 @@ def test_percent_in_annotation_text_is_escaped(
     assert "::warning::100%2525 x%250Ay\n" in result.output
 
 
+_POINTER = "FILE={}: Git LFS pointer, content not read; run 'git lfs pull'"
+_OVER_CAP = "FILE=LICENSE: larger than the 262144-byte license-detection cap; skipped"
+_UNREAD = "FILE=demo/secret.txt: could not read for file scanning; Permission denied"
+_GATE = (
+    "AI models in a wheel in these formats are listed without metadata, their "
+    "reader not being run on a wheel's files: gguf, onnx; pass "
+    "--trust-model-files for a wheel you trust"
+)
+
+
+@pytest.mark.parametrize(
+    ("level", "text", "code", "eol"),
+    [
+        ("WARNING", _POINTER.format("m.bin"), "lfs-pointer", "\\n"),
+        ("WARNING", _POINTER.format("x [lfs-pointer]"), "lfs-pointer/shipped", "\\n"),
+        ("WARNING", _POINTER.format("100%%25 m"), "lfs-pointer", "\\r\\n"),
+        ("WARNING", _OVER_CAP, "over-cap", "\\r\\n"),
+        ("WARNING", _UNREAD, "file-unreadable", "\\n"),
+        ("INFO", _GATE, "reader-unsafe", "\\r\\n"),
+    ],
+    ids=[
+        "plain",
+        "hostile-name",
+        "percent-crlf",
+        "over-cap-crlf",
+        "file-unreadable",
+        "info-crlf",
+    ],
+)
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def test_a_catalogued_code_ends_the_annotation_after_the_fence(
+    generate: Callable[..., _Result], level: str, text: str, code: str, eol: str
+) -> None:
+    """``::warning::<text> [code]`` (``::notice::`` for an ``INFO:``): the
+    annotation carries the code as the last token, is emitted after the
+    closing ``::<token>::`` fence (the raw line, with its level prefix, inside
+    it) and the code survives the ``%`` escaping and a Windows carriage
+    return."""
+    result = generate(LOOM_STDERR=f"{level}: {text} [{code}]{eol}")
+    lines = result.output.splitlines()
+    stop = next(line for line in lines if line.startswith("::stop-commands::"))
+    resume = f"::{stop.removeprefix('::stop-commands::')}::"
+    escaped = text.replace("%%", "%").replace("%", "%25")
+    command = {"WARNING": "warning", "INFO": "notice"}[level]
+    annotation = f"::{command}::{escaped} [{code}]"
+    assert lines.index(annotation) > lines.index(resume) > lines.index(stop)
+    raw = [line.rstrip("\r") for line in lines[lines.index(stop) : lines.index(resume)]]
+    assert f"{level}: {text.replace('%%', '%')} [{code}]" in raw
+
+
 def test_last_stderr_line_is_annotated_after_a_slow_loom(
     stub_bin: "StubBin", generate: Callable[..., _Result]
 ) -> None:
@@ -404,14 +469,6 @@ def test_loom_killed_by_a_signal_fails_the_step(
     assert result.sbom_path is None
 
 
-EMBED_STDOUT = "pitloom: embedded p-1.dist-info/sboms/p-1.spdx3.json into p-1.whl\\n"
-
-
-def _make_wheel(path: Path) -> None:
-    with zipfile.ZipFile(path, "w") as wheel:
-        wheel.writestr("p-1.dist-info/sboms/p-1.spdx3.json", "{}")
-
-
 def test_embed_wheel_extracts_the_embedded_sbom(
     generate: Callable[..., _Result], tmp_path: Path
 ) -> None:
@@ -421,6 +478,20 @@ def test_embed_wheel_extracts_the_embedded_sbom(
     assert result.sbom_path == "p-1.spdx3.json"
     assert (tmp_path / "work" / "p-1.spdx3.json").read_text("utf-8") == "{}"
     assert "-o" not in result.loom_args
+
+
+def test_embed_wheel_sbom_name_may_hold_the_key_text(
+    generate: Callable[..., _Result], tmp_path: Path
+) -> None:
+    """The arcname is everything after the first `` SBOM=``: a wheel name
+    has no space, so a later `` SBOM=`` belongs to the arcname."""
+    arcname = "p-1.dist-info/sboms/a SBOM=b.spdx3.json"
+    with zipfile.ZipFile(tmp_path / "p-1.whl", "w") as wheel:
+        wheel.writestr(arcname, "{}")
+    stdout = f"WHEEL=p-1.whl SBOM={arcname}\\n"
+    result = generate(PL_EMBED_WHEEL=str(tmp_path / "*.whl"), LOOM_STDOUT=stdout)
+    assert result.returncode == 0
+    assert result.sbom_path == "a SBOM=b.spdx3.json"
 
 
 def test_embed_wheel_with_several_wheels_warns_and_drops_output(
@@ -442,3 +513,26 @@ def test_embed_wheel_without_a_reported_sbom_name_is_an_error(
     result = generate(PL_EMBED_WHEEL=str(tmp_path / "*.whl"))
     assert result.returncode == 1
     assert "::error::" in result.output
+
+
+@pytest.mark.parametrize("mode", ["project", "embed-wheel", "model"])
+@pytest.mark.parametrize("value", ["", "false", "true"])
+def test_allow_signed_wheel_input(
+    generate: Callable[..., _Result], tmp_path: Path, mode: str, value: str
+) -> None:
+    """``allow-signed-wheel`` is passed on in embed-wheel mode only, and only
+    when ``"true"``; set elsewhere it warns instead of being dropped quietly."""
+    env = {"PL_ALLOW_SIGNED_WHEEL": value}
+    if mode == "embed-wheel":
+        _make_wheel(tmp_path / "p-1.whl")
+        env.update(PL_EMBED_WHEEL=str(tmp_path / "*.whl"), LOOM_STDOUT=EMBED_STDOUT)
+    elif mode == "model":
+        env["PL_MODEL"] = "dummy.gguf"
+
+    result = generate(**env)
+
+    assert result.returncode == 0
+    given, live = value == "true", mode == "embed-wheel"
+    assert ("--allow-signed-wheel" in result.loom_args) == (given and live)
+    warning = "::warning::allow-signed-wheel has no effect"
+    assert result.output.count(warning) == (given and not live)

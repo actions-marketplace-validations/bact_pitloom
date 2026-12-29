@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-17
-Last-Modified: 2026-09-21
+Last-Modified: 2026-12-21
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -8,8 +8,8 @@ SPDX-License-Identifier: CC0-1.0
 
 # Manual CLI integration checks (post-pytest, pre-commit)
 
-See also: [CLAUDE.md](../../CLAUDE.md) ("Testing" section -- short summary
-and when to run these).
+See also: [CLAUDE.md](../../CLAUDE.md) ("Testing" section -- test tiers
+and a short summary of when to run these).
 
 pytest exercises functions in-process. It does not exercise the `loom`
 entry point, subprocess argv parsing, real filesystem/archive I/O across
@@ -20,52 +20,49 @@ an agent run them -- against a real project after any change touching
 `plugins/hatch.py`, before committing. Use a scratch dir (`mktemp -d`),
 never the repo tree, for generated output.
 
+## When to run
+
+The full run takes minutes; pytest already runs a slice of it in CI
+(`tests/scripts/test_manual_cli_checks.py`: `M/completeness`, check 1,
+`B7` and the `M/project/debug/*` cells). No CI workflow runs the other
+checks, so a change that breaks one goes unseen until someone runs them.
+The runner makes `PYTHONPATH` absolute for its child processes
+(`_harness.child_env()`); pytest gives no such help (see
+[testing-and-review-policy.md](testing-and-review-policy.md#local-parallelism)).
+So:
+
+- Docs-, tests- or `working-docs/`-only change: skip.
+- Gate A (see
+  [testing-and-review-policy.md](testing-and-review-policy.md)): only the
+  touched area's checks, by `--only` (ids and globs, comma-separated):
+
+  | Area | `--only` |
+  |---|---|
+  | wheel, embed | `3,4a,16,22,S2,S3,S7,S8,M/wheel/*,M/embed-wheel/*,M/verify-wheel/*,M/validate-wheel/*` |
+  | registry, ids | `9,14,20,21,26,S4,S5,M/id-*/*`, plus `O*` (order matrix) |
+  | `loom.run` (SDK), dataset hashing, loom models | `20,21,24,O1/*/fresh-loom,O3/*` |
+  | fragments, merge | `7,S6,M/merge/*,M/fragment-*/*` |
+  | build, `--allow-build`, termination | `B*,10` |
+  | config, options, cascade | `5,12,13,15,M/completeness`, plus `M/<cmd>/*` per command whose options changed |
+  | AI model scan, model producer and count | `15,17,19,22,23,M/model/*` |
+  | Git LFS pointers | `17,20,23` |
+  | unreadable files, unlistable directories | `9,20,24,25` |
+  | setuptools metadata | `1,2,18,S1` |
+  | network, offline | `8,11` |
+  | remote targets (Git, PyPI URLs) | `M/*/target/*` (add `--network` for the fetches) |
+  | any metadata source or assembly | add `1,2,S1` and `M/<cmd>/*` for each command that reads it |
+
+- Gate B, once before handoff, and again after a merge of main that
+  brought code: the full run (`-j` at most `nproc`; add `--network` when network code changed).
+
+A new numbered check gets a row here. The map is by hand and can drift;
+an area field on each check, selectable by `--only`, is a possible
+follow-up.
+
 ## Running them: `scripts/manual_cli_checks`
 
-Every check below except 6 (skills drift, which needs judgement) runs
-unattended from one stdlib-only runner, on Linux, macOS and Windows:
-
-```bash
-.venv/bin/python scripts/manual_cli_checks              # offline checks
-.venv/bin/python scripts/manual_cli_checks --network    # all checks
-.venv/bin/python scripts/manual_cli_checks --only 'M/embed-wheel/*' --only S3
-.venv/bin/python scripts/manual_cli_checks --list
-.venv/bin/python scripts/manual_cli_checks --report matrix.md
-```
-
-Use the checkout's own interpreter: the runner tests the `pitloom` that
-interpreter imports, and prints its path first. Besides the numbered
-checks (`1`-`12`, `B1`-`B7`) it runs:
-
-- **The CLI matrix** (`M/<command>/<group>/<variant>`): every subcommand
-  x its options x the environment variables that change it
-  (`PITLOOM_DEBUG`, `SOURCE_DATE_EPOCH`), each cell a real `loom` in its
-  own directory behind a socket guard. Groups: `debug` (flag x env,
-  checked against the logger level Pitloom configured), `output` (`-o
-  FILE`/`-o -`/none x `--pretty`/`--no-pretty`/none), `date`
-  (`--creation-datetime` x `SOURCE_DATE_EPOCH`), `offline`, `opt`
-  (one-factor variants of every other option, each expected to change
-  the output, leave it alone, contain a value or be rejected) and
-  `parity` (`generate` vs the dedicated subcommand). The plan is
-  `_matrix_plan.py`; `M/completeness` fails on any subcommand or option
-  it doesn't classify, and `tests/scripts/test_manual_cli_checks.py`
-  runs that check in every CI run.
-- **Sequences** (`S1`-`S8`): commands in order where one's side effect
-  is the next one's input -- a default output inside the scanned
-  project, re-embedding, `embed-wheel` vs `wheel --embed` in both
-  orders, registry updates, `ids import`, a merge into its own input
-  directory, verifying before and after embedding, embedding a
-  hook-built wheel.
-
-A failing cell already tracked in the roadmap reports `KNOWN` with the
-item's title (`_known.py`) -- only when its failure text is the tracked
-one, so any other failure in that cell still fails; drop the entry when
-the item is done. To
-cover a new option, add it to `PLAN` in `_matrix_plan.py` -- a variant
-with an expectation, a group, or an exclusion with its reason. The
-`warns:` variants per command are derived from
-`pitloom.core.inert_options.INERT`, not listed by hand, so the matrix
-cannot disagree with the library on which options have no effect.
+Moved to [manual-cli-checks-runner.md](manual-cli-checks-runner.md#running-them-scriptsmanual_cli_checks).
+In short: `.venv/bin/python scripts/manual_cli_checks` (`--network`, `--only`, `-j`).
 
 ## The checks
 
@@ -120,9 +117,10 @@ describe the same package for the same wheel -- this is the class of gap
 `--debug` fell into (one surface updated, sibling surfaces not). The two
 are not byte-comparable by design: `embed-wheel --project-dir` makes a
 `build` SBOM from project-directory discovery, `wheel --embed` an
-`analyzed` one from the archive itself (including `.dist-info/*`), and
-only `embed-wheel` takes `--sbom-basename`. Compare the package
-name/version/PURL and the non-`.dist-info` file names instead:
+`analyzed` one from the archive itself, and only `embed-wheel` takes
+`--sbom-basename`. Both list the payload only (nothing under the wheel's own
+`.dist-info`). Compare the package name/version/PURL and the file names
+instead:
 
 ```bash
 python -m build --wheel -o /tmp/wheelout .
@@ -133,9 +131,23 @@ loom wheel /tmp/wheelout/copy.whl --embed
 unzip -p "$wheel" '*.dist-info/sboms/*' > /tmp/embedded.json
 unzip -p /tmp/wheelout/copy.whl '*.dist-info/sboms/*' > /tmp/standalone.json
 files() { jq -r '.["@graph"][] | select(.type=="software_File") | .name' "$1" \
-  | grep -v '\.dist-info/' | sort; }
+  | sort; }
 diff <(files /tmp/embedded.json) <(files /tmp/standalone.json)
 ```
+
+For a project that ships a model (flat layout), also compare the
+`ai_AIPackage` elements with `spdxId` removed (the model found in the
+project directory and the one found in the wheel), and neither SBOM has a
+`hasDataFile` by default. The two routes read different sources, so their
+provenance differs, and only there: the wheel route names the model by its
+member path (`Source: demo/tiny.safetensors`) with the wheel as
+`Container`; the project route by its file name (`Source:
+tiny.safetensors`), with no `Container`. With the provenance lines taken
+out of `comment` the elements are equal, and each pair of entries for one
+field is equal in every other part (Kind, Location, Asserter, Method,
+Technique, Basis, Tool). The script's comparison is
+`scripts/manual_cli_checks/_model_routes.py`; a pytest makes the same
+comparison on a hand-made wheel (`tests/assemble/test_model_route_provenance.py`).
 
 **4. Round trip: embed -> verify -> validate**
 
@@ -150,7 +162,8 @@ non-CLI entry point** (see "Usage surfaces" in CLAUDE.md -- exactly the
 bug class that motivated this check):
 
 ```bash
-for sub in generate project wheel embed-wheel model enrich env merge fragment ids; do
+for sub in generate project wheel embed-wheel verify-wheel validate-wheel \
+  model enrich env merge fragment id; do
   echo "=== $sub ==="
   loom --debug "$sub" --help >/dev/null 2>&1  # smoke: flag parses on every subcommand
 done
@@ -187,16 +200,25 @@ diff /tmp/m1.json /tmp/m2.json && echo DETERMINISTIC
 loom fragment validate /tmp/m1.json
 ```
 
+**7b. A restated relationship is amended**: a base fragment drawing
+`model descendantOf base` and a fragment restating that edge under its own
+id with a comment and a note on it, merged in both file orders (`a`/`b`
+swapped): one edge, the base's id, carrying the comment; the note's `subject`
+re-pointed to it; the same edge in both orders. (The merged document id
+derives from the input order, so whole files differ.)
+
 **8. Offline mode has zero network calls**: run any AI-model-involving
 command under a network sandbox/firewall (or `strace -e network` /
 Little Snitch) with `--offline` and confirm no outbound connections,
 vs. confirming at least one occurs without `--offline` against a
 Hugging Face Hub URL.
 
-**9. Registry round trip**: `loom ids generate` on a project, then
-regenerate the SBOM with `--registry` pointing at that file and confirm
-IDs are stable (byte-identical `@id` values) across repeated runs --
-this is what "Auto-sync the Loom ID registry" in `roadmap.md` depends on.
+**9. Registry round trip**: `loom id generate` on a project, then
+regenerate the SBOM with `--id-registry` pointing at that same file (a
+registry is used only when declared -- see "Revised in PR A2" in
+[id-registry-autosync.md](id-registry-autosync.md)) and confirm IDs are
+stable (byte-identical `@id` values) across repeated runs -- this is
+what "Auto-sync the Loom ID registry" in `roadmap.md` depends on.
 
 **10. `--allow-build` with vs. without, and vs. ground truth**: general
 pattern for any change touching backend file-discovery dispatch or the
@@ -216,12 +238,12 @@ project directory, an sdist archive, or a vendored fixture via
 
 **11. A setting reaches the assembler on `project` and `embed-wheel`**: a byte-for-byte
 diff cannot see a setting that changes no bytes in an offline fixture
-(with `--content-type` off, `--content-type-method` only decides whether
+(with `--content-type` off, `--content-type-detector` only decides whether
 a dependency's remote authors file is fetched), so count the fetch instead. Put a fake
 `fakedep-1.0.dist-info` (author `and others (see AUTHORS.txt)`, a GitHub
 `Project-URL`) on `PYTHONPATH`, declare `fakedep==1.0`, and run
 `loom project` and `loom embed-wheel --project-dir` with
-`--content-type-method auto` and `extension` behind the socket guard: `auto`
+`--content-type-detector auto` and `extension` behind the socket guard: `auto`
 must show one more blocked connection than `extension` on each surface
 (automated as check 11; found `embed-wheel` ignoring the flag). The
 argument-level counterpart is `tests/assemble/test_embed_build_seam.py`,
@@ -230,8 +252,8 @@ and the same fixture without a socket guard is
 
 **12. No implicit config for a non-project target**: from an empty
 directory and from a decoy project directory (a `[tool.pitloom]` with
-`pretty`, `enrich`, `update-registry`, a relative `ids-file` and a
-creation comment, plus a seeded `loom-ids.json`; the model file's own
+`pretty`, `enrich`, `update-id-registry`, a relative `id-registry` and a
+creation comment, plus a seeded `loom-id-registry.json`; the model file's own
 directory gets the same decoy), run `loom wheel`, `generate <wheel>`,
 `env`, `model`, `enrich` (no `--project-dir`) and `embed-wheel` (no
 `--project-dir`). Each pair of SBOMs must be byte-identical and the
@@ -248,6 +270,100 @@ must both apply it; `-v` on the archive labels it
 (`pretty = 'yes'`) is one `ERROR:` naming that member, and the same run
 with `--config good.toml` succeeds. Automated as check 13; the
 library-level counterpart is `tests/assemble/test_sdist_own_config.py`.
+
+**14. Declared-but-missing/invalid/v3 `--id-registry` is one ERROR, every
+CLI surface**: `--id-registry` pointing at a missing file, at
+one containing `"{"` (invalid JSON), and at a `"version": 3` file, on
+`project`, `wheel`, `env`, `model` and `embed-wheel` -- each of the 15
+runs must exit 1 with exactly one `ERROR:` line containing
+`ID registry` (the v3 one also `version 3, expected 4`, its bytes left
+as they were) and no output file written. Automated as check 14
+(`scripts/manual_cli_checks/_checks_core.py::check_registry_missing_invalid`).
+This check is flag-only, on those five CLI surfaces; it does not cover
+a registry declared via the project's own `[tool.pitloom] id-registry`
+key, the Hatchling build hook, or the undeclared (no flag, no config
+key) case -- those are covered by pytest instead, in
+`tests/id_registry/test_surfaces_failures.py`. See
+[id-registry-autosync.md](id-registry-autosync.md)'s "Revised in PR A2"
+section.
+
+**15. `--scan-model-usage`: flag beats config on every surface that scans**:
+the fixture project carries a tiny model and a script naming it. On
+`project`, `embed-wheel --project-dir`, `wheel`, `wheel --embed` and
+`embed-wheel` without `--project-dir` (the wheel ones get the key through
+`--config`, their only config source), run (i) `--config` with
+`scan-model-usage = true`, (ii) `--scan-model-usage`, (iii) (i) plus
+`--no-scan-model-usage`, (iv) `--no-scan-model-usage` alone, (v) the
+default. (i) and (ii) must be byte-identical with `hasDataFile` and no
+hint; (iii)-(v) must be identical with no `hasDataFile`; only (v), where
+the setting is never given, prints exactly one `INFO: Found 1 AI model
+file(s); pass --scan-model-usage ...`; (i) and (v) must differ (so the
+comparison is not vacuous). A hook-built wheel whose project config sets
+the key must carry `hasDataFile`. Automated as check 15
+(`scripts/manual_cli_checks/_checks_config.py::check_scan_model_usage`).
+Config only via `--config` or the project's own `pyproject.toml`, never
+the current directory.
+
+**16. A refused wheel is refused alike by every command that reads one**: a
+wheel holding `METADATA` twice (a duplicate member name) is given to
+`wheel`, `generate`, `wheel --embed -o`, `embed-wheel` (in a batch with a
+good wheel), `verify-wheel` and `validate-wheel`. Each must exit 1 with
+exactly one `ERROR:` line naming the wheel and ending `-- wheel refused`;
+the refused wheel's bytes are unchanged, no `-o` file exists, an
+`--id-registry` file (on the commands that take one) is byte-identical, and
+the good wheel of the batch is embedded. Automated as check 16
+(`scripts/manual_cli_checks/_checks_wheel.py::check_refused_wheel_parity`).
+The registry must be valid: an invalid one fails first, with its own error.
+Other causes (unreadable member, NUL name, not a ZIP) are covered per
+surface by `tests/test_wheel_identity_surfaces.py`.
+
+**17. One outcome per kind of AI model file, whichever command reads it**: a
+project with a truncated Safetensors file (a model whose read fails) and Git
+LFS pointers named `.gguf`, `.onnx` and `.bin` (not models; `.onnx` admits any
+other header, `.bin` names no format), besides a good model. `project` and
+`wheel` (of the built project) each give an `ai_AIPackage` for the good and
+the truncated model and none for the pointer, and warn exactly once per file
+(these pointers are fake, `oid sha256:00`, so only their opening is a pointer's
+and each warns on its own; a real whole pointer is check 23's one summary);
+the two runs' `WARNING:` text is equal once the path is replaced (`failed to
+extract metadata ...` or, without the `safetensors` extra, `required library
+not installed ...`; `header looks like a Git LFS pointer but is not a valid
+one; not listed as an AI model [lfs-pointer-malformed]`). `loom model` of the
+truncated file writes one `ai_AIPackage` with that same warning and exits 0;
+`loom model` of any pointer exits 1 with exactly one `ERROR:` (code
+`lfs-pointer-malformed`) and writes nothing. Automated as check 17
+(`scripts/manual_cli_checks/_checks_model.py::check_model_outcome_parity`).
+Per-kind detail (parse, bound, library, empty, `.pth` text) is in
+`tests/assemble/test_model_outcome_parity.py`.
+
+**18. setuptools: `setup.py` over `setup.cfg`, and the directory, sdist and
+wheel agree**: a project whose `setup.py` states `license="MIT"` and whose
+`setup.cfg` states `license = Apache-2.0` is run as a directory, as its
+built sdist and as its built wheel. All three record MIT, as setuptools
+wrote it; only the directory records Apache-2.0 as a conflict annotation and
+gives the `setup.py and setup.cfg disagree` `WARNING:`, once. The other
+cases (a placeholder licence, a non-literal `name=`, a value Pitloom does not
+read) are pytest's: `tests/extract/project/test_setuptools_merge*.py` and
+`test_setuptools_build_parity.py`. Automated as check 18
+(`scripts/manual_cli_checks/_checks_setuptools.py`).
+
+**23. Git LFS pointers: recorded by `oid`, reported once, refused as models**:
+a project holding the real Hub pointers of `tests/fixtures/lfs-pointers/` (a
+dataset `.parquet`, a model `.bin`, a `.zip`, a `.js`), a normal file and a
+file of 1 KiB or more that opens like a pointer. `loom project --offline`
+exits 0 with exactly one `WARNING:` (`Git LFS pointer, content not read (4
+files)`,
+naming `git lfs pull`; the per-file detail is `DEBUG:`), no model warning and
+no `ai_AIPackage`. Each pointer's `software_File` has one SHA-256 equal to
+the fixture's `oid`, no SHA-512 and the comment `Git LFS pointer oid; content
+not read; size N bytes`; the normal and look-alike files keep SHA-256 and
+SHA-512 and no comment. Two runs with `--creation-datetime` are
+byte-identical. `loom model` of the `.bin` pointer exits 1 with one `ERROR:`
+(the `oid`, `git lfs pull`) and writes nothing. `loom wheel` of the built
+project warns once `Git LFS pointer shipped` and records the hashes of the
+pointer texts. Skipped (whole check) without `build` and `hatchling`.
+Automated as check 23
+(`scripts/manual_cli_checks/_checks_lfs.py::check_lfs_pointers`).
 
 For a change touching the build subprocess, its kill path or signal
 handling (`--build-timeout`), also run these against a scratch project
@@ -271,3 +387,91 @@ with `--allow-build --no-build-isolation`):
   left, and two runs with a pinned `--creation-datetime` byte-identical;
 - invalid `--build-timeout` values (`0`, `1.5h`, `500ms`, `1H`,
   `604801`): exit 2.
+
+**19. Hostile model text**: a project with a GGUF model named with
+U+202E, two GGUF models whose names share their first 1100 characters, and
+a Keras file whose `config.json` holds a lone surrogate (`"\ud800"`).
+`project` exits 0 with every stderr line tagged; the bidi name is shown as
+`\u202e`, the surrogate as `\ud800` text, the long names cut to two
+different 1024-character names (digest tail). After `id import` and a
+version bump (a new `SpdxDocument`), `project --id-registry` gives every
+model the same id. Automated as check 19
+(`scripts/manual_cli_checks/_checks_model.py::check_hostile_model_text`);
+per-surface detail in `tests/id_registry/test_registry_display_escape.py`,
+`tests/assemble/test_long_model_names.py` and
+`tests/assemble/test_lone_surrogates.py`.
+
+**20. `loom.run` dataset ids from any directory**: `loom id generate`
+registers `data/t.txt` (as a `software_File`, and as a
+`dataset_DatasetPackage` by `-e data/t.txt:dataset_DatasetPackage`); a
+`loom.run` script declares `data/t.txt` and the directory `corpus/`. Two
+runs from the project root give the same ids, both from the registry, and a
+`contains` edge from the dataset to its file; a run from `sub/` naming
+`../data/t.txt` keeps the file's id (keyed from the registry's project
+root) and the directory's Merkle root (its `comment` says "over 2 files").
+Renaming a file in `corpus/` changes the root; no run writes the registry.
+Automated as check 20
+(`scripts/manual_cli_checks/_checks_loom.py::check_loom_dataset_ids`);
+per-case detail in `tests/core/test_loom_dataset.py`.
+
+**21. `loom.run` models recorded by loom itself**: `loom id generate`
+registers a data file and the script, and pins the dataset by `-e
+data.txt:dataset_DatasetPackage`, but no model. A training script
+(`set_model("m", path="model.bin")`, a separate process) logs exactly one
+`INFO: ID registry: added 1 new id(s)`; an evaluation script
+(`use_model(..., path=)`) gets the same model id, logs nothing and leaves
+the registry bytes unchanged. A script that rewrites `model.bin` and then
+raises exits 1, writes no fragment and leaves the registry bytes unchanged;
+the next training run (those new bytes) gets a new id with exactly one
+`content changed` INFO. Automated as check 21
+(`scripts/manual_cli_checks/_checks_loom.py::check_loom_model_ids`);
+per-case detail in `tests/core/test_loom_model.py`.
+
+**24. One dataset hash cap on `id generate -e` and `loom.run`**: a project
+whose `data/small.txt` is exactly the cap (16 bytes) and `data/big.txt` is
+4 bytes over it. `id generate -e` of both with `--max-dataset-hash-bytes 16`,
+and again with the cap only as the project's `max-dataset-hash-bytes`, pins
+the same: `small.txt` with its SHA-256, `big.txt` with none and one `INFO:`
+naming the key. `loom.run` over the same cap (the `max_dataset_hash_bytes=`
+keyword, then a `pitloom_config=` file) gives the same digests, with one
+`WARNING:` naming the key. Automated as check 24
+(`scripts/manual_cli_checks/_checks_loom.py::check_dataset_hash_cap`);
+per-case detail in `tests/cli/test_cli_id_dataset_ceiling.py` and
+`tests/core/test_loom_pitloom_config.py`.
+
+**22. A model's producer and parameter count are the same on every route**: a
+project with a PT2 Archive whose `extra/author` is `Alice` and a one-element
+Safetensors file, built into a wheel. `project`, `wheel`, `embed-wheel`,
+`wheel --embed` and `loom model` of each file give the PT2 package one
+`Agent` named `Alice` in `originatedBy`, the Safetensors package an
+`ai_hyperparameter` `parameters` entry `1` and the comment note saying what it
+is, and neither package a `suppliedBy` (no file format sets one; only the Hub
+route does); the packages are equal across the routes that list both, ids
+aside (check 3 compares the same way, an Agent in `originatedBy` named).
+Skips without the `safetensors` extra.
+Automated as check 22 (`scripts/manual_cli_checks/_checks_model.py::check_model_producer_and_count`);
+per-route detail, the ONNX comma list and Hugging Face in
+`tests/test_model_producer_surfaces.py`.
+
+**25. A file and a directory the system refuses, with real permission
+bits**: a project whose `demo/secret.txt` and `demo/closed/` are `chmod 000`.
+`loom project` exits 0 with one `WARNING: FILE=demo/secret.txt: could not
+read for file scanning; Permission denied [file-unreadable]` and one
+`WARNING: DIR=demo/closed: could not list for file discovery; ...
+[dir-unlistable]`, and no stderr line names the work directory (the OS
+error's own text would). Skips on Windows and as root (root reads through
+the bits); run it in a user namespace there (`unshare -U`). Automated as
+check 25 (`scripts/manual_cli_checks/_checks_unreadable.py::check_unreadable`);
+per-surface detail in `tests/test_unreadable_file_surfaces.py`.
+
+**26. Each release of a dependency gets its own id**: the fixture project with
+a registry from `id generate`, run three times with its dependency pinned
+`packaging==24.0`, `25.0`, then `24.0` again. The two releases get two ids, the
+third run gets the first's, the main package keeps one id and the registry
+holds `packaging@24` and `packaging@25`. Automated as check 26
+(`scripts/manual_cli_checks/_checks_registry_versions.py::check_package_version_ids`);
+per-case detail in `tests/id_registry/test_package_version_keys.py`.
+
+## Order matrix (`O1`-`O6`)
+
+Moved to [manual-cli-checks-runner.md](manual-cli-checks-runner.md#order-matrix-o1-o6).

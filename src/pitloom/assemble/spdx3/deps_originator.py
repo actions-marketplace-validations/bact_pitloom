@@ -5,163 +5,191 @@
 
 """Originator resolution for dependency enrichment.
 
+The ``author`` entry of a dependency is a claim in the claim form
+(:func:`dependency_author_claim`): the package's own metadata, relayed
+(``originator``, ``declared``), read, or ``parsed`` with ``list-split``
+when the fields name several people. The ``attribution_text`` entry of a
+text read from the authors file of the repository is a claim of its own;
+a sentence Pitloom composes in its place has no entry (it has no source).
+
 See also: :mod:`pitloom.assemble.spdx3.deps`, which calls into this module
-to populate a dependency package's ``originatedBy``.
+to populate a dependency package's ``originatedBy``;
+:mod:`pitloom.assemble.spdx3._deps_authors_file`, the authors file and
+the attribution text.
 """
 
 from __future__ import annotations
 
-import functools
-import http.client
 import re
-import urllib.request
-from email.utils import getaddresses
-from importlib.metadata import PackageMetadata, PackageNotFoundError
-from importlib.metadata import distribution as get_pkg_distribution
-from typing import Any
-from urllib.error import URLError
-from urllib.parse import urlparse
+from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom.assemble.spdx3.provenance import ProvenanceEncoder, emit_provenance
-from pitloom.core._models_wheel_types import is_dist_info_path
+from pitloom.assemble.spdx3._deps_authors_file import (
+    Attribution,
+    attribution,
+    resolve_remote_authors_file,
+)
+from pitloom.assemble.spdx3._deps_license_files import (
+    installed_license_files,
+    read_dist_info_file,
+)
+from pitloom.assemble.spdx3.provenance import (
+    DEPLOYED_PACKAGE_SOURCE,
+    INSTALLED_DEPENDENCY_SOURCE,
+    ProvenanceEncoder,
+    emit_provenance,
+)
+from pitloom.core import claim as cm
+from pitloom.core.field_origin import split_claim
+from pitloom.core.installed_packages import (
+    installed_distribution as get_pkg_distribution,
+)
+from pitloom.core.internal_error import InternalError
+from pitloom.core.legacy_entry import NO_FIELD, claim_entry, claims_entry
 from pitloom.core.models import generate_spdx_id
 from pitloom.core.provenance import ProvenanceConfig
-from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
+from pitloom.core.stated_licence import LicenceFilesTried
+from pitloom.core.value_strength import is_real
+from pitloom.export.spdx3_json import (
+    Spdx3JsonExporter,
+    agent_key,
+    require_spdx_id,
+)
 from pitloom.extract._core_metadata import parse_project_urls
 from pitloom.extract._extract_utils import pkg_meta_get
-from pitloom.extract._file_headers import guess_content_type
+from pitloom.extract._license_entries import LicenceOrigin
+from pitloom.extract._license_outcomes import Unread, tried_files
+from pitloom.extract.authors import is_contributor_group
+from pitloom.extract.copyright_notices import copyright_claims, join_copyright_notices
+from pitloom.extract.dependency_authors import dependency_originator_pairs
+from pitloom.extract.remote.pypi_url import PYPI_JSON_API
 
-# A permissive (MIT/BSD-style) LICENSE file's copyright line, e.g.
-# "Copyright (c) 2021 Taneli Hukkinen" or "Copyright © 2019 Filipe Laíns".
-_COPYRIGHT_LINE_RE = re.compile(
-    r"^\s*Copyright\s+(?:\(c\)|©)?\s*\S.*$", re.IGNORECASE | re.MULTILINE
-)
-# Only the file's head is searched -- see _find_license_copyright.
-_COPYRIGHT_SEARCH_HEAD_CHARS = 500
+if TYPE_CHECKING:
+    from pitloom.extract._extract_utils import CoreMetadata
+
+#: The kind of each record a dependency's metadata is read from.
+_SOURCE_KINDS: Final[dict[str, cm.SourceKind]] = {
+    INSTALLED_DEPENDENCY_SOURCE: cm.KIND_ENVIRONMENT,
+    DEPLOYED_PACKAGE_SOURCE: cm.KIND_ENVIRONMENT,
+    PYPI_JSON_API: cm.KIND_REGISTRY,
+}
 
 
-def _split_names(name: str) -> list[str]:
-    """Split a comma-/``and``-separated name list into stripped parts."""
-    return [part.strip() for part in re.split(r",|\band\b", name) if part.strip()]
+def _dependency_source(label: str, what: str) -> cm.SourceRef:
+    """The record *label* a dependency's metadata is read from, as the
+    source of a claim: its kind is ``environment`` for installed metadata,
+    ``registry`` for the PyPI JSON API. *what* names the fact read from
+    it (``authors``, ``licence``), for the error.
 
-
-def _resolve_address_entry(
-    parsed_name: str, parsed_email: str, fallback_name: str
-) -> list[tuple[str | None, str | None]]:
-    """Resolve one :func:`email.utils.getaddresses` result into one or more
-    ``(name, email)`` tuples.
-
-    A single parsed address's display name can itself be a comma-separated
-    list of names sharing one address -- e.g. ``'"Author One, Author Two,
-    Author Three" <x@example.com>'``, seen in the wild on PyPI for a real
-    package, where the address belongs to a person not even in the name
-    list. The address cannot be fairly attributed to any of the listed
-    names, so it is split into individual name-only tuples plus one extra
-    email-only, name-``None`` tuple that keeps the address on its own
-    anonymous Person rather than discarding or misattributing it.
+    Raises:
+        pitloom.core.internal_error.InternalError: *label* is no record of
+            a dependency's metadata (a constant of the caller).
     """
-    resolved_name = parsed_name.strip() or fallback_name or None
-    resolved_email = parsed_email.strip() or None
-    name_parts = _split_names(resolved_name) if resolved_name else []
-
-    if len(name_parts) > 1:
-        entries: list[tuple[str | None, str | None]] = [
-            (part, None) for part in name_parts
-        ]
-        if resolved_email:
-            entries.append((None, resolved_email))
-        return entries
-    if resolved_name or resolved_email:
-        return [(resolved_name, resolved_email)]
-    return []
+    kind = _SOURCE_KINDS.get(label)
+    if kind is None:
+        raise InternalError(f"no source of a dependency's {what}: {label}")
+    return cm.SourceRef(label=label, kind=kind)
 
 
-def _extract_name_email_pairs(
-    name: str, email_raw: str
-) -> list[tuple[str | None, str | None]]:
-    """Return a list of ``(name, email)`` tuples from metadata fields.
+def dependency_author_claim(label: str, package: str) -> cm.Claim:
+    """The claim that *label* states the authors of the dependency
+    *package*: ``originator``, ``declared``, read, ``Package: <package>``,
+    the kind of *label* (:func:`_dependency_source`). No location: the
+    reader does not pass on which header the authors came from.
 
-    *email_raw* may carry an RFC 5322 ``"Name <email>"`` form (how PEP 621
-    ``[project.authors]`` round-trips through core metadata / PyPI's JSON
-    API), a bare address, or -- commonly for a maintainer field -- a
-    comma-separated list of several such entries; :func:`email.utils.
-    getaddresses` handles all three (unlike :func:`email.utils.parseaddr`,
-    which mis-parses a multi-entry list as one malformed address and
-    silently returns nothing). See :func:`_resolve_address_entry` for how
-    each parsed address is turned into one or more tuples.
-
-    If *email_raw* is empty but *name* contains a comma-separated list of
-    names, it splits them into individual tuples.
+    Raises:
+        pitloom.core.internal_error.InternalError: As
+            :func:`_dependency_source`.
     """
-    name = name.strip()
-    email_raw = email_raw.strip()
+    return cm.Claim(
+        field="author",
+        source=_dependency_source(label, "authors"),
+        package=package,
+        asserter=cm.ORIGINATOR,
+        basis=cm.DECLARED,
+    )
 
-    if email_raw:
-        results: list[tuple[str | None, str | None]] = []
-        for parsed_name, parsed_email in getaddresses([email_raw]):
-            results.extend(_resolve_address_entry(parsed_name, parsed_email, name))
-        return results
 
-    return [(part, None) for part in _split_names(name)]
+def dependency_licence_origin(label: str, package: str) -> LicenceOrigin:
+    """The origin of the licence the metadata record *label* states for
+    the dependency *package* (:func:`_dependency_source`); the header that
+    states it is the reader's to name, and today's entry writes no
+    ``Field`` for one.
+
+    Raises:
+        pitloom.core.internal_error.InternalError: As
+            :func:`_dependency_source`.
+    """
+    source = _dependency_source(label, "licence")
+    return LicenceOrigin(source, package=package, field=NO_FIELD)
 
 
 def _resolve_author_or_maintainer(
-    pkg_meta: PackageMetadata,
+    pkg_meta: CoreMetadata, package: str
 ) -> list[tuple[str | None, str | None]]:
-    """Return a list of ``(name, email)`` tuples for a dependency's originator
-    from installed metadata, or an empty list. Tries ``Author``/``Author-email``
-    first, then falls back to ``Maintainer``/``Maintainer-email``."""
-    for name_field, email_field in (
-        ("Author", "Author-email"),
-        ("Maintainer", "Maintainer-email"),
-    ):
-        results = _extract_name_email_pairs(
-            pkg_meta_get(pkg_meta, name_field), pkg_meta_get(pkg_meta, email_field)
-        )
-        if results:
-            return results
-    return []
-
-
-def _read_candidate_copyright(candidate: Any) -> str | None:
-    """Read head of dist-info candidate file and extract copyright regex match."""
-    if not is_dist_info_path(str(candidate)):
-        return None
-    try:
-        text = candidate.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    if not text:
-        return None
-    match = _COPYRIGHT_LINE_RE.search(text[:_COPYRIGHT_SEARCH_HEAD_CHARS])
-    return match.group(0).strip() if match else None
-
-
-def _find_license_copyright(dist_name: str, pkg_meta: PackageMetadata) -> str | None:
-    """Return a copyright statement from the dependency's installed
-    ``License-File``, or ``None`` if not found.
+    """Return a list of ``(name, email)`` tuples for the dependency
+    *package*'s originator from installed metadata, or an empty list:
+    ``Author``/``Author-email``, or ``Maintainer``/``Maintainer-email`` when
+    neither author field is stated, each pair read as a package's own
+    authors are
+    (:func:`~pitloom.extract.dependency_authors.dependency_originator_pairs`).
     """
+    return dependency_originator_pairs(
+        package,
+        (("Author", "Author-email"), ("Maintainer", "Maintainer-email")),
+        lambda field: pkg_meta_get(pkg_meta, field),
+    )
+
+
+class LicenseFileNotices(NamedTuple):
+    """The copyright notices of a dependency's licence files: the *text*,
+    ``None`` when none holds one, its provenance *entry*, and the files
+    *tried*, with the source outcome of each that was not read."""
+
+    text: str | None = None
+    entry: str = ""
+    tried: LicenceFilesTried | None = None
+
+
+def _find_license_copyright(
+    dist_name: str, pkg_meta: CoreMetadata
+) -> LicenseFileNotices:
+    """The copyright notices in the dependency's installed ``License-File``
+    files, found by exact path as the licence reader finds them
+    (:func:`~pitloom.assemble.spdx3._deps_license_files.\
+installed_license_files`),
+    joined in ``License-File`` order
+    (:func:`~pitloom.extract.copyright_notices.join_copyright_notices`), and
+    their provenance entry, a claim for each file one is from; no text
+    when none holds one, or the package lists no ``License-File`` (its
+    root licence files are not searched). It is read before the licences, and
+    says when the package's ``RECORD`` does not decode."""
     license_files = pkg_meta.get_all("License-File") or []
     if not license_files:
-        return None
+        return LicenseFileNotices()
     try:
         dist = get_pkg_distribution(dist_name)
     except PackageNotFoundError:
-        return None
+        return LicenseFileNotices()
 
-    package_files = dist.files or []
-    for license_file in license_files:
-        for candidate in package_files:
-            if candidate.name == license_file:
-                match = _read_candidate_copyright(candidate)
-                if match:
-                    return match
-    return None
+    files = installed_license_files(dist, license_files, say_partial=dist_name)
+    read = {str(path): read_dist_info_file(path, dist) for path in files.files}
+    unread = {name: text for name, text in read.items() if isinstance(text, Unread)}
+    unread.update(files.unread)
+    tried = tried_files(read, unread)
+    texts = ((name, text) for name, text in read.items() if isinstance(text, str))
+    found = join_copyright_notices(texts)
+    if found is None:
+        return LicenseFileNotices(tried=tried)
+    text, names = found
+    entry = claims_entry(*copyright_claims(names, package=dist_name))
+    return LicenseFileNotices(text, entry, tried)
 
 
-def _parse_project_urls(pkg_meta: PackageMetadata) -> dict[str, str]:
+def _parse_project_urls(pkg_meta: CoreMetadata) -> dict[str, str]:
     """Return a lowercased-label -> URL dict from ``Project-URL`` metadata
     entries. Delegates to the shared
     :func:`pitloom.extract._core_metadata.parse_project_urls` helper; this
@@ -172,74 +200,30 @@ def _parse_project_urls(pkg_meta: PackageMetadata) -> dict[str, str]:
 def _resolve_metadata_url(
     core_value: str, project_urls: dict[str, str], labels: tuple[str, ...]
 ) -> str | None:
-    """Return *core_value* if set and not ``"UNKNOWN"``, else the first
+    """Return *core_value* if it states a URL, else the first
     *project_urls* entry matching one of *labels* (checked in order --
     *labels* must be an ordered sequence, not a set, so which one wins
-    when several match is deterministic), else ``None``."""
+    when several match is deterministic), else ``None``. A URL is stated
+    when it is neither absent (empty, blank) nor the placeholder
+    ``UNKNOWN`` (:func:`pitloom.core.value_strength.is_real`, the ``url``
+    row)."""
     value = core_value
-    if not value or value == "UNKNOWN":
+    if not _states_url(value):
         for label in labels:
             if label in project_urls:
                 value = project_urls[label]
                 break
-    return value if value and value != "UNKNOWN" else None
+    return value if _states_url(value) else None
 
 
-@functools.lru_cache(maxsize=256)
-def _resolve_remote_authors_file(
-    repo_url: str,
-    filename: str,
-    offline: bool,
-    content_type_method: str,
-) -> tuple[str, str | None, str | None]:
-    """Resolve the URL locator and content type for a remote authors file."""
-    base_url = repo_url[:-4] if repo_url.endswith(".git") else repo_url
-    base_url = base_url.rstrip("/")
-    parsed = urlparse(base_url)
-    host = parsed.netloc.lower()
-    path_parts = [p for p in parsed.path.split("/") if p]
-
-    branch = "HEAD"
-
-    if len(path_parts) >= 2:
-        if host == "github.com":
-            locator = f"{base_url}/blob/{branch}/{filename}"
-            raw_url = (
-                f"https://raw.githubusercontent.com/{path_parts[0]}/"
-                f"{path_parts[1]}/{branch}/{filename}"
-            )
-        elif host == "gitlab.com":
-            locator = f"{base_url}/-/blob/{branch}/{filename}"
-            raw_url = f"{base_url}/-/raw/{branch}/{filename}"
-        else:
-            return base_url, None, None
-    else:
-        return base_url, None, None
-
-    if offline or content_type_method == "extension":
-        ctype, _ = guess_content_type(b"", filename, method="extension")
-        return locator, ctype, None
-
-    try:
-        if not raw_url.startswith(("http://", "https://")):
-            raise ValueError(f"Disallowed scheme in URL: {raw_url}")
-        req = urllib.request.Request(raw_url, headers={"User-Agent": "pitloom"})
-        with urllib.request.urlopen(req, timeout=5) as res:  # nosec B310
-            content = res.read(1024 * 64)
-        ctype, _ = guess_content_type(content, filename, method=content_type_method)
-        return (
-            locator,
-            ctype,
-            content.decode("utf-8", errors="replace"),
-        )
-    except (URLError, http.client.HTTPException, OSError, ValueError):
-        ctype, _ = guess_content_type(b"", filename, method="extension")
-        return locator, ctype, None
+def _states_url(value: str | None) -> bool:
+    """Whether *value* states a URL: it is a real value of the ``url``
+    field type, not absent and not a placeholder."""
+    return is_real("url", value)
 
 
-# pylint: disable=too-many-arguments,too-many-locals
-# pylint: disable-next=too-many-positional-arguments
-def _get_or_create_originator_agent(
+# pylint: disable-next=too-many-arguments,too-many-locals,too-many-positional-arguments
+def get_or_create_originator_agent(
     name: str | None,
     email: str | None,
     creation_info: spdx3.CreationInfo,
@@ -250,32 +234,35 @@ def _get_or_create_originator_agent(
     package_name: str | None = None,
     *,
     offline: bool = False,
-    content_type_method: str = "auto",
-) -> tuple[str, str | None]:
-    """Get or create an Agent for a dependency's originator, deduped
-    by ``name``/``email`` so packages sharing an author reuse one Agent."""
-    key = f"{name or ''}|{email or ''}"
-    is_others = bool(name and "others" in name.lower())
-    if is_others:
-        key += f"|{repo_url or package_name or 'unknown'}"
+    content_type_detector: str = "auto",
+) -> tuple[str, Attribution | None]:
+    """Get or create an Agent for a dependency's originator, deduped by
+    :func:`~pitloom.export.spdx3_json.agent_key` so packages sharing an
+    author reuse one Agent; a contributor group is an Organization, one per
+    repository or package. With the Agent's id, the attribution text of a
+    new contributor group with a *repo_url*
+    (:func:`~pitloom.assemble.spdx3._deps_authors_file.attribution`), else
+    ``None``."""
+    is_others = is_contributor_group(name)
+    agent_cls: type[spdx3.Agent] = spdx3.Organization if is_others else spdx3.Person
+    scope = (repo_url or package_name or "unknown") if is_others else ""
+    key = agent_key(agent_cls, name, email, scope)
     existing = exporter.find_agent(key)
     if existing:
         return existing, None
 
-    agent_type = "Organization" if is_others else "Person"
     kwargs = {
-        "spdxId": generate_spdx_id(agent_type, doc_name=doc_name, doc_uuid=doc_uuid),
+        "spdxId": generate_spdx_id(
+            agent_cls.__name__, doc_name=doc_name, doc_uuid=doc_uuid
+        ),
         "name": name or email,
         "creationInfo": creation_info,
     }
-    agent: spdx3.Agent
     if is_others:
         kwargs["comment"] = (
             "Represents a group of additional contributors referenced externally."
         )
-        agent = spdx3.Organization(**kwargs)  # type: ignore[arg-type]
-    else:
-        agent = spdx3.Person(**kwargs)  # type: ignore[arg-type]
+    agent = agent_cls(**kwargs)  # type: ignore[arg-type]
     if email:
         agent.externalIdentifier = [
             spdx3.ExternalIdentifier(
@@ -283,37 +270,31 @@ def _get_or_create_originator_agent(
                 identifier=email,
             )
         ]
-    attribution_text = None
+    attributed = None
     if is_others and repo_url:
         match = re.search(r"see\s+([a-zA-Z0-9_.-]+)", str(name), re.IGNORECASE)
         filename = match.group(1) if match else "AUTHORS"
 
-        locator, ctype, fetched_text = _resolve_remote_authors_file(
-            repo_url, filename, offline, content_type_method
+        found = resolve_remote_authors_file(
+            repo_url, filename, offline, content_type_detector
         )
 
         ref_kwargs: dict[str, Any] = {
             "externalRefType": spdx3.ExternalRefType.documentation,
-            "locator": [locator],
+            "locator": [found.locator],
             "comment": f"Refers to {filename}",
         }
-        if ctype:
-            ref_kwargs["contentType"] = ctype
+        if found.content_type:
+            ref_kwargs["contentType"] = found.content_type
 
         agent.externalRef = [spdx3.ExternalRef(**ref_kwargs)]
-
-        attribution_text = fetched_text
-        if not attribution_text:
-            attribution_text = (
-                "Attribution: This package includes contributions from additional "
-                f"authors detailed in the {filename} file at {repo_url}."
-            )
+        attributed = attribution(repo_url, filename, found, package_name)
 
     exporter.add_agent(agent, key=key)
-    return require_spdx_id(agent), attribution_text
+    return require_spdx_id(agent), attributed
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def _collect_originator_agents(
     originators: list[tuple[str | None, str | None]],
     dep_package: spdx3.software_Package,
@@ -323,14 +304,16 @@ def _collect_originator_agents(
     exporter: Spdx3JsonExporter,
     repo_url: str | None,
     offline: bool,
-    content_type_method: str,
-) -> list[str]:
-    """Create originator agents and append attribution texts."""
+    content_type_detector: str,
+) -> tuple[list[str], list[Attribution]]:
+    """Create originator agents and append attribution texts; return the
+    agents' ids and the attributions appended."""
     originator_ids = []
+    attributions: list[Attribution] = []
     for name, email in originators:
         if not (name or email):
             continue
-        agent_id, attribution_text = _get_or_create_originator_agent(
+        agent_id, attributed = get_or_create_originator_agent(
             name,
             email,
             creation_info,
@@ -340,23 +323,24 @@ def _collect_originator_agents(
             repo_url=repo_url,
             package_name=dep_package.name,
             offline=offline,
-            content_type_method=content_type_method,
+            content_type_detector=content_type_detector,
         )
         originator_ids.append(agent_id)
-        if attribution_text:
+        if attributed is not None:
+            attributions.append(attributed)
             if not dep_package.software_attributionText:
-                dep_package.software_attributionText = [attribution_text]
+                dep_package.software_attributionText = [attributed.text]
             else:
-                dep_package.software_attributionText.append(attribution_text)
-    return originator_ids
+                dep_package.software_attributionText.append(attributed.text)
+    return originator_ids, attributions
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def _emit_originator_provenance(
     dep_package: spdx3.software_Package,
     originators_count: int,
-    provenance_source: str,
-    repo_url: str | None,
+    author_claim: cm.Claim | None,
+    attributions: Sequence[Attribution],
     creation_info: spdx3.CreationInfo,
     doc_name: str,
     doc_uuid: str,
@@ -364,16 +348,22 @@ def _emit_originator_provenance(
     provenance_config: ProvenanceConfig | None,
     encoder: ProvenanceEncoder | None,
 ) -> None:
-    """Emit provenance annotations for originator assignment."""
-    if not provenance_source:
+    """Emit provenance annotations for originator assignment: *author_claim*
+    (``None`` for none), split when *originators_count* is over one; the
+    claim of each attribution text read from a file, and the outcome of
+    each fetch that failed. A text Pitloom composed has no entry."""
+    prov_dict: dict[str, str] = {}
+    if author_claim is not None:
+        claim = author_claim
+        if originators_count > 1:
+            claim = split_claim(author_claim)
+        prov_dict["author"] = claim_entry(claim)
+    read = [a.claim for a in attributions if a.claim is not None]
+    if read:
+        prov_dict["attribution_text"] = claims_entry(*read)
+    outcomes = tuple(a.outcome for a in attributions if a.outcome is not None)
+    if not prov_dict and not outcomes:
         return
-    method = "parsed_author_list" if originators_count > 1 else ""
-    prov_str = (
-        f"{provenance_source} | Method: {method}" if method else provenance_source
-    )
-    prov_dict = {"originatedBy": prov_str}
-    if dep_package.software_attributionText and repo_url:
-        prov_dict["software_attributionText"] = f"Fetched from AUTHORS at {repo_url}"
     emit_provenance(
         subject=dep_package,
         provenance=prov_dict,
@@ -383,10 +373,11 @@ def _emit_originator_provenance(
         exporter=exporter,
         provenance_config=provenance_config,
         encoder=encoder,
+        source_outcome=outcomes,
     )
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def _apply_originator(
     originators: list[tuple[str | None, str | None]],
     dep_package: spdx3.software_Package,
@@ -398,16 +389,16 @@ def _apply_originator(
     *,
     provenance_config: ProvenanceConfig | None = None,
     encoder: ProvenanceEncoder | None = None,
-    provenance_source: str = "",
+    author_claim: cm.Claim | None = None,
     offline: bool = False,
-    content_type_method: str = "auto",
+    content_type_detector: str = "auto",
 ) -> bool:
     """Set ``originatedBy`` to a list of Agent(s) built from *originators*.
     Returns whether it was set."""
     if not originators:
         return False
 
-    originator_ids = _collect_originator_agents(
+    originator_ids, attributions = _collect_originator_agents(
         originators,
         dep_package,
         creation_info,
@@ -416,7 +407,7 @@ def _apply_originator(
         exporter,
         repo_url,
         offline,
-        content_type_method,
+        content_type_detector,
     )
     if not originator_ids:
         return False
@@ -425,8 +416,8 @@ def _apply_originator(
     _emit_originator_provenance(
         dep_package,
         len(originators),
-        provenance_source,
-        repo_url,
+        author_claim,
+        attributions,
         creation_info,
         doc_name,
         doc_uuid,

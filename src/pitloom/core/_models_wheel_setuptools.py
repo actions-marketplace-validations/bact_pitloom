@@ -18,12 +18,14 @@ static-analysis-only boundary; see
 rationale.
 
 See also: :mod:`pitloom.core._models_wheel_dispatch` (dispatch facade),
-:mod:`pitloom.core._models_wheel_types`.
+:mod:`pitloom.core._models_wheel_types`,
+:mod:`pitloom.core._models_wheel_setuptools_relay` (setuptools' warnings and
+stderr as tagged log records).
 """
 
 from __future__ import annotations
 
-import ast
+import configparser
 import logging
 import os
 import sys
@@ -33,10 +35,27 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pitloom.core._models_wheel_guard import discovery_chdir, discovery_deadline
+from pitloom.core._models_wheel_setuptools_clone import (
+    apply_pyproject,
+    apply_setup_cfg,
+)
+from pitloom.core._models_wheel_setuptools_relay import relay_setuptools_output
 from pitloom.core._models_wheel_types import (
     IncludedFile,
+    discovery_failure_text,
     has_resolvable_pyproject_config,
+    mark_discovery_failed,
     to_posix_distribution_path,
+    warn_discovery_failed,
+)
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.path_confine import is_inside
+from pitloom.messages.file_discovery import (
+    IMPERATIVE_LINE,
+    PACKAGES_AMBIGUOUS_LINE,
+    WHEEL_PATH_LINE,
+    warn_discovery,
 )
 
 if TYPE_CHECKING:
@@ -66,27 +85,10 @@ _IMPERATIVE_PACKAGING_KWARGS = frozenset(
     }
 )
 
-
-@contextmanager
-def _chdir(project_dir: Path) -> Iterator[None]:
-    """Setuptools' :class:`~setuptools.dist.Distribution`/
-    :class:`~setuptools.command.build_py.build_py` resolve paths relative
-    to the current working directory, so discovery needs to run from
-    *project_dir* for the duration of the call.
-
-    This process-wide ``os.chdir()`` is only safe because
-    :mod:`pitloom.core._models_wheel_dispatch` -- the sole caller of
-    :func:`discover` -- runs every call to this function under its
-    read/write discovery lock's exclusive write mode, which keeps it
-    from overlapping any other backend's discovery call (Hatchling's
-    included); this module holds no lock of its own.
-    """
-    original_cwd = Path.cwd()
-    os.chdir(project_dir)
-    try:
-        yield
-    finally:
-        os.chdir(original_cwd)
+# A setup() keyword argument outside the static config that turns
+# setuptools' auto-discovery off (``ext_modules``: setuptools' own
+# ``ConfigDiscovery._explicitly_specified``) or changes the file list.
+_AUTO_DISCOVERY_BLOCKERS = _IMPERATIVE_PACKAGING_KWARGS | {"ext_modules"}
 
 
 @contextmanager
@@ -115,7 +117,9 @@ def _isolated_sys_modules(project_dir: Path) -> Iterator[None]:
             if module_file is None:
                 continue
             try:
-                in_project = resolved_project_dir in Path(module_file).resolve().parents
+                in_project = is_inside(
+                    Path(module_file).resolve(), resolved_project_dir
+                )
             except (OSError, RuntimeError, ValueError):
                 in_project = False
             if in_project:
@@ -129,7 +133,7 @@ def _load_distribution(
     static config only.
 
     Must run with the process cwd already set to *project_dir* (see the
-    ``_chdir`` caller in :func:`discover`): ``apply_configuration()`` is
+    ``discovery_chdir`` call in :func:`discover`): ``apply_configuration()`` is
     what performs ``[tool.setuptools.dynamic]``/``attr:`` resolution,
     which can import the target project's own modules -- running it
     with the wrong cwd risks resolving that import against an unrelated
@@ -138,15 +142,16 @@ def _load_distribution(
 
     ``setup.cfg`` is applied first (legacy config as a base), then
     ``pyproject.toml`` on top -- matching how a real setuptools build
-    consults both rather than treating them as mutually exclusive.
+    consults both rather than treating them as mutually exclusive. In a Git
+    URL's clone, without the settings that would import the repository's
+    code (:mod:`pitloom.core._models_wheel_setuptools_clone`).
 
     *pyproject_data*, when given, is the already-parsed
     ``pyproject.toml`` (see
     :func:`pitloom.extract.project.setuptools.read_pyproject_toml`) -- pass it
     when the caller already parsed the file, to avoid re-parsing it here.
     """
-    # pylint: disable=import-outside-toplevel
-    from setuptools.config import pyprojecttoml, setupcfg
+    # pylint: disable-next=import-outside-toplevel
     from setuptools.dist import Distribution
 
     pyproject_path = project_dir / "pyproject.toml"
@@ -162,16 +167,22 @@ def _load_distribution(
         pyproject_data, "setuptools"
     )
     has_setup_cfg = setup_cfg_path.is_file()
-    if not has_pyproject and not has_setup_cfg:
+    if not (
+        has_pyproject
+        or has_setup_cfg
+        or _auto_discovery_only(
+            project_dir, has_pyproject_file=pyproject_data is not None
+        )
+    ):
         return None
 
     dist = Distribution()
     dist.script_name = "setup.py"
 
     if has_setup_cfg:
-        setupcfg.apply_configuration(dist, str(setup_cfg_path))
+        apply_setup_cfg(dist, setup_cfg_path, project_dir)
     if has_pyproject:
-        pyprojecttoml.apply_configuration(dist, str(pyproject_path))
+        apply_pyproject(dist, pyproject_path, project_dir)
 
     # apply_configuration() only applies what's explicitly declared --
     # setuptools' zero-config auto-discovery (flat-layout/src-layout
@@ -195,7 +206,7 @@ def _distribution_path(package: str, filename: str) -> str:
     """Build a wheel-relative, forward-slash-only distribution path for
     *filename* under *package* -- without a leading slash when *package*
     is the top-level (empty) package (e.g. top-level ``py_modules``/
-    ``package_data``), and with any backslash normalized regardless of
+    ``package_data``), and with any backslash normalised regardless of
     source (a malformed ``packages``/``package_dir`` entry, or a
     Windows-style *filename* from setuptools' own file enumeration)."""
     prefix = package.replace(".", "/")
@@ -220,7 +231,7 @@ def _discover_data_files(build_py_cmd: BuildPyCommand) -> list[IncludedFile]:
     """Resolve ``package_data``/``include_package_data`` (MANIFEST.in-driven)
     files. ``include_package_data`` requires setuptools' own manifest
     analysis, which invokes the real ``egg_info`` command -- redirected
-    to a temp directory via ``egg_base`` so *project_dir* is never
+    to a temp directory via ``egg_base`` so the project directory is never
     mutated by this read-only discovery pass."""
     with tempfile.TemporaryDirectory() as egg_base:
         egg_info_cmd = build_py_cmd.distribution.get_command_obj("egg_info")
@@ -238,6 +249,18 @@ def _discover_data_files(build_py_cmd: BuildPyCommand) -> list[IncludedFile]:
                     )
                 )
         return files
+
+
+def _own_path(path: str) -> str:
+    """The absolute form of *path*, relative to the cwd, with each link kept
+    as itself: a link resolved to its target would hide from the readers that
+    it leads out of the project. Only what stands before a ``..`` is resolved,
+    as ``link/..`` is the parent of the link's target."""
+    parts = Path(path).parts
+    if os.pardir not in parts:
+        return os.path.abspath(path)
+    after = len(parts) - parts[::-1].index(os.pardir)
+    return os.path.join(os.path.realpath(os.path.join(*parts[:after])), *parts[after:])
 
 
 def _dedupe_by_distribution_path(
@@ -260,51 +283,73 @@ def _dedupe_by_distribution_path(
         if existing is None:
             seen[included_file.distribution_path] = included_file
         elif existing.path != included_file.path:
-            log.warning(
-                "%s: both %s and %s resolve to the same wheel path %s -- "
-                "keeping %s, dropping %s",
-                project_dir,
-                existing.path,
-                included_file.path,
-                included_file.distribution_path,
-                existing.path,
-                included_file.path,
+            warn_discovery(
+                log,
+                WHEEL_PATH_LINE,
+                dir=project_dir,
+                entry=included_file.distribution_path,
+                kept=str(existing.path),
+                dropped=str(included_file.path),
             )
     return list(seen.values())
 
 
-def _setup_py_packaging_kwargs(setup_py_path: Path) -> list[str]:
-    """Names of :data:`_IMPERATIVE_PACKAGING_KWARGS` passed to any
-    ``setup()``/``setuptools.setup()``-named call found in
-    *setup_py_path*, regardless of whether the value itself is a static
-    literal -- unlike metadata extraction, this only needs to know a
-    packaging-relevant argument was passed at all, not its value. Every
-    matching call is inspected, not just the first, so an unrelated
-    ``.setup()``-named call earlier in the file (e.g. ``logger.setup()``)
-    can't hide the real one. A ``**kwargs`` unpack in a matching call's
-    argument list is itself reported (as the literal string
-    ``"**kwargs"``) since its contents can't be inspected statically and
-    may hide a packaging-relevant argument. An empty list means no
-    ``setup.py``, no ``setup()``-named call, or none of these arguments
-    (or an unpack) present; never raises (a ``setup.py`` this module
-    can't even parse is not this function's problem to report)."""
+def _setup_py_packaging_kwargs(
+    setup_py_path: Path, names: frozenset[str] = _IMPERATIVE_PACKAGING_KWARGS
+) -> list[str] | None:
+    """Names of *names* passed to any ``setup()``/``setuptools.setup()``-
+    named call found in *setup_py_path*, regardless of whether the value
+    itself is a static literal -- unlike metadata extraction, this only
+    needs to know a packaging-relevant argument was passed at all, not
+    its value. Every matching call is inspected, not just the first, so
+    an unrelated ``.setup()``-named call earlier in the file (e.g.
+    ``logger.setup()``) can't hide the real one. A ``**kwargs`` unpack in
+    a matching call's argument list is itself reported (as the literal
+    string ``"**kwargs"``) since its contents can't be inspected
+    statically and may hide a packaging-relevant argument. An empty list
+    means a ``setup()``-named call passing none of them; ``None`` means
+    no readable ``setup.py`` or no ``setup()``-named call in it. Never
+    raises (a ``setup.py`` this module can't even parse is not this
+    function's problem to report)."""
     # pylint: disable-next=import-outside-toplevel
     from pitloom.extract.project.setuptools_py import iter_setup_calls
 
+    # pylint: disable-next=import-outside-toplevel
+    from pitloom.extract.python_parse import parse_source
+
     try:
-        tree = ast.parse(
-            setup_py_path.read_text(encoding="utf-8"), filename=str(setup_py_path)
+        tree = parse_source(
+            setup_py_path.read_text(encoding="utf-8"), str(setup_py_path)
         )
-    except (OSError, SyntaxError, UnicodeDecodeError):
-        return []
+    # ValueError: not UTF-8, or a null byte before Python 3.12;
+    # RecursionError and MemoryError: a too deeply nested expression.
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        reraise_internal(exc)
+        return None
+    calls = list(iter_setup_calls(tree))
+    if not calls:
+        return None
     found: set[str] = set()
-    for node in iter_setup_calls(tree):
+    for node in calls:
         for kw in node.keywords:
             if kw.arg is None:
                 found.add("**kwargs")
-            elif kw.arg in _IMPERATIVE_PACKAGING_KWARGS:
+            elif kw.arg in names:
                 found.add(kw.arg)
     return sorted(found)
+
+
+def _auto_discovery_only(project_dir: Path, *, has_pyproject_file: bool) -> bool:
+    """Whether setuptools' own auto-discovery alone decides the file list
+    when neither ``pyproject.toml`` nor ``setup.cfg`` configures it: a
+    ``setup.py`` whose ``setup()`` call passes no file-selection argument
+    (:data:`_AUTO_DISCOVERY_BLOCKERS`), or no ``setup.py`` beside a
+    parsed ``pyproject.toml`` (PEP 517's ``setuptools.build_meta:__legacy__``
+    default for a ``pyproject.toml`` with no ``build-backend``)."""
+    setup_py_path = project_dir / "setup.py"
+    if not setup_py_path.is_file():
+        return has_pyproject_file
+    return _setup_py_packaging_kwargs(setup_py_path, _AUTO_DISCOVERY_BLOCKERS) == []
 
 
 def _warn_if_setup_py_overrides_packaging(project_dir: Path) -> None:
@@ -319,17 +364,15 @@ def _warn_if_setup_py_overrides_packaging(project_dir: Path) -> None:
         return
     imperative_kwargs = _setup_py_packaging_kwargs(setup_py_path)
     if imperative_kwargs:
-        log.warning(
-            "%s's setup.py passes %s imperatively -- the file list "
-            "resolved statically from pyproject.toml/setup.cfg alone "
-            "may be incomplete or inaccurate for this project",
-            project_dir,
-            ", ".join(imperative_kwargs),
-        )
+        warn_discovery(log, IMPERATIVE_LINE, dir=project_dir, kwargs=imperative_kwargs)
 
 
 def discover(
-    project_dir: Path, *, pyproject_data: dict[str, object] | None = None
+    project_dir: Path,
+    *,
+    pyproject_data: dict[str, object] | None = None,
+    # pylint: disable-next=unused-argument
+    build_dir: Path | None = None,
 ) -> list[IncludedFile] | None:
     """Discover a setuptools wheel's file set from static config only.
 
@@ -343,14 +386,18 @@ def discover(
     :func:`pitloom.extract.project.setuptools.read_pyproject_toml`) -- pass it
     when the caller already parsed the file, to avoid re-parsing it here.
     """
-    # pylint: disable=import-outside-toplevel
+    # pylint: disable-next=import-outside-toplevel
     from setuptools.command.build_py import build_py
 
     # pylint: disable-next=import-outside-toplevel
     from setuptools.errors import PackageDiscoveryError
 
     try:
-        with _chdir(project_dir):
+        with (
+            discovery_chdir(project_dir),
+            relay_setuptools_output(project_dir),
+            discovery_deadline(project_dir),
+        ):
             with _isolated_sys_modules(project_dir):
                 dist = _load_distribution(project_dir, pyproject_data)
             if dist is None:
@@ -370,22 +417,43 @@ def discover(
             # context manager has already restored the original cwd.
             return [
                 IncludedFile(
-                    path=str(Path(f.path).resolve()),
+                    path=_own_path(f.path),
                     distribution_path=f.distribution_path,
                 )
                 for f in files
             ]
     except PackageDiscoveryError as exc:
-        log.warning(
-            "%s: setuptools could not auto-discover packages unambiguously "
-            "(%s) -- specify `packages`/`py_modules` explicitly in "
-            "pyproject.toml or setup.cfg; falling back to Hatchling-based "
-            "heuristic",
+        warn_discovery(
+            log,
+            PACKAGES_AMBIGUOUS_LINE,
+            dir=project_dir,
+            error=discovery_failure_text(exc, project_dir),
+        )
+        mark_discovery_failed()
+        return None
+    except configparser.InterpolationError as exc:
+        # A bad "%" in a setup.cfg section Pitloom does not read: setuptools
+        # fails on it, so discovery does, naming the section and key. Imported
+        # here: pitloom.extract imports this package's modules.
+        # pylint: disable-next=import-outside-toplevel
+        from pitloom.extract.project.setup_cfg_interpolation import (
+            interpolation_problem,
+            read_uninterpolated,
+        )
+
+        warn_discovery_failed(
+            log,
+            "Setuptools",
             project_dir,
-            exc,
+            ValueError(
+                interpolation_problem(
+                    read_uninterpolated(project_dir / "setup.cfg"), exc
+                )
+            ),
         )
         return None
-    # pylint: disable=broad-exception-caught
+    # pylint: disable-next=broad-exception-caught
     except Exception as exc:
-        log.warning("Setuptools file discovery failed for %s: %s", project_dir, exc)
+        reraise_internal(exc)
+        warn_discovery_failed(log, "Setuptools", project_dir, exc)
         return None

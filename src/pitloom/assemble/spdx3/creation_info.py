@@ -13,21 +13,31 @@ Used by both the document assembler (CLI / Hatchling build hook) and the
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timezone
 
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
 from pitloom.__about__ import __version__
-from pitloom.assemble.spdx3.provenance import EnrichedFieldEntry
+from pitloom.core.claim import Claim
+from pitloom.core.claim.entry import ClaimEntry
 from pitloom.core.creation import (
     VALID_CREATOR_TYPES,
     CreationMetadata,
     Tool,
+    creator_type_problem,
+    iso_datetime_or_none,
+    normalised_creator_type,
     resolve_source_date_epoch,
 )
+from pitloom.core.internal_error import InternalError
+from pitloom.core.legacy_entry import claims_entry
+from pitloom.core.model_keys import ENRICHED_DATASET_PREFIX
+from pitloom.core.model_name_cap import cap_model_name
 from pitloom.core.models import build_pypi_purl, generate_spdx_id
 from pitloom.enrich.base import EnrichmentResult
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
+from pitloom.messages.config import Parameter, invalid_value
 
 #: Pitloom's own PURL, stable/known ahead of time (no PyPI lookup needed --
 #: name and running version are always known locally). SPDX 3.0.1's ``Tool``
@@ -51,19 +61,26 @@ def _pitloom_external_identifiers() -> list[spdx3.ExternalIdentifier]:
     ]
 
 
-def parse_iso_datetime(value: str) -> datetime:
-    """Parse a full ISO 8601 datetime string.
+#: The default stage of :func:`parse_iso_datetime`: a library caller's
+#: ``CreationMetadata.creation_datetime``.
+_CREATION_DATETIME = Parameter("creation_datetime")
+
+
+def parse_iso_datetime(value: str, where: Parameter = _CREATION_DATETIME) -> datetime:
+    """Parse a full ISO 8601 datetime string, as
+    :func:`~pitloom.core.creation.iso_datetime_or_none` does.
 
     Accepts offset forms (including trailing ``Z``) and optional fractional
-    seconds. Naive values are interpreted as UTC.
+    seconds. Naive values are interpreted as UTC. *where* names the library
+    value in the refusal.
+
+    Raises:
+        ValueError: *value* is no ISO 8601 datetime (``option-invalid``, a
+            :class:`~pitloom.messages.CodedValueError`).
     """
-    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError as exc:
-        raise ValueError(f"Invalid ISO 8601 datetime: {value}") from exc
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
+    parsed = iso_datetime_or_none(value)
+    if parsed is None:
+        raise invalid_value(where, "datetime", got=value)
     return parsed
 
 
@@ -92,7 +109,7 @@ CREATOR_TYPES: dict[str, type[spdx3.Agent]] = {
     "agent": spdx3.Agent,
 }
 if set(CREATOR_TYPES) != VALID_CREATOR_TYPES:
-    raise RuntimeError(
+    raise InternalError(
         "CREATOR_TYPES keys must match pitloom.core.creation.VALID_CREATOR_TYPES"
     )
 
@@ -125,8 +142,9 @@ def build_creator_agents(
     Agent without asserting a human did the work.
 
     Raises:
-        ValueError: If a creator's ``type`` is set but not one of
-            :data:`CREATOR_TYPES`.
+        pitloom.messages.CodedValueError: A creator's ``type``, set after
+            the creator was built, is not a string or not one of
+            :data:`CREATOR_TYPES` (``option-invalid``, a ``ValueError``).
     """
     if not creation_metadata.creators:
         return [
@@ -141,13 +159,12 @@ def build_creator_agents(
 
     agents: list[spdx3.Agent] = []
     for creator in creation_metadata.creators:
-        creator_type = (creator.type or "person").strip().lower()
-        agent_cls = CREATOR_TYPES.get(creator_type)
-        if agent_cls is None:
-            valid = ", ".join(sorted(CREATOR_TYPES))
-            raise ValueError(
-                f"Invalid creator type {creator.type!r}; must be one of: {valid}."
-            )
+        # Set after Creator.__post_init__, which refuses it when built: any
+        # type, so the one check of that constructor runs again here.
+        problem = creator_type_problem(creator.type)
+        if problem is not None:
+            raise invalid_value(Parameter("Creator.type"), problem, got=creator.type)
+        agent_cls = CREATOR_TYPES[normalised_creator_type(creator.type)]
         agent = agent_cls(
             spdxId=generate_spdx_id(
                 agent_cls.__name__, doc_name=doc_name, doc_uuid=doc_uuid
@@ -221,12 +238,13 @@ def build_creation_info(
     set, else *default_comment*. The creator Agents go in ``createdBy`` and
     the Tools (when present) in ``createdUsing``.
     """
+    # Read first, so a malformed value fails whether or not a date is pinned.
+    epoch_dt = resolve_source_date_epoch()
     if creation_metadata.creation_datetime:
         created = to_spdx3_datetime(
             parse_iso_datetime(creation_metadata.creation_datetime)
         )
     else:
-        epoch_dt = resolve_source_date_epoch()
         created = (
             to_spdx3_datetime(epoch_dt) if epoch_dt is not None else spdx3_utc_now()
         )
@@ -269,8 +287,8 @@ def build_enrichment_creation_info(
     ``SOURCE_DATE_EPOCH``, so the output stays reproducible.
 
     SPDX 3.0.1 has no native ``Tool.version`` (added in 3.1-dev); version
-    info goes in ``Tool.summary`` instead, same workaround
-    :func:`_tool_summary` uses for the main "Pitloom" tool -- set directly
+    info goes in ``Tool.summary`` instead, as
+    :func:`_tool_summary` does for the main "Pitloom" tool -- set directly
     here rather than widening that helper's tool-name-scoped contract. The
     Pitloom PURL is also attached as ``externalIdentifier`` -- see
     :data:`_PITLOOM_PURL`.
@@ -296,13 +314,13 @@ def build_enrichment_elements(
     exporter: Spdx3JsonExporter,
 ) -> tuple[
     dict[str, spdx3.CreationInfo],
-    list[tuple[spdx3.CreationInfo, list[EnrichedFieldEntry]]],
+    list[tuple[spdx3.CreationInfo, dict[str, ClaimEntry]]],
 ]:
     """Build N3 CreationInfo(s)/Tool(s) for each non-empty enrichment result.
 
     Returns a dataset-name -> CreationInfo override map (for datasets the
     enrichment run newly created) and a list of ``(enrichment CreationInfo,
-    changed-field entries)`` pairs, one per non-empty *enrichment_results*
+    entry of each field added)`` pairs, one per non-empty *enrichment_results*
     entry -- i.e. one group per enrichment *source*. Shared by every
     assembly path that attaches enrichment evidence to a subject element
     (single-model SBOMs, project-level SBOMs, standalone enrichment
@@ -323,7 +341,7 @@ def build_enrichment_elements(
     (who/when the whole document was assembled, a different fact).
     """
     dataset_creation_info: dict[str, spdx3.CreationInfo] = {}
-    annotation_groups: list[tuple[spdx3.CreationInfo, list[EnrichedFieldEntry]]] = []
+    annotation_groups: list[tuple[spdx3.CreationInfo, dict[str, ClaimEntry]]] = []
     for result in enrichment_results:
         if not result.fields:
             continue
@@ -335,21 +353,19 @@ def build_enrichment_elements(
         )
         exporter.add_creation_info(enrich_ci)
         exporter.object_set.add(enrich_tool)
-        changes: list[EnrichedFieldEntry] = []
-        for enriched_field in result.fields:
-            changes.append(
-                EnrichedFieldEntry(
-                    field=enriched_field.field,
-                    before=enriched_field.before,
-                    after=enriched_field.after,
-                    role=enriched_field.role,
-                    source=enriched_field.source,
-                )
-            )
-            if enriched_field.field.startswith("datasets:"):
-                dataset_name = enriched_field.field.removeprefix("datasets:")
-                dataset_creation_info[dataset_name] = enrich_ci
-        annotation_groups.append((enrich_ci, changes))
+        added: dict[str, list[Claim]] = {}
+        for enriched in result.fields:
+            field, claim = enriched.field, enriched.claim
+            if field.startswith(ENRICHED_DATASET_PREFIX):
+                dataset_name = field.removeprefix(ENRICHED_DATASET_PREFIX)
+                dataset_creation_info[dataset_name] = enrich_ci  # as read
+                # The statement names the dataset as its package does.
+                shown = cap_model_name(dataset_name)
+                field = ENRICHED_DATASET_PREFIX + shown
+                claim = dataclasses.replace(claim, value=shown)
+            added.setdefault(field, []).append(claim)
+        entries = {field: claims_entry(*claims) for field, claims in added.items()}
+        annotation_groups.append((enrich_ci, entries))
     return dataset_creation_info, annotation_groups
 
 

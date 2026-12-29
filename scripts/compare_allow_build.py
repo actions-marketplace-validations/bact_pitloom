@@ -4,7 +4,7 @@
 
 """Compare ``loom project`` with vs. without ``--allow-build``.
 
-A manual-verification tool (see CLAUDE.md's "Manual CLI integration
+A manual-verification tool (see AGENTS.md's "Manual CLI integration
 checks" section), not a pytest test -- run it by hand against a real
 project (or vendored sdist fixture) whenever ``--allow-build``/
 ``--no-build-isolation`` or backend file-discovery dispatch
@@ -51,7 +51,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tarfile
 import tempfile
@@ -69,10 +69,11 @@ def _extract_archive(archive: Path, dest: Path) -> Path:
     one)."""
     if archive.suffixes[-2:] == [".tar", ".gz"] or archive.suffix == ".tgz":
         with tarfile.open(archive) as tf:
-            tf.extractall(dest, filter="data")  # noqa: S202 -- trusted, local fixture
+            tf.extractall(dest, filter="data")
     elif archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest)  # noqa: S202 -- trusted, local fixture
+            # zipfile drops absolute and '..' components from member names.
+            zf.extractall(dest)  # nosec B202
     else:
         raise ValueError(f"Don't know how to extract {archive}")
     top_level = [p for p in dest.iterdir() if p.is_dir()]
@@ -121,7 +122,7 @@ def _run_loom_project(
         cmd.append("--allow-build")
     # Outer timeout must exceed Pitloom's own --build-timeout default
     # (1200s) so a slow-but-legitimate build isn't killed here first.
-    proc = subprocess.run(
+    proc = subprocess.run(  # nosec B603
         cmd, capture_output=True, text=True, timeout=1500, check=False
     )
     return proc.returncode, proc.stderr
@@ -179,7 +180,7 @@ def compare_one(
     )
     rc_with, stderr_with = _run_loom_project(project_dir, with_path, allow_build=True)
 
-    invoked_build = "invoking a real PEP 517 build" in stderr_with
+    invoked_build = "[build-code-unsafe]" in stderr_with
     print(f"  without --allow-build: rc={rc_without}")
     print(f"  with    --allow-build: rc={rc_with}, real build invoked={invoked_build}")
 
@@ -232,9 +233,7 @@ def compare_one(
             expected: dict[str, Any] = json.load(f)
         real_files = set(expected["wheel_files"])
         real_comparable = {
-            f
-            for f in real_files
-            if "licenses/" in f or not f.split("/", 1)[0].endswith(".dist-info")
+            f for f in real_files if not f.split("/", 1)[0].endswith(".dist-info")
         }
         matches = with_files == real_comparable
         print(
@@ -254,7 +253,10 @@ def compare_one(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    # __doc__ is None under `python -OO`: no description, not an error.
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0] if __doc__ else None
+    )
     parser.add_argument(
         "paths",
         nargs="*",

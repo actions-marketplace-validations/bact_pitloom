@@ -3,79 +3,89 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Command-line interface for Pitloom's SBOM generator."""
+"""The ``merge`` subcommand: one SBOM from a directory of SPDX 3 fragments."""
 
 from __future__ import annotations
 
 import argparse
-import sys
+import logging
 from pathlib import Path
 from typing import Any
 
-from pitloom._sbom_io import write_sbom_output
-from pitloom.assemble import merge_fragments
-from pitloom.cli.commands.utils import cli_error_handler
-from pitloom.core.config import FragmentConfig
-from pitloom.export.spdx3_json import SPDX3_JSONLD_EXTENSION, Spdx3JsonExporter
+from pitloom.assemble import generate_merged_sbom
+from pitloom.assemble.spdx3.fragments import fragment_files
+from pitloom.cli._parser_credentials import (
+    add_credential_arguments,
+    credential_policy_from_args,
+)
+from pitloom.cli._path_args import non_empty_path
+from pitloom.cli.commands.utils import _print_sbom_output_path, cli_error_handler
+from pitloom.core.current_dir import absolute_path, current_dir
+from pitloom.core.given_path import TypedPath
+from pitloom.export.spdx3_json import SPDX3_JSONLD_EXTENSION
+from pitloom.logging_config import print_error
+from pitloom.messages import say_summary
+from pitloom.messages.fragments import MERGE_MERGED
+from pitloom.messages.targets import (
+    INPUT_NOT_FOUND,
+    NO_FRAGMENT_FILE_LINE,
+    is_input_dir,
+    say_input_not_found,
+)
+
+log = logging.getLogger(__name__)
 
 
-@cli_error_handler("fragment merge failed")
+@cli_error_handler
 def _run_merge_command(args: argparse.Namespace) -> int:
     """Merge dynamic execution fragments into a combined SBOM."""
-    fragments_dir: Path = args.fragments_dir.resolve()
-    if not fragments_dir.exists():
-        print(
-            f"ERROR: fragments directory not found: {fragments_dir}",
-            file=sys.stderr,
+    fragments_dir: Path = absolute_path(args.fragments_dir).resolve()
+    if not is_input_dir(fragments_dir, shown=args.fragments_dir):
+        say_input_not_found("fragments directory", args.fragments_dir)
+        return 1
+
+    files = fragment_files(fragments_dir, shown=args.fragments_dir)
+    if not files:
+        print_error(
+            NO_FRAGMENT_FILE_LINE.render({"path": args.fragments_dir}),
+            code=INPUT_NOT_FOUND.code,
         )
         return 1
 
-    fragment_files = [
-        f.relative_to(fragments_dir).as_posix()
-        for f in sorted(fragments_dir.glob("*.json"))
-        if f.is_file()
-    ]
-    if not fragment_files:
-        print(
-            f"ERROR: no JSON fragment files found in {fragments_dir}",
-            file=sys.stderr,
-        )
-        return 1
-
-    exporter = Spdx3JsonExporter()
-    merge_fragments(
-        fragments_dir,
-        [FragmentConfig(path=f) for f in fragment_files],
-        exporter,
+    output_path: Path = args.output or current_dir() / f"merged{SPDX3_JSONLD_EXTENSION}"
+    merged: list[int] = []
+    # The directory as typed (not resolved): a fragment is named by it.
+    generate_merged_sbom(
+        args.fragments_dir,
+        output_path=output_path,
+        pretty=bool(args.pretty),
+        credentials=credential_policy_from_args(args),
+        on_merged=merged.append,
     )
-
-    sbom_json = exporter.to_json(pretty=bool(args.pretty))
-    output_path: Path = args.output
-    write_sbom_output(sbom_json, output_path)
-    if str(output_path) != "-":
-        print(f"pitloom: merged {len(fragment_files)} fragment(s) into {output_path}")
+    _print_sbom_output_path(output_path)
+    say_summary(log, MERGE_MERGED, number=merged[0])
     return 0
 
 
 def add_parser(subparsers: Any, _parent_parser: argparse.ArgumentParser) -> None:
     """Add the ``merge`` subcommand."""
-    # Note: Using 4-space indent
-    # 6. Fragment Merger: loom merge <FRAGMENTS_DIR>
+    # Fragment merger: loom merge <FRAGMENTS_DIR>
     merge_parser = subparsers.add_parser(
         "merge",
         help="Merge dynamic execution SBOM fragments into a combined SBOM.",
     )
     merge_parser.add_argument(
         "fragments_dir",
-        type=Path,
-        help="Directory containing .spdx3.json fragments.",
+        type=TypedPath,
+        help="Directory of SPDX 3 fragments (every *.json file in it).",
     )
     merge_parser.add_argument(
         "-o",
         "--output",
-        type=Path,
-        default=Path.cwd() / f"merged{SPDX3_JSONLD_EXTENSION}",
-        help="Output JSON-LD path.",
+        type=non_empty_path,
+        default=None,
+        help="Output JSON-LD path (default: merged.spdx3.json in the current "
+        "directory).",
     )
     merge_parser.add_argument(
         "--pretty",
@@ -83,4 +93,6 @@ def add_parser(subparsers: Any, _parent_parser: argparse.ArgumentParser) -> None
         default=True,
         help="Indent JSON output with 2 spaces.",
     )
+    # Not built from the shared parent parser: its own copy of the flags.
+    add_credential_arguments(merge_parser, reads_config=False)
     merge_parser.set_defaults(func=_run_merge_command)

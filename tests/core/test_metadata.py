@@ -12,14 +12,15 @@ creator/tool shapes, dependency-name canonicalization, and license
 concluded (G2) tests.
 """
 
-import logging
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from pitloom.core.creation import Creator, Tool
+from pitloom.core.provenance import KNOWN_PROVENANCE_SCHEMAS
 from pitloom.extract.project.pyproject import read_pyproject
+from pitloom.messages import code_of
 
 
 def test_extract_metadata_basic() -> None:
@@ -192,8 +193,13 @@ def test_creator_valid_types_construct_and_normalize(
 def test_creator_invalid_type_raises_at_construction() -> None:
     """``Creator(type="bogus")`` raises ValueError eagerly at construction,
     not only later at SPDX assembly time."""
-    with pytest.raises(ValueError, match="Invalid creator type"):
+    with pytest.raises(
+        ValueError,
+        match=r"Creator.type: must be one of agent, organization, person, "
+        r"software-agent, got a string 'bogus'",
+    ) as exc:
         Creator(name="Bot", type="bogus")
+    assert code_of(exc.value) == "option-invalid"
 
 
 def test_extract_pitloom_creation_settings() -> None:
@@ -233,7 +239,7 @@ creation-comment = "Created from config"
 
 def test_extract_pitloom_provenance_settings_default() -> None:
     """Absent ``[tool.pitloom.provenance]`` defaults to format='both' and
-    schema='pitloom/1' (see pitloom.assemble.spdx3.provenance.DEFAULT_SCHEMA_ID)."""
+    schema='pitloom/2' (see pitloom.assemble.spdx3.provenance.DEFAULT_SCHEMA_ID)."""
     pyproject_content = """
 [project]
 name = "test-package"
@@ -248,13 +254,21 @@ version = "1.0.0"
         _, config = read_pyproject(pyproject_path)
 
         assert config.provenance_format == "both"
-        assert config.provenance_schema == "pitloom/1"
+        assert config.provenance_schema == "pitloom/2"
         assert config.provenance_detail == "minimal"
         assert config.provenance_preserve_source_metadata == "auto"
         assert config.provenance_max_source_metadata_bytes == 0
 
 
-def test_extract_pitloom_provenance_settings_explicit() -> None:
+def test_extract_pitloom_provenance_settings_explicit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every key read as written (a schema a later encoder may register taken
+    as known: an unknown one is ``config-invalid``)."""
+    monkeypatch.setattr(
+        "pitloom.core._config_parse.KNOWN_PROVENANCE_SCHEMAS",
+        KNOWN_PROVENANCE_SCHEMAS | {"custom/1"},
+    )
     pyproject_content = """
 [project]
 name = "test-package"
@@ -302,9 +316,7 @@ max_source_metadata_bytes = 5000
 
 
 @pytest.mark.parametrize("value", [-1, 1, 7])
-def test_max_source_metadata_bytes_too_small_collapses_to_zero(
-    value: int, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_max_source_metadata_bytes_too_small_raises(value: int) -> None:
     pyproject_content = f"""
 [project]
 name = "test-package"
@@ -314,15 +326,15 @@ version = "1.0.0"
 max-source-metadata-bytes = {value}
 """
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmppath = Path(tmpdir)
-        pyproject_path = tmppath / "pyproject.toml"
+        pyproject_path = Path(tmpdir) / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
-
-        with caplog.at_level(logging.WARNING):
-            _, config = read_pyproject(pyproject_path)
-
-        assert config.provenance_max_source_metadata_bytes == 0
-        assert "max-source-metadata-bytes" in caplog.text
+        with pytest.raises(
+            ValueError,
+            match=r"\[tool.pitloom.provenance\] max-source-metadata-bytes: "
+            r"must be 0 \(no cap\) or an integer of at least 8, "
+            rf"got an integer {value}",
+        ):
+            read_pyproject(pyproject_path)
 
 
 def test_max_source_metadata_bytes_bool_raises() -> None:
@@ -339,7 +351,10 @@ max-source-metadata-bytes = true
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="must be an integer"):
+        with pytest.raises(
+            ValueError,
+            match=r"max-source-metadata-bytes: must be an integer, got a boolean true",
+        ):
             read_pyproject(pyproject_path)
 
 
@@ -357,29 +372,54 @@ max-source-metadata-bytes = "5000"
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="must be an integer"):
+        with pytest.raises(
+            ValueError,
+            match=r"max-source-metadata-bytes: must be an integer, "
+            r"got a string '5000'",
+        ):
             read_pyproject(pyproject_path)
 
 
-def test_creator_empty_name_raises() -> None:
-    """``Creator(name="")`` raises ValueError eagerly at construction."""
-    with pytest.raises(ValueError, match="Creator name must be non-empty"):
-        Creator(name="")
+@pytest.mark.parametrize("name", ["", "   "], ids=["empty", "whitespace"])
+def test_creator_without_name_raises(name: str) -> None:
+    """An empty or whitespace-only name is no name: ValueError eagerly at
+    construction."""
+    with pytest.raises(
+        ValueError, match=r"Creator.name: must be a non-empty string, got a string"
+    ) as exc:
+        Creator(name=name)
+    assert code_of(exc.value) == "option-invalid"
 
 
-def test_creator_whitespace_name_raises() -> None:
-    """``Creator(name="   ")`` raises ValueError eagerly at construction."""
-    with pytest.raises(ValueError, match="Creator name must be non-empty"):
-        Creator(name="   ")
+@pytest.mark.parametrize(
+    ("name", "email", "expected"),
+    [
+        (" Bob ", " bob@example.com ", ("Bob", "bob@example.com")),
+        ("Bob", None, ("Bob", None)),
+        ("Bob", "", ("Bob", None)),
+        ("Bob", "  ", ("Bob", None)),
+    ],
+    ids=["padded", "no-email", "empty-email", "blank-email"],
+)
+def test_creator_name_and_email_stripped(
+    name: str, email: str | None, expected: tuple[str, str | None]
+) -> None:
+    """Name and address are stripped; a blank address is none."""
+    creator = Creator(name=name, email=email)
+    assert (creator.name, creator.email) == expected
 
 
 def test_tool_empty_name_raises() -> None:
     """``Tool(name="")`` raises ValueError eagerly at construction."""
-    with pytest.raises(ValueError, match="Tool name must be non-empty"):
+    with pytest.raises(
+        ValueError, match=r"Tool.name: must be a non-empty string, got a string ''"
+    ):
         Tool(name="")
 
 
 def test_tool_whitespace_name_raises() -> None:
     """``Tool(name="   ")`` raises ValueError eagerly at construction."""
-    with pytest.raises(ValueError, match="Tool name must be non-empty"):
+    with pytest.raises(
+        ValueError, match=r"Tool.name: must be a non-empty string, got a string '   '"
+    ):
         Tool(name="   ")

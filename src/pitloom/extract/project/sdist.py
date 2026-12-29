@@ -4,102 +4,174 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Extractor for an sdist archive: project metadata (``PKG-INFO``, falling
-back to ``pyproject.toml``) and the project's own Pitloom config (the root
-``pyproject.toml``'s ``[tool.pitloom]``, else ``setup.cfg``'s
-``[tool:pitloom]``), read as for the unpacked project directory.
+back to ``pyproject.toml``), the licence its own licence files state, and
+the project's own Pitloom config (the root ``pyproject.toml``'s
+``[tool.pitloom]``, else ``setup.cfg``'s ``[tool:pitloom]``), read as for
+the unpacked project directory.
 
-See also: :mod:`pitloom.extract.project.reader` (the directory counterpart)
-and :func:`pitloom.core.config.select_project_config` (the rule both share).
+See also: :mod:`pitloom.extract.project.reader` (the directory counterpart),
+:func:`pitloom.core.config.select_project_config` (the rule both share),
+:mod:`pitloom.extract.project._sdist_scan` (the archive pass) and
+:mod:`pitloom.extract.project._sdist_pyproject` (the fallback).
 """
 
 from __future__ import annotations
 
 import dataclasses
 import email
-import functools
-import hashlib
 import logging
-import tarfile
-import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
-from typing import IO, Any, NamedTuple, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
+from pitloom.core._project_toml import decode_member_text, load_project_toml_bytes
 from pitloom.core.config import (
     PitloomConfig,
     parse_pitloom_config,
     pyproject_config_applies,
     select_project_config,
 )
+from pitloom.core.core_metadata_text import (
+    IDENTITY,
+    decode_core_metadata,
+    say_core_metadata,
+)
+from pitloom.core.document import UNKNOWN_NAME, stated_name
+from pitloom.core.internal_error import InternalError, reraise_internal
+from pitloom.core.placeholder_words import noted_version
 from pitloom.core.project import ProjectFile, ProjectMetadata
-from pitloom.extract._core_metadata import parse_project_urls
-from pitloom.extract._toml_io import load_toml_bytes
+from pitloom.core.quote_source import quote_source
+from pitloom.core.url_table import filled_urls
+from pitloom.extract._core_metadata import (
+    CoreMetadataSource,
+    archive_metadata_source,
+    core_metadata_authors_entry,
+    core_metadata_entry,
+    core_metadata_urls_entry,
+    parse_project_urls,
+    read_core_metadata_authors,
+)
+from pitloom.extract._core_metadata_license import (
+    core_metadata_licence_origin,
+    core_metadata_licences,
+    core_metadata_license_with_source,
+)
+from pitloom.extract._license import apply_in_package_license_files
+from pitloom.extract._license_outcomes import tried_files
+from pitloom.extract._sdist_container import sdist_container
+from pitloom.extract.project._pyproject_fields import (
+    project_urls_keys,
+    pyproject_entry,
+    pyproject_urls_entry,
+)
+from pitloom.extract.project._sdist_authors import (
+    apply_declared_authors,
+    declared_authors,
+)
+from pitloom.extract.project._sdist_licence import (
+    apply_manifest_licence,
+    named_licence_file,
+)
+from pitloom.extract.project._sdist_pyproject import (
+    metadata_from_pyproject,
+    pyproject_name_entry,
+    without_replaced,
+)
+from pitloom.extract.project._sdist_scan import (
+    PKG_INFO,
+    PYPROJECT,
+    SETUP_CFG,
+    scan_archive,
+)
 from pitloom.extract.project.setuptools_cfg import setup_cfg_pitloom_config
 from pitloom.logging_config import field_loss_suffix
+from pitloom.messages import CodedValueError, code_of
+from pitloom.messages.files import (
+    OVER_CAP,
+    SOURCE_LINE,
+    Cap,
+    warn_over_cap,
+)
+from pitloom.messages.metadata import METADATA_USE, relay_coded_warning
+from pitloom.messages.targets import input_not_found, is_input_file
 
 log = logging.getLogger(__name__)
 
 
-def _parse_pkg_info(pkg_info_text: str, source_label: str) -> ProjectMetadata:
-    """Parse Metadata-Version 2.x PKG-INFO content into ProjectMetadata."""
+#: The label of an sdist's Core Metadata in the entries not converted yet
+#: (a licence's, the dependencies').
+_LEGACY_PKG_INFO = "sdist PKG-INFO"
+
+
+def _parse_pkg_info(
+    pkg_info_text: str, source: CoreMetadataSource, *, quiet_authors: bool = False
+) -> ProjectMetadata:
+    """Parse Metadata-Version 2.x PKG-INFO content into ProjectMetadata,
+    each field's entry a claim of *source*.
+
+    *quiet_authors* silences every author ``WARNING:`` (a split, a cap, an
+    address) when the archive's ``pyproject.toml`` declares the authors,
+    which then replace these: a discarded read."""
     msg = email.message_from_string(pkg_info_text)
-    name = msg.get("Name", "unknown")
-    version = msg.get("Version")
+    name = stated_name(msg.get("Name"))
     summary = msg.get("Summary")
-    license_name = msg.get("License")
+    origin = core_metadata_licence_origin(source)
+    license_name, license_source = core_metadata_license_with_source(msg, origin)
+    license_name = license_name or None
     requires_python = msg.get("Requires-Python")
 
     metadata = ProjectMetadata(
-        name=name,
-        version=version,
+        name=name or UNKNOWN_NAME,
         description=summary,
         license_name=license_name,
+        stated_licences=core_metadata_licences(msg, origin),
         requires_python=requires_python,
     )
-    metadata.provenance["name"] = source_label
+    version = noted_version(metadata, msg.get("Version"), PKG_INFO)
+    metadata.version = version
+    if name:
+        metadata.provenance["name"] = core_metadata_entry("name", source)
     # Unlike Poetry's `python = "*"` or setup.cfg's `python_requires =`,
-    # PKG-INFO/Core-Metadata has no convention where an empty header value
-    # means "explicitly no constraint" rather than just missing data, so
-    # truthy-gating these below is not the same presence-vs-truthy bug
-    # fixed elsewhere -- see AGENTS.md's "tri-state signal" bullet.
+    # PKG-INFO has no convention where an empty header value means
+    # "explicitly no constraint", so truthy-gating these is correct.
     if version:
-        metadata.provenance["version"] = source_label
+        metadata.provenance["version"] = core_metadata_entry("version", source)
     if summary:
-        metadata.provenance["description"] = source_label
+        metadata.provenance["description"] = core_metadata_entry("description", source)
     if license_name:
-        metadata.provenance["license"] = source_label
+        metadata.provenance["license"] = license_source
     if requires_python:
-        metadata.provenance["requires_python"] = source_label
+        metadata.provenance["requires_python"] = core_metadata_entry(
+            "requires_python", source
+        )
 
     urls = parse_project_urls(msg, include_homepage=False)
     if urls:
         metadata.urls = urls
-        metadata.provenance["urls"] = source_label
+        metadata.provenance["urls"] = core_metadata_urls_entry(
+            msg, source, include_homepage=False
+        )
 
-    author = msg.get("Author")
-    if author and author != "UNKNOWN":
-        metadata.authors = [{"name": author}]
-        metadata.provenance["authors"] = source_label
+    authors, split = read_core_metadata_authors(msg, quiet=quiet_authors)
+    if authors:
+        metadata.authors = authors
+        metadata.provenance["authors"] = core_metadata_authors_entry(
+            msg, source, split=split
+        )
 
     requires_dist = msg.get_all("Requires-Dist") or []
     if requires_dist:
         metadata.dependencies = [r.strip() for r in requires_dist]
-        metadata.provenance["dependencies"] = source_label
+        metadata.provenance["dependencies"] = core_metadata_entry(
+            "dependencies", source
+        )
 
     return metadata
 
 
-#: Root members read whole: metadata and the project's own config.
-_PKG_INFO = "PKG-INFO"
-_PYPROJECT = "pyproject.toml"
-_SETUP_CFG = "setup.cfg"
-_ROOT_MEMBERS = (_PKG_INFO, _PYPROJECT, _SETUP_CFG)
-
-#: Largest ``pyproject.toml``/``setup.cfg`` member read into memory. Real
-#: ones are a few KiB; a larger one is a read failure, as invalid TOML is.
-CONFIG_MEMBER_MAX_BYTES = 1024 * 1024
-
 _METADATA_FIELDS = ("name", "version", "description", "dependencies")
+#: What :func:`_parse_pkg_info` reads beyond :data:`_METADATA_FIELDS`.
+_PKG_INFO_ONLY_FIELDS = ("license", "requires_python", "urls", "authors")
 
 
 class SdistContents(NamedTuple):
@@ -115,139 +187,151 @@ class SdistContents(NamedTuple):
     config_member: str | None
 
 
-class _Members(NamedTuple):
-    """Root members read whole (by basename), and every file's entry. A
-    root member over :data:`CONFIG_MEMBER_MAX_BYTES` maps to ``None``."""
-
-    root: dict[str, bytes | None]
-    files: list[ProjectFile]
-
-
-def _read_member(name: str, stream: IO[bytes], keep: bool) -> tuple[bytes | None, str]:
-    """Hash *stream* in chunks; return its bytes too when *keep* (``None``
-    past :data:`CONFIG_MEMBER_MAX_BYTES` for a config member)."""
-    hasher = hashlib.sha256()
-    kept: bytearray | None = bytearray() if keep else None
-    limit = None if Path(name).name == _PKG_INFO else CONFIG_MEMBER_MAX_BYTES
-    with stream:
-        while chunk := stream.read(8192):
-            hasher.update(chunk)
-            if kept is None:
-                continue
-            kept += chunk
-            if limit is not None and len(kept) > limit:
-                kept = None
-    return (bytes(kept) if kept is not None else None), hasher.hexdigest()
-
-
-def _scan(
-    entries: Iterator[tuple[str, Callable[[], IO[bytes] | None]]],
-    *,
-    root_only: bool = False,
-) -> _Members:
-    """Hash every member; keep the first root-level member of each
-    :data:`_ROOT_MEMBERS` basename, archive order deciding a tie. With
-    *root_only*, open only those members and list no files."""
-    root: dict[str, bytes | None] = {}
-    files: list[ProjectFile] = []
-    for name, open_member in entries:
-        parts = Path(name).parts
-        wanted = len(parts) == 2 and parts[1] in _ROOT_MEMBERS and parts[1] not in root
-        if root_only and not wanted:
-            continue
-        stream = open_member()
-        if stream is None:
-            continue
-        content, digest = _read_member(name, stream, wanted)
-        if wanted:
-            root[parts[1]] = content
-        if not root_only:
-            files.append(
-                ProjectFile(
-                    physical_path=name, distribution_path=name, digest_sha256=digest
-                )
-            )
-    return _Members(root, files)
-
-
-def _tar_entries(
-    tf: tarfile.TarFile,
-) -> Iterator[tuple[str, Callable[[], IO[bytes] | None]]]:
-    for member in tf.getmembers():
-        if member.isfile():
-            yield member.name, functools.partial(tf.extractfile, member)
-
-
-def _zip_entries(
-    zf: zipfile.ZipFile,
-) -> Iterator[tuple[str, Callable[[], IO[bytes] | None]]]:
-    for info in zf.infolist():
-        if not info.is_dir():
-            yield info.filename, functools.partial(zf.open, info)
-
-
-def _scan_archive(sdist_path: Path, *, root_only: bool = False) -> _Members:
-    if sdist_path.name.lower().endswith(".zip"):
-        with zipfile.ZipFile(sdist_path, "r") as zf:
-            return _scan(_zip_entries(zf), root_only=root_only)
-    with tarfile.open(sdist_path, "r:*") as tf:
-        return _scan(_tar_entries(tf), root_only=root_only)
-
-
-def _member_bytes(root: dict[str, bytes | None], member: str, sdist_name: str) -> bytes:
+def _member_bytes(root: dict[str, bytes | Cap], member: str, sdist_name: str) -> bytes:
     """A present root member's bytes; over the cap is a read failure."""
     raw = root[member]
-    if raw is None:
-        raise ValueError(
-            f"config file {sdist_name}:{member}: "
-            f"over {CONFIG_MEMBER_MAX_BYTES} bytes, not read"
+    if isinstance(raw, Cap):
+        raise CodedValueError(
+            OVER_CAP,
+            line=SOURCE_LINE,
+            file=f"{sdist_name}:{member}",
+            use=METADATA_USE,
+            **raw.reason_values(),
         )
     return raw
 
 
-def _metadata_pyproject(raw: bytes | None, sdist_name: str) -> Any:
+def _load_pyproject(raw: bytes, sdist_name: str) -> Any:
+    """The root ``pyproject.toml`` of the archive *sdist_name* parsed,
+    ``ValueError`` (``config-malformed`` or ``file-unreadable/not-utf8``)
+    naming the member when it cannot be."""
+    return load_project_toml_bytes(
+        raw, file=f"{sdist_name}:{PYPROJECT}", use=METADATA_USE
+    )
+
+
+def _metadata_pyproject(raw: bytes | Cap, sdist_name: str) -> Any:
     """The root ``pyproject.toml`` parsed for metadata only (no PKG-INFO,
     config not read), or ``None`` with one ``WARNING:`` when it cannot be."""
+    skipped = field_loss_suffix("skipped", *_METADATA_FIELDS)
+    if isinstance(raw, Cap):
+        warn_over_cap(log, raw, f"{sdist_name}:{PYPROJECT}", f"not read{skipped}")
+        return None
     try:
-        if raw is None:
-            raise ValueError(f"over {CONFIG_MEMBER_MAX_BYTES} bytes")
-        return load_toml_bytes(raw)
-    except ValueError as exc:  # TOMLDecodeError, UnicodeDecodeError
-        log.warning(
-            "Failed to parse pyproject.toml from sdist member: %s%s",
-            f"{sdist_name}: {exc}",
-            field_loss_suffix("skipped", *_METADATA_FIELDS),
-        )
+        return _load_pyproject(raw, sdist_name)
+    except ValueError as exc:  # config-malformed or file-unreadable/not-utf8
+        reraise_internal(exc)
+        # The fields left unset are the entry's `did`.
+        relay_coded_warning(log, exc, quiet=False)
         return None
 
 
-def _metadata_from_pyproject(data: Any) -> ProjectMetadata:
-    """Fallback ProjectMetadata from a parsed ``pyproject.toml``."""
-    proj = data.get("project", {}) if isinstance(data, dict) else {}
-    if not isinstance(proj, dict):
-        proj = {}
-    return ProjectMetadata(
-        name=proj.get("name", "unknown"),
-        version=proj.get("version"),
-        description=proj.get("description"),
-        dependencies=proj.get("dependencies", []),
+def _warn_pkg_info_over_cap(sdist_name: str, cap: Cap, *, fallback: bool) -> None:
+    """One ``WARNING:`` for a ``PKG-INFO`` header block over *cap*
+    (:data:`~pitloom.core.wheel_dist_info.MAX_METADATA_BYTES` or
+    :data:`~pitloom.core.wheel_dist_info.MAX_METADATA_HEADERS`): its fields
+    come from the root ``pyproject.toml`` when *fallback*, else stay
+    unset."""
+    if fallback:
+        loss = field_loss_suffix("degraded", *_METADATA_FIELDS)
+        loss += field_loss_suffix("skipped", *_PKG_INFO_ONLY_FIELDS)
+    else:
+        loss = field_loss_suffix("skipped", *_METADATA_FIELDS, *_PKG_INFO_ONLY_FIELDS)
+    warn_over_cap(log, cap, f"{sdist_name}:{PKG_INFO}", f"not read{loss}")
+
+
+def _apply_manifest(
+    metadata: ProjectMetadata,
+    pyproject: Any,
+    container: str,
+    archive: tuple[str, dict[str, bytes]],
+) -> None:
+    """Fill what *metadata*, read from ``PKG-INFO``, lacks from the
+    ``[project]`` table of the archive's parsed *pyproject* (in the archive
+    *container*): the name, the version, the description and the URL
+    table, each when the table states it (ruled 2026-12-08, Q6:
+    ``PKG-INFO`` first, the manifest filling in), and a URL label
+    ``PKG-INFO`` states only as a placeholder
+    (:func:`~pitloom.core.url_table.filled_urls`); the licence by
+    :func:`~pitloom.extract.project._sdist_licence.apply_manifest_licence`,
+    *archive* being its name as given and its licence files."""
+    project = pyproject.get("project") if isinstance(pyproject, dict) else None
+    if not isinstance(project, dict):
+        return
+    lacking = [field for field in IDENTITY if field not in metadata.provenance]
+    project = without_replaced(project, lacking, f"{archive[0]}:{PYPROJECT}")
+    apply_manifest_licence(metadata, project, archive[1], container, archive[0])
+    name = stated_name(project.get("name"))
+    if name and "name" not in metadata.provenance:
+        metadata.name = name
+        metadata.provenance["name"] = pyproject_name_entry(container)
+    for field in ("version", "description"):
+        value = project.get(field)
+        if field == "version" and "version" not in metadata.provenance:
+            value = noted_version(metadata, value, PYPROJECT)
+        if isinstance(value, str) and value and field not in metadata.provenance:
+            setattr(metadata, field, value)
+            entry = pyproject_entry(field, f"project.{field}", container)
+            metadata.provenance[field] = entry
+    urls = project.get("urls")
+    stated = isinstance(urls, dict) and all(
+        isinstance(url, str) for url in urls.values()
     )
+    if not (stated and urls):
+        return
+    keys = project_urls_keys(urls)
+    entry = pyproject_urls_entry("project.urls", keys, container)
+    if "urls" not in metadata.provenance:
+        metadata.urls = dict(urls)
+        metadata.provenance["urls"] = entry
+        return
+    # PKG-INFO's labels stated empty or as UNKNOWN take the manifest's.
+    filled = filled_urls(metadata.urls, metadata.provenance["urls"], urls, entry)
+    if filled is not None:
+        metadata.urls, metadata.provenance["urls"] = filled
+
+
+def _optional_pyproject(raw: bytes | Cap, sdist_name: str) -> Any:
+    """The root ``pyproject.toml`` parsed only for the declared authors, or
+    ``None`` with one ``WARNING:`` when it cannot be (``config-malformed``
+    or ``file-unreadable/not-utf8``, relayed): the authors then come from
+    ``PKG-INFO``, without their declared order, name-only authors joined
+    into one ``Author`` field read as one."""
+    where = f"{sdist_name}:{PYPROJECT}"
+    if isinstance(raw, Cap):
+        outcome = f"project metadata not read, authors from the {PKG_INFO}"
+        warn_over_cap(log, raw, where, outcome)
+        return None
+    try:
+        return _load_pyproject(raw, sdist_name)
+    except ValueError as exc:  # config-malformed or file-unreadable/not-utf8
+        reraise_internal(exc)
+        relay_coded_warning(log, exc, quiet=False)
+        return None
 
 
 _T = TypeVar("_T")
 
 
 def _member_config(sdist_name: str, member: str, parse: Callable[[], _T]) -> _T:
-    """*parse*, with a failure naming the archive member (as
-    :func:`pitloom.core.config_cascade.load_config_file` names a file)."""
+    """*parse*; a coded failure names the archive member already, an uncoded
+    one is a programming error (:func:`pitloom.core.config_cascade
+    .load_config_file` is the directory route)."""
     try:
         return parse()
+    except InternalError:
+        raise  # already named: not re-wrapped (an InternalError is a ValueError)
     except ValueError as exc:
-        raise ValueError(f"config file {sdist_name}:{member}: {exc}") from exc
+        if code_of(exc) is None:
+            raise InternalError(
+                f"config file {quote_source(sdist_name + ':' + member)}: "
+                f"the reader raised an uncoded {type(exc).__name__}"
+            ) from None
+        raise  # names the file already
 
 
 def _config(
-    root: dict[str, bytes | None], pyproject: Any, sdist_name: str
+    root: dict[str, bytes | Cap], pyproject: Any, sdist_name: str
 ) -> tuple[PitloomConfig, str | None]:
     """The archive's own config and the member it came from, chosen by the
     rule a directory uses (:func:`~pitloom.core.config.select_project_config`).
@@ -256,76 +340,127 @@ def _config(
         None
         if pyproject is None
         else _member_config(
-            sdist_name, _PYPROJECT, lambda: parse_pitloom_config(pyproject)
+            sdist_name,
+            PYPROJECT,
+            lambda: parse_pitloom_config(pyproject, source=f"{sdist_name}:{PYPROJECT}"),
         )
     )
 
     def read_setup_cfg() -> PitloomConfig:
-        raw = _member_bytes(root, _SETUP_CFG, sdist_name)
+        raw = _member_bytes(root, SETUP_CFG, sdist_name)
+        where = f"{sdist_name}:{SETUP_CFG}"
         return _member_config(
             sdist_name,
-            _SETUP_CFG,
-            lambda: setup_cfg_pitloom_config(raw.decode("utf-8")),
+            SETUP_CFG,
+            lambda: setup_cfg_pitloom_config(
+                decode_member_text(raw, file=where, use=METADATA_USE), where
+            ),
         )
 
     config, member = select_project_config(
         pyproject_config,
         pyproject_config_applies(pyproject),
-        read_setup_cfg if _SETUP_CFG in root else None,
+        read_setup_cfg if SETUP_CFG in root else None,
     )
-    # Neither can apply to an archive: an ids-file names a file inside it,
+    # Neither can apply to an archive: an id-registry names a file inside it,
     # and fragments merge only into a directory's SBOM. Dropped here, so
     # every surface given this config ignores them (documented, not warned).
-    return dataclasses.replace(config, ids_file=None, fragments=[]), member
+    return dataclasses.replace(config, id_registry=None, fragments=[]), member
 
 
-def read_sdist(sdist_path: Path, *, read_config: bool = True) -> SdistContents:
+def _pkg_info_text(raw: bytes, file: str) -> str:
+    """The text of the ``PKG-INFO`` *raw*; *file* names it when something
+    is wrong with it, which is said."""
+    read = decode_core_metadata(raw)
+    say_core_metadata(log, read, file=file)
+    return read.text
+
+
+def read_sdist(
+    sdist_path: Path, *, read_config: bool = True, include_license_files: bool = True
+) -> SdistContents:
     """Read metadata, files and the project's own config from an sdist
     archive (.tar.gz, .tgz, .zip).
 
     The config is read as for the unpacked directory: the root
     ``pyproject.toml``'s ``[tool.pitloom]``, else ``setup.cfg``'s
     ``[tool:pitloom]`` (:func:`~pitloom.core.config.select_project_config`),
-    minus ``ids-file`` and fragments, which cannot apply to an archive.
+    minus ``id-registry`` and fragments, which cannot apply to an archive.
     Without *read_config* it is not parsed and the defaults are returned --
     an explicit config replaces it, so a fault in it cannot fail the read.
+    The archive's licence files are read once its metadata is settled,
+    unless *include_license_files* is ``False``
+    (:func:`~pitloom.extract.project.read_project`).
 
     Raises:
-        FileNotFoundError: *sdist_path* does not exist.
+        FileNotFoundError: Nothing is at *sdist_path*, or not a regular
+            file (``input-not-found``, carrying the code).
+        pitloom.messages.CodedValueError: *sdist_path* cannot be looked at
+            (``file-unreadable``: a directory on its way refuses search).
         ValueError: with *read_config*, the archive's own config cannot be
             read (invalid TOML, not UTF-8, over the size cap) or is invalid,
             as for a directory; the message names the member
             (``<archive>:pyproject.toml``).
     """
-    if not sdist_path.exists():
-        raise FileNotFoundError(f"Sdist archive not found: {sdist_path}")
+    if not is_input_file(sdist_path):
+        raise input_not_found("sdist archive", sdist_path)
 
     # The archive as given, as load_config_file() names a --config file.
     name = str(sdist_path)
-    members = _scan_archive(sdist_path)
-    raw_pkg_info = members.root.get(_PKG_INFO)
+    members = scan_archive(sdist_path)
+    raw_pkg_info = members.root.get(PKG_INFO)
     pyproject: Any = None
-    if _PYPROJECT in members.root and read_config:
-        raw = _member_bytes(members.root, _PYPROJECT, name)
-        pyproject = _member_config(name, _PYPROJECT, lambda: load_toml_bytes(raw))
-    elif _PYPROJECT in members.root and raw_pkg_info is None:
-        pyproject = _metadata_pyproject(members.root[_PYPROJECT], name)
+    if PYPROJECT in members.root and read_config:
+        raw = _member_bytes(members.root, PYPROJECT, name)
+        pyproject = _member_config(name, PYPROJECT, lambda: _load_pyproject(raw, name))
+    elif PYPROJECT in members.root and not isinstance(raw_pkg_info, bytes):
+        pyproject = _metadata_pyproject(members.root[PYPROJECT], name)
+    elif PYPROJECT in members.root:
+        pyproject = _optional_pyproject(members.root[PYPROJECT], name)
 
-    if raw_pkg_info is not None:
+    container = sdist_container(raw_pkg_info, pyproject, sdist_path.name)
+    authors = declared_authors(pyproject, container)
+    named = named_licence_file(pyproject, sdist_path, container, members.licence_names)
+    licence = {**members.licence, **named.members}
+    if isinstance(raw_pkg_info, bytes):
         metadata = _parse_pkg_info(
-            raw_pkg_info.decode("utf-8", errors="replace"),
-            f"Source: sdist PKG-INFO | File: {sdist_path.name}",
+            _pkg_info_text(raw_pkg_info, f"{name}:{PKG_INFO}"),
+            archive_metadata_source(PKG_INFO, container, _LEGACY_PKG_INFO),
+            quiet_authors=authors is not None,
         )
+        _apply_manifest(metadata, pyproject, container, (name, licence))
     elif pyproject is not None:
-        metadata = _metadata_from_pyproject(pyproject)
+        metadata = metadata_from_pyproject(pyproject, licence, name, container)
     else:
-        metadata = ProjectMetadata(name="unknown")
+        metadata = ProjectMetadata(name=UNKNOWN_NAME)
+    metadata.license_table_file = named.holds
+    apply_declared_authors(metadata, authors)
+    metadata.version_placeholder_files = tuple(
+        f"{name}:{member}" for member in metadata.version_placeholder_files
+    )
+    if isinstance(raw_pkg_info, Cap):
+        _warn_pkg_info_over_cap(name, raw_pkg_info, fallback=pyproject is not None)
+    if include_license_files:
+        apply_in_package_license_files(
+            metadata,
+            members.licence,
+            container,
+            project=sdist_path,
+            tried=tried_files(
+                members.licence_names,
+                {**members.unread, **named.unread},
+                container,
+                past=members.past,
+            ),
+        )
 
     config, member = (
         _config(members.root, pyproject, name)
         if read_config
         else (PitloomConfig(), None)
     )
+    # Archive order is the writer's; SPDX ids are minted in file order.
+    members.files.sort(key=lambda f: f.distribution_path)
     return SdistContents(metadata, members.files, config, member)
 
 
@@ -338,16 +473,16 @@ def sdist_config_source(sdist_path: Path) -> tuple[str | None, dict[str, Any]]:
     Raises:
         ValueError: as :func:`read_sdist` does for an invalid config.
     """
-    root = _scan_archive(sdist_path, root_only=True).root
+    root = scan_archive(sdist_path, root_only=True).root
     pyproject: Any = None
-    if _PYPROJECT in root:
-        raw = _member_bytes(root, _PYPROJECT, str(sdist_path))
+    if PYPROJECT in root:
+        raw = _member_bytes(root, PYPROJECT, str(sdist_path))
         pyproject = _member_config(
-            str(sdist_path), _PYPROJECT, lambda: load_toml_bytes(raw)
+            str(sdist_path), PYPROJECT, lambda: _load_pyproject(raw, str(sdist_path))
         )
     _, member = _config(root, pyproject, str(sdist_path))
     tool = pyproject.get("tool") if isinstance(pyproject, dict) else None
     table = tool.get("pitloom") if isinstance(tool, dict) else None
-    if member != _PYPROJECT or not isinstance(table, dict):
+    if member != PYPROJECT or not isinstance(table, dict):
         return member, {}
     return member, table

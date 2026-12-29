@@ -7,8 +7,8 @@
 pluggability, and the high-signal filter used at minimal detail.
 
 See also: test_annotation_provenance_core.py,
-test_annotation_provenance_annotations.py -- this module's siblings, split
-from the original test_annotation_provenance.py.
+test_annotation_provenance_annotations.py -- the siblings covering value
+parsing, encoders and the structured Annotation builders.
 """
 
 # pylint: disable=missing-function-docstring
@@ -16,22 +16,26 @@ from the original test_annotation_provenance.py.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
+from pitloom.assemble.spdx3 import _provenance_encoders
 from pitloom.assemble.spdx3 import provenance as provenance_module
 from pitloom.assemble.spdx3.provenance import (
     ProvenanceEncoder,
-    _sanitize_for_json,
     build_provenance_annotation,
     emit_provenance,
     filter_high_signal,
     resolve_encoder,
 )
+from pitloom.core.evidence import NOT_MEASURED, evidence_segment
+from pitloom.core.internal_error import InternalError
 from pitloom.core.models import _clear_doc_counters
 from pitloom.core.provenance import ProvenanceConfig
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
+from pitloom.messages import code_of
 
 from .conftest import _DOC_NAME, _DOC_UUID, _make_ci, _make_subject
 
@@ -40,15 +44,30 @@ from .conftest import _DOC_NAME, _DOC_UUID, _make_ci, _make_subject
 # ---------------------------------------------------------------------------
 
 
-def test_emit_provenance_unknown_format_raises() -> None:
-    """An unrecognized provenance_format must fail loudly, not silently drop
-    the provenance (neither branch in emit_provenance would otherwise fire)."""
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("format", "bogus-value"), ("detail", "verbose")],
+    ids=["format", "detail"],
+)
+def test_a_bad_setting_fails_when_built_and_emit_refuses_one_slipped_by(
+    field: str, value: str
+) -> None:
+    """``ProvenanceConfig`` refuses an unknown format or detail when built
+    (``option-invalid``), not when provenance is first written; one set past
+    that check (``object.__setattr__`` on the frozen dataclass) is a
+    programming error to ``emit_provenance``, which applies nothing."""
+    settings: dict[str, Any] = {field: value}
+    with pytest.raises(ValueError, match=value) as caught:
+        ProvenanceConfig(**settings)
+    assert code_of(caught.value) == "option-invalid"
+
     _clear_doc_counters(_DOC_UUID)
     exporter = Spdx3JsonExporter()
     ci = _make_ci()
     pkg = _make_subject(exporter, ci)
-
-    with pytest.raises(ValueError, match="bogus-value"):
+    config = ProvenanceConfig()
+    object.__setattr__(config, field, value)
+    with pytest.raises(InternalError, match=value):
         emit_provenance(
             subject=pkg,
             provenance={"name": "Source: pyproject.toml | Field: project.name"},
@@ -56,31 +75,9 @@ def test_emit_provenance_unknown_format_raises() -> None:
             doc_name=_DOC_NAME,
             doc_uuid=_DOC_UUID,
             exporter=exporter,
-            provenance_config=ProvenanceConfig(format="bogus-value"),
+            provenance_config=config,
         )
     # Nothing partially applied.
-    assert pkg.comment is None
-    assert not any(isinstance(o, spdx3.Annotation) for o in exporter.object_set.objects)
-
-
-def test_emit_provenance_unknown_detail_raises() -> None:
-    """An unrecognized provenance_detail must fail loudly, not silently behave
-    as 'full'."""
-    _clear_doc_counters(_DOC_UUID)
-    exporter = Spdx3JsonExporter()
-    ci = _make_ci()
-    pkg = _make_subject(exporter, ci)
-
-    with pytest.raises(ValueError, match="verbose"):
-        emit_provenance(
-            subject=pkg,
-            provenance={"name": "Source: pyproject.toml | Field: project.name"},
-            creation_info=ci,
-            doc_name=_DOC_NAME,
-            doc_uuid=_DOC_UUID,
-            exporter=exporter,
-            provenance_config=ProvenanceConfig(detail="verbose"),
-        )
     assert pkg.comment is None
     assert not any(isinstance(o, spdx3.Annotation) for o in exporter.object_set.objects)
 
@@ -206,7 +203,8 @@ def test_emit_provenance_appends_to_existing_comment() -> None:
 # ---------------------------------------------------------------------------
 # Pluggability: swapping the encoder changes contentType/statement without
 # touching Annotation wiring (acceptance criterion, see
-# working-docs/implementation/annotation-provenance.md Section 9).
+# working-docs/implementation/provenance/annotation-provenance-acceptance.md
+# Section 9).
 # ---------------------------------------------------------------------------
 
 
@@ -217,7 +215,8 @@ def test_swapping_encoder_changes_output_without_changing_wiring() -> None:
         schema_id = "future-schema/1"
         content_type = "application/ld+json"
 
-        def encode(self, provenance: dict[str, str]) -> str:
+        def encode(self, provenance: dict[str, str], outcomes: object = ()) -> str:
+            del outcomes
             return json.dumps({"@context": "future", "data": provenance})
 
     _clear_doc_counters(_DOC_UUID)
@@ -278,20 +277,66 @@ def test_filter_high_signal_drops_transparent_manifest_reads() -> None:
 def test_filter_high_signal_keeps_inferred_and_detected() -> None:
     prov = {
         "name": "Source: pyproject.toml | Field: project.name",
-        "copyright_text": "Source: Pitloom generator | Method: inferred_from_authors",
+        "copyright_text": "Source: LICENSE | Method: copyright_notice_lines",
         "license": "Source: LICENSE | Method: licenseid_detection",
     }
     kept = filter_high_signal(prov)
     assert set(kept) == {"copyright_text", "license"}
 
 
+def test_filter_high_signal_drops_a_read_of_several_manifests() -> None:
+    joint = "Source: setup.py, setup.cfg | Field: setup(url=...), metadata.url"
+    prov = {"urls": joint, "authors": "Source: setup.py, LICENSE | Field: x"}
+    assert filter_high_signal(prov) == {"authors": prov["authors"]}
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "Normalized-From: mit",
+        "Deprecated-License-Id: GPL-2.0 (GPL-2.0-only or GPL-2.0-or-later)",
+    ],
+)
+def test_filter_high_signal_keeps_a_licence_note_on_a_manifest_read(note: str) -> None:
+    """The raw value and the deprecated-id note are evidence even when the
+    source is a transparent manifest read."""
+    prov = {"license": f"Source: pyproject.toml | Field: project.license | {note}"}
+    assert filter_high_signal(prov) == prov
+
+
+def test_filter_high_signal_keeps_evidence_on_a_transparent_source() -> None:
+    """An ``Evidence:`` segment is kept even from a transparent source; the
+    same entry without it is dropped."""
+    base = "Source: setup.cfg | Field: metadata.name"
+    negative = f"{base} | {evidence_segment(NOT_MEASURED, 'over-dataset-hash-size')}"
+    assert filter_high_signal({"name": base}) == {}
+    assert filter_high_signal({"name": negative}) == {"name": negative}
+
+
 def test_filter_high_signal_keeps_nonmanifest_sources() -> None:
     prov = {
         "declared_constraint": "requests>=2.28.0",
-        "architecture": "Source: model.safetensors | Field: __metadata__",
+        "architecture": "Source: model.safetensors | Field: __metadata__.architecture",
         "package": "Source: pipdeptree (deployed environment)",
         "note": "Phantom dependency bundled in distribution artifact",
     }
+    assert filter_high_signal(prov) == prov
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "Source: wheel metadata | Field: Classifier",  # wheel, sdist, installed
+        "Source: setup.cfg | Field: metadata.classifiers",
+        "Source: setup.py | Field: setup(classifiers=...)",
+        "Source: pyproject.toml | Field: project.classifiers",
+        "Source: hatchling build backend | Field: project.classifiers",
+    ],
+)
+def test_filter_high_signal_keeps_a_licence_from_classifiers(source: str) -> None:
+    """A licence read from the classifiers, not the licence field, is a
+    cascade choice worth recording even from a transparent manifest."""
+    prov = {"license": source}
     assert filter_high_signal(prov) == prov
 
 
@@ -315,9 +360,7 @@ def test_emit_provenance_minimal_filters_trivial_fields() -> None:
         subject=pkg,
         provenance={
             "name": "Source: pyproject.toml | Field: project.name",
-            "copyright_text": (
-                "Source: Pitloom generator | Method: inferred_from_authors"
-            ),
+            "copyright_text": "Source: LICENSE | Method: copyright_notice_lines",
         },
         creation_info=ci,
         doc_name=_DOC_NAME,
@@ -331,7 +374,7 @@ def test_emit_provenance_minimal_filters_trivial_fields() -> None:
     assert len(annotations) == 1
     assert annotations[0].statement is not None
     statement = json.loads(annotations[0].statement)
-    assert set(statement["fields"]) == {"copyright_text"}
+    assert set(statement["legacy"]) == {"copyright_text"}
 
 
 def test_emit_provenance_minimal_all_trivial_emits_nothing() -> None:
@@ -376,13 +419,7 @@ def test_emit_provenance_full_keeps_all_fields() -> None:
     ]
     assert annotations[0].statement is not None
     statement = json.loads(annotations[0].statement)
-    assert set(statement["fields"]) == {"name", "version"}
-
-
-def test_sanitize_for_json_passes_through_plain_float() -> None:
-    """A finite, non-NaN/non-Infinity float is returned unchanged -- only
-    the NaN/Infinity special cases get rewritten to strings."""
-    assert _sanitize_for_json(3.14) == 3.14
+    assert set(statement["legacy"]) == {"name", "version"}
 
 
 def test_emit_provenance_skips_comment_assignment_when_comment_builder_empty(
@@ -392,11 +429,11 @@ def test_emit_provenance_skips_comment_assignment_when_comment_builder_empty(
     return a falsy value for the non-empty *provenance* that reaches it
     (callers already return early on an empty dict), ``emit_provenance``
     still checks before assigning ``subject.comment`` rather than
-    assuming truthiness. Monkeypatch the comment builder in
-    ``emit_provenance``'s own module namespace to return ``None`` and
+    assuming truthiness. Monkeypatch the comment builder in the namespace
+    of the module that writes the comment for it to return ``None`` and
     confirm ``subject.comment`` is left untouched."""
     monkeypatch.setattr(
-        provenance_module, "build_provenance_comment", lambda _provenance: None
+        _provenance_encoders, "build_provenance_comment", lambda *_args: None
     )
     _clear_doc_counters(_DOC_UUID)
     exporter = Spdx3JsonExporter()

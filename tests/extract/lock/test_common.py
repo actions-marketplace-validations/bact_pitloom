@@ -3,33 +3,28 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for :mod:`pitloom.extract.lock._common` -- the helpers shared
+"""Tests for :mod:`pitloom.extract.lock.common` -- the helpers shared
 across every lock/pin extractor (:mod:`pitloom.extract.lock.poetry`,
 :mod:`pitloom.extract.lock.pylock`, :mod:`pitloom.extract.lock.uv`,
 :mod:`pitloom.extract.lock.pdm`)."""
 
 import logging
-import tempfile
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from packaging.specifiers import SpecifierSet
 
-import pitloom.extract.lock._common as lock_common
-from pitloom.extract.lock._common import (
+from pitloom.extract.lock.common import (
     canonical_name_and_pinned_version,
     default_group_included,
     find_first_present_key,
-    group_pin_triples_by_canonical_name,
-    group_versions_by_canonical_name,
+    group_by_canonical_name,
     has_required_top_level_table,
-    index_packages_by_name,
+    is_format_version_number,
     is_same_version,
+    is_usable_name,
     is_usable_version,
-    load_lock_json,
-    load_lock_toml,
-    normalize_distribution_name,
-    normalize_distribution_version,
     parse_exact_pin_requirement,
     resolve_pinned_dependencies,
     shape_validated_package,
@@ -41,170 +36,7 @@ from pitloom.extract.lock._common import (
     warn_non_registry_source,
     warn_top_level_key_wrong_type,
 )
-
-
-def test_load_lock_toml_missing_file_returns_none() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        assert load_lock_toml(Path(tmp) / "does-not-exist.lock") is None
-
-
-def test_load_lock_toml_malformed_returns_none_and_warns(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        lock_path = Path(tmp) / "some.lock"
-        lock_path.write_text("this is not [ valid toml", encoding="utf-8")
-
-        with caplog.at_level(logging.WARNING):
-            result = load_lock_toml(lock_path)
-
-        assert result is None
-        assert "Failed to parse" in caplog.text
-
-
-def test_load_lock_toml_valid_file_returns_data() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        lock_path = Path(tmp) / "some.lock"
-        lock_path.write_text('key = "value"\n', encoding="utf-8")
-
-        assert load_lock_toml(lock_path) == {"key": "value"}
-
-
-def test_load_lock_toml_invalid_utf8_returns_none_and_warns(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Regression: tomllib/tomli's decode step raises a bare
-    ``UnicodeDecodeError`` (not its own ``TOMLDecodeError``) for invalid
-    UTF-8 bytes -- must still degrade to ``None`` with a ``WARNING:``,
-    not propagate out and abort the whole cascade."""
-    with tempfile.TemporaryDirectory() as tmp:
-        lock_path = Path(tmp) / "some.lock"
-        lock_path.write_bytes(b'name = "\xff\xfebad"\n')
-
-        with caplog.at_level(logging.WARNING):
-            result = load_lock_toml(lock_path)
-
-        assert result is None
-        assert "Failed to parse" in caplog.text
-
-
-def test_load_lock_toml_second_read_of_same_file_is_cached() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        lock_path = Path(tmp) / "some.lock"
-        lock_path.write_text('key = "value"\n', encoding="utf-8")
-
-        first = load_lock_toml(lock_path)
-        second = load_lock_toml(lock_path)
-
-        assert first == {"key": "value"}
-        assert second is first  # the cached dict, not a freshly-parsed one
-
-
-def test_load_lock_toml_no_cache_key_skips_caching(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Regression: when the file's identity can't be determined (e.g. a
-    stat() race), the parse must still succeed and simply not be cached,
-    not raise or return a stale value."""
-    monkeypatch.setattr(lock_common, "_lock_file_cache_key", lambda _path: None)
-    cache_size_before = len(lock_common._LOCK_FILE_CACHE)
-    with tempfile.TemporaryDirectory() as tmp:
-        lock_path = Path(tmp) / "some.lock"
-        lock_path.write_text('key = "value"\n', encoding="utf-8")
-
-        assert load_lock_toml(lock_path) == {"key": "value"}
-        assert len(lock_common._LOCK_FILE_CACHE) == cache_size_before
-
-
-def test_load_lock_json_second_read_of_same_file_is_cached() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        lock_path = Path(tmp) / "some.json"
-        lock_path.write_text('{"key": "value"}', encoding="utf-8")
-
-        first = load_lock_json(lock_path)
-        second = load_lock_json(lock_path)
-
-        assert first == {"key": "value"}
-        assert second is first
-
-
-def test_load_lock_json_no_cache_key_skips_caching(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(lock_common, "_lock_file_cache_key", lambda _path: None)
-    cache_size_before = len(lock_common._LOCK_FILE_CACHE)
-    with tempfile.TemporaryDirectory() as tmp:
-        lock_path = Path(tmp) / "some.json"
-        lock_path.write_text('{"key": "value"}', encoding="utf-8")
-
-        assert load_lock_json(lock_path) == {"key": "value"}
-        assert len(lock_common._LOCK_FILE_CACHE) == cache_size_before
-
-
-def test_load_lock_json_invalid_utf8_returns_none_and_warns(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Regression: reading invalid UTF-8 bytes in text mode raises a
-    bare ``UnicodeDecodeError`` (not ``json.JSONDecodeError``) -- must
-    still degrade to ``None`` with a ``WARNING:``, not propagate out and
-    abort the whole cascade."""
-    with tempfile.TemporaryDirectory() as tmp:
-        lock_path = Path(tmp) / "some.json"
-        lock_path.write_bytes(b'{"name": "\xff\xfebad"}')
-
-        with caplog.at_level(logging.WARNING):
-            result = load_lock_json(lock_path)
-
-        assert result is None
-        assert "Failed to parse" in caplog.text
-
-
-def test_index_packages_by_name_groups_by_name_preserving_order() -> None:
-    packages = [
-        {"name": "a", "version": "1.0.0"},
-        {"name": "b", "version": "2.0.0"},
-        {"name": "a", "version": "1.0.1", "extras": ["x"]},
-    ]
-
-    result = index_packages_by_name(packages)
-
-    assert list(result.keys()) == ["a", "b"]
-    assert result["a"] == [
-        {"name": "a", "version": "1.0.0"},
-        {"name": "a", "version": "1.0.1", "extras": ["x"]},
-    ]
-    assert result["b"] == [{"name": "b", "version": "2.0.0"}]
-
-
-def test_index_packages_by_name_ignores_non_dict_entries() -> None:
-    packages: list[object] = ["not-a-dict", ["still", "not", "a", "dict"]]
-
-    assert not index_packages_by_name(packages)
-
-
-def test_index_packages_by_name_ignores_entries_with_missing_or_bad_name() -> None:
-    packages: list[object] = [
-        {"version": "1.0.0"},  # missing name
-        {"name": None, "version": "1.0.0"},  # non-string name
-        {"name": "", "version": "1.0.0"},  # empty name
-    ]
-
-    assert not index_packages_by_name(packages)
-
-
-def test_index_packages_by_name_empty_list_returns_empty_dict() -> None:
-    assert not index_packages_by_name([])
-
-
-def test_normalize_distribution_name() -> None:
-    assert normalize_distribution_name("foo.bar_baz-qux") == "foo_bar_baz_qux"
-    assert normalize_distribution_name("Flask") == "flask"
-    assert normalize_distribution_name("zope.interface") == "zope_interface"
-
-
-def test_normalize_distribution_version() -> None:
-    assert normalize_distribution_version("1.0.0") == "1.0.0"
-    assert normalize_distribution_version("2.0.0+cpu") == "2.0.0_cpu"
+from tests._code_records import coded, has_parts
 
 
 def test_parse_exact_pin_requirement() -> None:
@@ -244,6 +76,34 @@ def test_resolve_pinned_dependencies_pep440_equivalence_collapsed() -> None:
     assert resolve_pinned_dependencies(pairs, "test.lock") == ["foo==1.0"]
 
 
+def test_resolve_pinned_dependencies_arbitrary_equality_compares_strings() -> None:
+    """Two ``===`` pins agree only on the exact string (``===1.0`` is not
+    ``===1.0.0``); an ``==`` pin is still compared as PEP 440."""
+    arbitrary = [("foo", "===", "1.0"), ("foo", "===", "1.0.0"), ("bar", "==", "1.0")]
+    assert resolve_pinned_dependencies(arbitrary, "test.lock") == ["bar==1.0"]
+    same = [("foo", "===", "1.0"), ("foo", "===", "1.0")]
+    assert resolve_pinned_dependencies(same, "test.lock") == ["foo===1.0"]
+    # ``===`` on either side compares strings, whatever the order.
+    mixed = [("foo", "===", "1.0"), ("foo", "==", "1.0.0")]
+    assert resolve_pinned_dependencies(mixed, "test.lock") == []
+    assert resolve_pinned_dependencies(mixed[::-1], "test.lock") == []
+    assert resolve_pinned_dependencies(
+        [("foo", "===", "1.0"), ("foo", "==", "1.0")], "test.lock"
+    ) == ["foo===1.0"]
+
+
+@pytest.mark.parametrize("on_conflict", ["skip", "abort"])
+def test_resolve_pinned_dependencies_conflict_shows_versions_escaped(
+    caplog: pytest.LogCaptureFixture, on_conflict: Literal["skip", "abort"]
+) -> None:
+    pins = [("a", "===", "x\x1b[31m"), ("A", "===", "y\nWARNING: forged")]
+    with caplog.at_level(logging.WARNING):
+        resolve_pinned_dependencies(pins, "test.lock", on_conflict=on_conflict)
+    (message,) = caplog.messages
+    assert "WARNING: forged" in message
+    assert message.isprintable()
+
+
 def test_resolve_pinned_dependencies_skip_policy(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -251,9 +111,9 @@ def test_resolve_pinned_dependencies_skip_policy(
     with caplog.at_level(logging.WARNING):
         deps = resolve_pinned_dependencies(pairs, "test.lock", on_conflict="skip")
     assert deps == ["bar==3.0"]
-    assert (
-        "Skipping test.lock entry 'foo': pinned to conflicting versions" in caplog.text
-    )
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-conflict"
+    assert has_parts(text, "FILE=test.lock", "PACKAGE=foo", "skipped", "'1.0'", "'2.0'")
 
 
 def test_resolve_pinned_dependencies_abort_policy(
@@ -264,12 +124,11 @@ def test_resolve_pinned_dependencies_abort_policy(
     with caplog.at_level(logging.WARNING):
         deps = resolve_pinned_dependencies(triples, lock_file, on_conflict="abort")
     assert deps is None
-    # str(lock_file), not a hardcoded POSIX literal: the warning logs the
-    # Path object's native str() form, which renders with "\" on Windows.
-    assert (
-        f"{lock_file}: 'foo' pinned to conflicting versions (1.0, 2.0)"
-        " -- ignoring requirements.txt" in caplog.text
-    )
+    # The file's name only, never its directory.
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-conflict"
+    assert has_parts(text, "FILE=requirements.txt", "PACKAGE=foo", "no pins read")
+    assert str(lock_file.parent) not in text
 
 
 def test_version_key_parses_pep440_versions_as_equal() -> None:
@@ -285,53 +144,22 @@ def test_version_key_falls_back_to_raw_string_for_non_pep440() -> None:
     assert version_key("2021.01.01-legacy") != version_key("2021.01.02-legacy")
 
 
-def test_group_versions_by_canonical_name_groups_case_and_separator_variants() -> None:
+def test_group_by_canonical_name_folds_case_and_separator_runs() -> None:
     """PEP 503 canonicalization folds case AND ``-``/``_``/``.`` runs --
-    both must land in the same group, not just a case-insensitive match."""
-    pairs = [
-        ("Flask", "2.0"),
-        ("flask", "2.0"),
-        ("python_dateutil", "2.9.0"),
-        ("python-dateutil", "2.9.0"),
-        ("idna", "3.7"),
-    ]
-
-    result = group_versions_by_canonical_name(pairs)
-
-    assert list(result.keys()) == ["flask", "python-dateutil", "idna"]
-    assert result["flask"] == [("Flask", "2.0"), ("flask", "2.0")]
-    assert result["python-dateutil"] == [
-        ("python_dateutil", "2.9.0"),
-        ("python-dateutil", "2.9.0"),
-    ]
-    assert result["idna"] == [("idna", "3.7")]
-
-
-def test_group_versions_by_canonical_name_empty_input_returns_empty_dict() -> None:
-    assert not group_versions_by_canonical_name([])
-
-
-def test_group_pin_triples_by_canonical_name_groups_case_and_separator_variants() -> (
-    None
-):
-    """The ``(name, operator, version)`` sibling of
-    ``group_versions_by_canonical_name`` must canonicalize the same way,
-    and preserve each triple's operator (``==``/``===``) through grouping."""
+    both must land in the same group, preserving each tuple through grouping."""
     triples = [
         ("Flask", "==", "2.0"),
         ("flask", "===", "2.0-legacy"),
-        ("idna", "==", "3.7"),
+        ("python_dateutil", "==", "2.9.0"),
+        ("python-dateutil", "==", "2.9.0"),
     ]
 
-    result = group_pin_triples_by_canonical_name(triples)
+    result = group_by_canonical_name(triples)
 
-    assert list(result.keys()) == ["flask", "idna"]
-    assert result["flask"] == [("Flask", "==", "2.0"), ("flask", "===", "2.0-legacy")]
-    assert result["idna"] == [("idna", "==", "3.7")]
-
-
-def test_group_pin_triples_by_canonical_name_empty_input_returns_empty_dict() -> None:
-    assert not group_pin_triples_by_canonical_name([])
+    assert list(result) == ["flask", "python-dateutil"]
+    assert result["flask"] == triples[:2]
+    assert result["python-dateutil"] == triples[2:]
+    assert not group_by_canonical_name([])
 
 
 def test_find_first_present_key_returns_first_match_in_key_order() -> None:
@@ -361,7 +189,8 @@ def test_is_usable_version_accepts_valid_pep440_versions(version: str) -> None:
 
 @pytest.mark.parametrize(
     "version",
-    [None, 1, 2.0, [], {}, "", "*", "not a version", "  ", "2.31.*", "latest"],
+    [None, 1, 2.0, [], {}, "", "*", "not a version", "  ", "2.31.*", "latest"]
+    + [" 1.0\n", "1.0 ", "\t2.0"],
 )
 def test_is_usable_version_rejects_non_pep440_values(version: object) -> None:
     """A value that's the wrong type, empty, or a syntactically-string
@@ -370,6 +199,49 @@ def test_is_usable_version_rejects_non_pep440_values(version: object) -> None:
     produce an invalid ``name==<garbage>`` dependency/PURL instead of
     being warned and skipped."""
     assert not is_usable_version(version)
+
+
+@pytest.mark.parametrize(
+    ("name", "usable"),
+    [
+        ("requests", True),
+        ("a", True),
+        ("Foo_bar.baz-1", True),
+        ("bar baz\x1b[31m", False),
+        ("a; python_version<'3'", False),
+        ("b\nWARNING: x", False),
+        ("foo\n", False),
+        ("a @ http://evil/x", False),
+        (" foo", False),
+        ("-foo", False),
+        ("foo-", False),
+        ("foo[extra]", False),
+        ("", False),
+        (None, False),
+        (5, False),
+    ],
+)
+def test_is_usable_name_is_a_pep_508_name(name: object, usable: bool) -> None:
+    assert is_usable_name(name) is usable
+
+
+def test_is_format_version_number_excludes_booleans() -> None:
+    assert [is_format_version_number(v) for v in (1, True, "1", None)] == [
+        True,
+        False,
+        False,
+        False,
+    ]
+
+
+def test_has_required_top_level_table_rejects_a_boolean_for_an_int() -> None:
+    """``True`` is an ``int`` to ``isinstance``, never a format version."""
+    assert not has_required_top_level_table(
+        {"_meta": {"pipfile-spec": True}}, "_meta", "pipfile-spec", int
+    )
+    assert has_required_top_level_table(
+        {"_meta": {"pipfile-spec": 6}}, "_meta", "pipfile-spec", int
+    )
 
 
 def test_has_required_top_level_table_valid_type_returns_true() -> None:
@@ -395,10 +267,8 @@ def test_has_required_top_level_table_missing_key_returns_false() -> None:
 
 
 def test_has_required_top_level_table_wrong_value_type_returns_false() -> None:
-    """Regression: a present key with the wrong-shaped value (e.g. an
-    int where the format's own identifying field is always a string)
-    must be rejected exactly like the key being absent -- not treated
-    as a looser pass than outright absence."""
+    """A present key with a wrong-shaped value (e.g. an int where the format's
+    identifying field is a string) is rejected like an absent key."""
     assert not has_required_top_level_table(
         {"metadata": {"lock-version": 2}}, "metadata", "lock-version", str
     )
@@ -426,7 +296,26 @@ def test_shape_validated_package_missing_name_returns_none_and_warns(
         result = shape_validated_package({"version": "1.0.0"}, "poetry.lock")
 
     assert result is None
-    assert "missing or non-string 'name'" in caplog.text
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-malformed"
+    assert has_parts(text, "FILE=poetry.lock", "an entry of package has no name")
+
+
+@pytest.mark.parametrize(
+    "name", ["bar baz\x1b[31m", "a; python_version<'3'", "b\nWARNING: x"]
+)
+def test_shape_validated_package_invalid_name_is_one_escaped_warning(
+    caplog: pytest.LogCaptureFixture, name: str
+) -> None:
+    """A name that is no PEP 508 name is skipped, shown escaped on one line."""
+    with caplog.at_level(logging.WARNING):
+        result = shape_validated_package({"name": name, "version": "1.0"}, "x.lock")
+
+    assert result is None
+    [(code, message)] = coded(caplog)
+    assert code == "lock-entry-malformed"
+    assert has_parts(message, "FILE=x.lock", "not a valid package name")
+    assert message.isprintable()  # no raw ESC or newline
 
 
 def test_shape_validated_package_missing_version_returns_none_and_warns(
@@ -436,25 +325,21 @@ def test_shape_validated_package_missing_version_returns_none_and_warns(
         result = shape_validated_package({"name": "requests"}, "poetry.lock")
 
     assert result is None
-    assert "missing or non-string 'version'" in caplog.text
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-malformed"
+    assert has_parts(text, "FILE=poetry.lock", "PACKAGE=requests", "version")
 
 
 def test_default_group_included_defaults_when_groups_absent() -> None:
-    assert default_group_included(
-        {"name": "requests"}, "poetry.lock", "main", "requests"
-    )
+    assert default_group_included({"name": "requests"}, "poetry.lock", "main")
 
 
 def test_default_group_included_true_when_present_in_list() -> None:
-    assert default_group_included(
-        {"groups": ["main", "dev"]}, "poetry.lock", "main", "requests"
-    )
+    assert default_group_included({"groups": ["main", "dev"]}, "poetry.lock", "main")
 
 
 def test_default_group_included_false_when_absent_from_list() -> None:
-    assert not default_group_included(
-        {"groups": ["dev"]}, "poetry.lock", "main", "requests"
-    )
+    assert not default_group_included({"groups": ["dev"]}, "poetry.lock", "main")
 
 
 def test_default_group_included_not_a_list_returns_none_and_warns(
@@ -462,11 +347,13 @@ def test_default_group_included_not_a_list_returns_none_and_warns(
 ) -> None:
     with caplog.at_level(logging.WARNING):
         result = default_group_included(
-            {"groups": "main"}, "poetry.lock", "main", "requests"
+            {"name": "requests", "groups": "main"}, "poetry.lock", "main"
         )
 
     assert result is None
-    assert "'groups' is str, expected a list" in caplog.text
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-malformed"
+    assert has_parts(text, "FILE=poetry.lock", "PACKAGE=requests", "groups is str")
 
 
 @pytest.mark.parametrize("operator", ["==", "==="])
@@ -538,9 +425,9 @@ def test_warn_non_registry_source_logs_expected_message(
     with caplog.at_level(logging.WARNING):
         warn_non_registry_source("uv.lock", "requests", "git")
 
-    assert "uv.lock" in caplog.text
-    assert "'requests'" in caplog.text
-    assert "git-sourced" in caplog.text
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-unsupported"
+    assert has_parts(text, "FILE=uv.lock", "PACKAGE=requests", "source is 'git'")
 
 
 def test_warn_top_level_key_wrong_type_logs_expected_message(
@@ -548,10 +435,12 @@ def test_warn_top_level_key_wrong_type_logs_expected_message(
 ) -> None:
     with caplog.at_level(logging.WARNING):
         warn_top_level_key_wrong_type(
-            Path("Pipfile.lock"), "default", "not-a-table", "a table", "Pipfile.lock"
+            Path("Pipfile.lock"), "default", "not-a-table", "table"
         )
 
-    assert "top-level 'default' key is str, expected a table" in caplog.text
+    [(code, text)] = coded(caplog)
+    assert code == "lock-file-malformed"
+    assert has_parts(text, "FILE=Pipfile.lock", "top-level default is str")
 
 
 def test_warn_missing_version_logs_expected_message(
@@ -560,23 +449,28 @@ def test_warn_missing_version_logs_expected_message(
     with caplog.at_level(logging.WARNING):
         warn_missing_version("poetry.lock", "requests")
 
-    assert "missing or non-string 'version'" in caplog.text
-    assert "'requests'" in caplog.text
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-malformed"
+    assert has_parts(text, "FILE=poetry.lock", "PACKAGE=requests", "version")
 
 
 def test_warn_malformed_entry_not_table_logs_expected_message(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.WARNING):
-        warn_malformed_entry_not_table("uv.lock", "[[package]]", "not-a-table")
+        warn_malformed_entry_not_table("uv.lock", "package", "not-a-table")
 
-    assert "expected a table, got str" in caplog.text
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-malformed"
+    assert has_parts(text, "FILE=uv.lock", "package is str", "expected a table")
 
 
 def test_warn_missing_name_logs_expected_message(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.WARNING):
-        warn_missing_name("Skipping malformed poetry.lock entry", None)
+        warn_missing_name("poetry.lock", "package", None)
 
-    assert "missing or non-string 'name'" in caplog.text
+    [(code, text)] = coded(caplog)
+    assert code == "lock-entry-malformed"
+    assert has_parts(text, "FILE=poetry.lock", "an entry of package has no name")

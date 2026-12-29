@@ -3,8 +3,9 @@
 
 [build-system]
 # Pitloom is listed as a build requirement so that the Hatchling build
-# back-end can load Pitloom's hatch hook at build time.
-requires = ["hatchling>=1.29.0", "pitloom"]
+# back-end can load Pitloom's hatch hook at build time. 0.22.0 is the first
+# release that reads the committed loom-id-registry.json (format version 4).
+requires = ["hatchling>=1.29.0", "pitloom>=0.22.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -53,14 +54,15 @@ packages = ["src/sentimentdemo"]
 #   1. Extracts project metadata from this pyproject.toml (PEP 621
 #      ``[project]`` table, dynamic version from ``__about__.py``).
 #   2. Merges in every SBOM fragment listed in ``fragments`` below.
-#   3. Writes a single composite ``sentimentdemo.spdx3.json`` into the
-#      wheel under ``.dist-info/sboms/`` (PEP 770).
+#   3. Writes a single composite ``sentimentdemo-<version>.spdx3.json``
+#      into the wheel under ``.dist-info/sboms/`` (PEP 770).
 # ---------------------------------------------------------------------------
 [tool.hatch.build.hooks.pitloom]
 enabled = true
 
 [tool.pitloom]
 pretty = true
+id-registry = "loom-id-registry.json"
 
 [tool.pitloom.fragment]
 files = [

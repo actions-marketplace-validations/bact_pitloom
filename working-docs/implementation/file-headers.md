@@ -1,6 +1,6 @@
 ---
 Created: 2026-08-12
-Last-Modified: 2026-09-21
+Last-Modified: 2026-12-24
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -61,7 +61,7 @@ author, full stop.
 | Extracted field | SPDX 3 destination |
 | :--- | :--- |
 | `copyright_text` | `software_File.software_copyrightText` (native -- shared with `Package` via `software_SoftwareArtifact`) |
-| `spdx_license_identifier` | `hasDeclaredLicense` Relationship + `simplelicensing_SimpleLicensingText` element (native; never `hasConcludedLicense` -- see below) |
+| `spdx_license_identifier` | `hasDeclaredLicense` Relationship + a `simplelicensing_LicenseExpression` (valid SPDX id) or `simplelicensing_SimpleLicensingText` element, or the `NoAssertionLicense`/`NoneLicense` individual for `NOASSERTION`/`NONE` (native; never `hasConcludedLicense` -- see below) |
 | `file_type` | `software_File.software_primaryPurpose`, when the raw tag maps cleanly to `SoftwarePurpose`; `File.summary` for the raw tag value whenever it doesn't map |
 | `content_type` (new, not from the header -- see below) | `software_File.contentType` -- a real IANA media type, detected independently of whatever `SPDX-FileType:` said |
 | `file_contributors` | `File.summary` -- no dedicated native slot exists, but `summary` (on the base `Element` class) is a legitimate free-text home, not an Annotation workaround |
@@ -123,7 +123,7 @@ extract-file-header = true   # tag/copyright/license/contributor/file_type extra
 
 [tool.pitloom.content-type]
 enabled = false               # magika/extension-guess contentType detection
-method = "auto"                # "auto" | "magika" | "extension"
+detector = "auto"                # "auto" | "magika" | "extension"
 ```
 
 - **`extract-file-header` defaults on.** Header-tag parsing is pure
@@ -147,9 +147,9 @@ method = "auto"                # "auto" | "magika" | "extension"
   skips `magika` entirely, resolving purely from the filename.
 
 `magika` is an optional dependency, extras-gated:
-`pip install pitloom[content-type]`. Unavailable with `method = "auto"`
+`pip install pitloom[content-type]`. Unavailable with `detector = "auto"`
 (the default) means silent fallback to the extension guess, never an
-error; unavailable with `method = "magika"` is a hard `RuntimeError`.
+error; unavailable with `detector = "magika"` is a hard `RuntimeError`.
 
 ### Content-type overrides
 
@@ -185,18 +185,19 @@ exclusion-set semantics. First match wins, in declaration order.
 
 **Overrides are a per-file refinement *within* the `[tool.pitloom.content-type]
 enabled` gate, not a bypass of it.** When `enabled` is off, overrides
-never fire -- no file gets a `contentType` at all, identical to today's
-behaviour whether or not any are configured. When it's on, each file is
+never fire -- no file gets a `contentType`, whether or not any are
+configured, except an AI model's own file (its registered type:
+[content-type-of-a-model-file.md](content-type-of-a-model-file.md)). When it's on, each file is
 checked against the table first: a match sets `contentType` directly and
 detection never runs for that file; a non-match still goes through the
 normal detection path exactly as before. So overrides only ever save
 cost/add determinism for the specific patterns configured -- they never
 change whether the feature runs at all.
 
-Role is `sbomAuthorSupplied`, not `detected` -- the config author is
-asserting the value directly, Pitloom isn't deriving anything for a
-match. Provenance: `Source: <file> | Role: sbomAuthorSupplied` (no
-`Tool:` segment -- there's no detector to attribute).
+The asserter is `sbom-author`, not `sbom-tool`: the config author is
+asserting the value directly, Pitloom isn't deriving anything for a match.
+Its claim names the configuration file and the table, with no `Tool`
+(there's no detector to attribute).
 
 **Config-only, deliberately.** No CLI flag (a glob -> MIME-type mapping
 isn't a good fit for a scalar flag) and no Python API parameter (a
@@ -205,50 +206,46 @@ GitHub Action input either -- the Action already inherits
 `[tool.pitloom.content-type]` from the project's `pyproject.toml`.
 
 **Known limitation:** the generated SBOM records that a file's
-`contentType` came from a config override (role `sbomAuthorSupplied`),
-but not *which* pattern matched -- an auditor can tell a config assertion
-fired, but has to check `pyproject.toml` to see which rule. Not
-currently planned to change; adding a matched-pattern field would touch
-every layer of the pipeline for a debugging convenience, not a
-correctness gap.
+`contentType` came from a config override, and which file and table hold
+it, but not *which* pattern matched: with several, an auditor has to read
+that table. Not currently planned to change.
 
 ### Surfaces
 
 | Surface | How to opt in |
 | :------ | :------------ |
-| CLI -- `loom project`/`loom generate` | `--extract-file-header`/`--no-extract-file-header`, `--content-type`/`--no-content-type`, `--content-type-method {auto,magika,extension}` (each defers to config when omitted) |
+| CLI -- `loom project`/`loom generate` | `--extract-file-header`/`--no-extract-file-header`, `--content-type`/`--no-content-type`, `--content-type-detector {auto,magika,extension}` (each defers to config when omitted) |
 | CLI -- `loom embed-wheel --project-dir` | the same three flags (each defers to config when omitted); without a project directory (no `--project-dir`, and the current directory is not a project) there are no source files to scan, so none of the three has an effect |
-| Python API -- `generate_project_sbom()`/`generate()` | `extract_file_header=True/False`, `content_type=True/False`, `content_type_method="auto"/"magika"/"extension"` keywords (`None` defers to config) |
-| Python API -- `embed_wheel_sbom(overrides=ConfigOverrides(...))` | `extract_file_header`, `content_type`, `content_type_method` fields (`None` defers to config) |
-| Python API -- `generate_wheel_sbom()`/`generate_env_sbom()` | `content_type_method` only (`None` defers to the *current directory*'s config, since neither target has a project of its own). `extract_file_header`/`content_type` have no parameter: both govern per-`ProjectFile` scanning, which neither target performs |
+| Python API -- `generate_project_sbom()`/`generate()` | `extract_file_header=True/False`, `content_type=True/False`, `content_type_detector="auto"/"magika"/"extension"` keywords (`None` defers to config) |
+| Python API -- `embed_wheel_sbom(overrides=ConfigOverrides(...))` | `extract_file_header`, `content_type`, `content_type_detector` fields (`None` defers to config) |
+| Python API -- `generate_wheel_sbom()`/`generate_env_sbom()` | `content_type_detector` only (`None` defers to the *current directory*'s config, since neither target has a project of its own). `extract_file_header`/`content_type` have no parameter: both govern per-`ProjectFile` scanning, which neither target performs |
 | Hatchling build hook | Inherits the project's `[tool.pitloom]`/`[tool.pitloom.content-type]` automatically -- no separate hook-level key |
 | GitHub Action | `extract-file-header: "true"/"false"`, `content-type: "true"/"false"`, `content-type-method: "auto"/"magika"/"extension"` inputs, mapped to the CLI flags; empty (default) defers to config |
 | Content-type overrides | Config-only (`[[tool.pitloom.content-type.override]]`) -- no CLI flag, API parameter, or Action input; see above |
 
 ## Provenance: intrinsic vs. extrinsic
 
-Everything read verbatim from a file's own header is *intrinsic* --
-role `declared`, full stop, using the established shape
-(`provenance/role-vocabulary.md`): `Source: <this file's
-own path> | Field: SPDX-FileCopyrightText` / `SPDX-License-Identifier` /
-`SPDX-FileType` / `SPDX-FileContributor` (the bare-copyright-line
-fallback uses `Field: bare Copyright line` instead).
+Each entry is a claim, as
+[file-headers-as-built.md](../design/provenance-taxonomy/wiring-step-9/file-headers-as-built.md)
+lists them (the file's licence entry keeps the older form until step 7).
+
+Everything read verbatim from a file's own header is *intrinsic*: the
+originator's statement, `declared`, at the tag that states it.
 
 `contentType`, however it was resolved, is *extrinsic* -- Pitloom's own
 procedure examining bytes or a filename, not a claim the file's header
-makes -- role `detected`, using the established shape: `Source: <this
-file's own path> | Method: magika_content_detection | Tool:
-magika==<version>` when `magika` did the detection, or `Source: <this
-file's own path> | Method: extension_guess` (no `Tool:` segment --
-stdlib, not a separately-versioned dependency) when it fell back.
+makes: asserter `sbom-tool`, `Technique: content-type` with `Tool: magika
+<version>` when `magika` did the detection, `Technique: file-extension`
+(no `Tool`: stdlib, not a separately-versioned dependency) when it fell
+back.
 
 A file can carry both a `declared` `primaryPurpose` entry and a
 `detected` `contentType` entry at once (the README.md case) -- because
 who actually assessed the content type depends on gating, the
 provenance line differs between an `extract-file-header`-only run (no
 `contentType` entry at all) and a run with
-`[tool.pitloom.content-type] enabled = true` too (a `detected`-role
-entry naming whichever tool actually resolved it).
+`[tool.pitloom.content-type] enabled = true` too (a `detected`
+claim naming whichever tool actually resolved it).
 
 `File.summary` aggregates every fact with no dedicated native slot --
 `file_contributors` (every one, every time) and any not-independently-
@@ -259,20 +256,18 @@ alphabetically within a key, e.g. `"Contributor: Alice; Contributor:
 Bob; FileType: AUDIO"`.
 
 **A file's `SPDX-License-Identifier` is never `hasConcludedLicense`.**
-`build_license_elements()` picks declared-vs-concluded via whether the
-field's source string is in `TRANSPARENT_SOURCES` -- a file's own path
-is never in that set, so calling it as-is would silently misclassify
-every file's own tag as `hasConcludedLicense`. There's exactly one
-candidate at file granularity and its role is `declared` by
-construction, so `build_file_declared_license()`
-(`assemble/spdx3/deps_license.py`) skips the classification heuristic
-entirely.
+It is the file's own statement. There's exactly one candidate at file
+granularity and its role is `declared` by construction, so
+`build_file_declared_license()` (`assemble/spdx3/deps_license.py`) builds
+`hasDeclaredLicense` directly.
 
 **Nothing is emitted when a file's header scan finds nothing.** No
 `NOASSERTION` license/copyright per file -- a project can have thousands
-of files; only files that actually said something get an entry.
-Different from the dependency-completeness `NOASSERTION` policy, which
-applies to a handful of packages, not every source file.
+of files; only files that actually said something get an entry. Different
+from the `NOASSERTION` copyright policy for dependencies, which applies to a
+handful of packages, not every source file. (No licence is never a
+`NoAssertionLicense` anywhere: see
+[license-typing.md](license-typing.md).)
 
 ## Known limitations
 

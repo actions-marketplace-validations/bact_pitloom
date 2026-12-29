@@ -37,10 +37,14 @@ from pitloom.assemble import (
     generate_project_sbom,
     generate_wheel_sbom,
 )
+from pitloom.core.ai_metadata import AiModelFormat
 from pitloom.core.build_options import BuildOptions
 from pitloom.core.config import PitloomConfig
 from pitloom.core.creation import CreationMetadata
+from pitloom.core.credential_policy import CredentialPolicy
 from pitloom.core.provenance import ProvenanceConfig
+from pitloom.core.provenance_scan_options import ProvenanceScanOptions
+from tests._model_fixtures import fixture_path
 
 from ..conftest import _make_wheel
 
@@ -53,19 +57,33 @@ _SENTINELS: dict[str, Any] = {
     "creation_metadata": CreationMetadata(creation_comment="sentinel-comment"),
     "pretty": True,
     "describe_relationship": True,
-    "registry": "sentinel-registry.json",
+    "id_registry": "sentinel-registry.json",
     "provenance": ProvenanceConfig(max_source_metadata_bytes=4321),
     "offline": True,
-    "content_type_method": "extension",
-    "update_registry": False,
+    "content_type_detector": "extension",
+    "license_variant": "or-later",
+    "read_dependency_license_files": True,
+    "update_id_registry": False,
     "max_source_metadata_bytes": 4321,
     "pitloom_config": PitloomConfig(creation_comment="sentinel-config"),
     # Project/model-only parameters.
     "enrich": True,
     "extract_file_header": False,
+    "scan_model_usage": True,
+    "trust_model_files": True,
+    "max_model_extract_bytes": 4322,
     "content_type": True,
     "use_lockfile": False,
     "build_options": BuildOptions(timeout=4321),
+    # Archive-only (wheel, sdist).
+    "project_dir": Path("sentinel-project"),
+    # A PyPI URL only (the wheel and project generators delegate one).
+    "check_url": print,
+    "max_download_bytes": 4323,
+    # Every target: the URL credentials the caller accepts.
+    "credentials": CredentialPolicy(accepted=frozenset({"sha256:" + "ab" * 8})),
+    # A project or a local model: run the Model Provenance Kit.
+    "provenance_scan": ProvenanceScanOptions(timeout=4324),
 }
 
 
@@ -79,7 +97,7 @@ def _assert_forwards_every_parameter(
 
     Asserting on one key only proves routing, not forwarding: dropping any
     single ``x=x`` line from the dispatch below still passes such a check,
-    which is how ``content_type_method`` could go missing on the very
+    which is how ``content_type_detector`` could go missing on the very
     branches this matrix exists to protect. Checking the *value* as well is
     what catches the other half -- a parameter forwarded as a hardcoded
     constant rather than the caller's choice. Reading the delegate's real
@@ -163,30 +181,49 @@ def _model_file_target(tmp_path: Path) -> str:
     return str(model)
 
 
+def _model_folder_target(tmp_path: Path) -> str:
+    """A folder with no project and one model file (read by its header)."""
+    folder = tmp_path / "models"
+    folder.mkdir()
+    fixture = fixture_path(AiModelFormat.SAFETENSORS)
+    (folder / fixture.name).write_bytes(fixture.read_bytes())
+    return str(folder)
+
+
 # (target builder, delegate attribute, the real delegate, parameters that
 # generate() deliberately does not forward). generate() never pre-supplies
-# project_metadata; generate_project_sbom() reads it from the target. The
-# first positional parameter of each delegate is the target itself.
+# project_metadata, an acquisition record or a Git state;
+# generate_project_sbom() reads the metadata from the target (a download or a
+# Git fetch sets its record itself), and
+# a model file is named in messages as given (no shown=). The first
+# positional parameter of each delegate is the target itself.
 _BRANCHES = [
     pytest.param(
         _project_target,
         "generate_project_sbom",
         generate_project_sbom,
-        {"project_target", "project_metadata"},
+        {"project_target", "project_metadata", "acquisition", "git_state"},
         id="project",
     ),
     pytest.param(
         _model_file_target,
         "generate_model_sbom",
         generate_model_sbom,
-        {"source"},
+        {"source", "shown", "git_state"},
         id="model-file",
+    ),
+    pytest.param(
+        _model_folder_target,
+        "generate_model_sbom",
+        generate_model_sbom,
+        {"source", "shown", "git_state"},
+        id="model-folder",
     ),
     pytest.param(
         lambda _tmp: "https://huggingface.co/example-org/example-model",
         "generate_model_sbom",
         generate_model_sbom,
-        {"source"},
+        {"source", "shown", "git_state"},
         id="huggingface",
     ),
 ]

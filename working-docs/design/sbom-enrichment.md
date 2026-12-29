@@ -1,6 +1,6 @@
 ---
 Created: 2026-02-22
-Last-Modified: 2026-09-01
+Last-Modified: 2026-12-20
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -24,10 +24,10 @@ Pitloom maps extracted model metadata to SPDX 3 native AI profile fields on
 | `type_of_model` | `ai_typeOfModel` |
 | `hyperparameters` | `ai_hyperparameter` (list of `DictionaryEntry`) |
 | `inputs` / `outputs` | `ai_informationAboutApplication` (JSON string) |
-| `format_version` | not yet mapped -- candidate: `comment` or custom `ExternalRef` |
-| `framework` | not yet mapped -- candidate: `ai_informationAboutApplication` or `comment` |
-| `framework_version` | not yet mapped -- candidate: `comment` or `ExternalRef` |
-| `properties` | not yet mapped (stored in `AiModelMetadata.properties`, not emitted to SPDX) |
+| `format_info.format_version` | not yet mapped -- candidate: `comment` or custom `ExternalRef` |
+| `format_info.framework` | not yet mapped -- candidate: `ai_informationAboutApplication` or `comment` |
+| `format_info.framework_version` | not yet mapped -- candidate: `comment` or `ExternalRef` |
+| `properties`, `raw_metadata` | no SPDX field; preserved verbatim in the artifact-metadata `Annotation` when `preserve-source-metadata` allows |
 | `provenance` | `comment` |
 
 `ai_AIPackage` elements are linked to the main Python package via an SPDX
@@ -43,23 +43,24 @@ types between `ai_AIPackage` and `dataset_DatasetPackage`:
 | :---- | :---- | :---- |
 | `trainedOn` | Primary dataset used to train the model | Yes |
 | `testedOn` | Dataset(s) used to evaluate the trained model | Yes |
-| `finetunedOn` | Dataset used for fine-tuning a pre-trained model | No -- `other` + comment |
-| `validatedOn` | Dataset used for validation during training | No -- `other` + comment |
-| `pretrainedOn` | Dataset used to pre-train a foundation model | No -- `other` + comment |
+| `finetunedOn` | Dataset used for fine-tuning a pre-trained model | No -- `trainedOn` + comment |
+| `validatedOn` | Dataset used for validation during training | No -- `testedOn` + comment |
+| `pretrainedOn` | Dataset used to pre-train a foundation model | No -- `trainedOn` + comment |
 
 ### Implementation
 
 - `AiModelMetadata.datasets` (`pitloom.core.ai_metadata`) is a
   `list[DatasetReference]` (`pitloom.core.dataset_metadata`) carrying each
-  dataset's role, name, URI, and license -- populated today by the
+  dataset's role, name, URI, and licence -- populated today by the
   README/model-card frontmatter enricher (`enrich/readme.py`) and the
   Hugging Face extractor (`extract/remote/huggingface.py`).
 - `add_datasets_for_model()` (`src/pitloom/assemble/spdx3/dataset.py`)
   creates the `dataset_DatasetPackage` element and emits the relationship,
   mapping each role to its native SPDX 3.0.1 `RelationshipType` where one
-  exists, falling back to `RelationshipType.other` plus an explanatory
-  comment for the three roles SPDX 3.0.1 doesn't have a term for yet
-  (`_role_to_rel()` in the same module).
+  exists, else to the nearest true type (`trainedOn` for `finetunedOn` and
+  `pretrainedOn`, `testedOn` for `validatedOn`) plus a comment naming the
+  role, and any other role to `other` plus a comment (`role_relationships()`
+  in `src/pitloom/assemble/spdx3/dataset_roles.py`).
 - Called from `pitloom.assemble.spdx3.ai` and `_document_model.py`, which
   also append `ProfileIdentifierType.dataset` to `profileConformance`
   whenever at least one dataset element is present
@@ -72,7 +73,7 @@ in machine-readable Croissant format (JSON-LD extension of `schema.org/Dataset`)
 adopted by Hugging Face, Kaggle, and OpenML.
 <https://github.com/mlcommons/croissant>
 
-To avoid SBOM bloat, only top-level identity fields (name, license, task) should
+To avoid SBOM bloat, only top-level identity fields (name, licence, task) should
 be inlined into the `dataset_DatasetPackage` element; exhaustive provenance can
 be linked via an `ExternalRef` pointing to the Croissant document URL.
 
@@ -90,9 +91,9 @@ such as OpenSSF Scorecard and package registries.
 | Source | What it provides | Network required | Default | Status |
 | :----- | :--------------- | :--------------- | :------ | :----- |
 | Repository README / model card | License, dataset references (YAML frontmatter only -- not prose; see below) | No (local file) | **Disabled** (opt-in) | **Shipped** (`enrich/readme.py`) |
-| Hugging Face Hub metadata | Architecture, tags, license, dataset links, paper references | Yes | User opt-in | Not started |
+| Hugging Face Hub metadata | Architecture, tags, licence, dataset links, paper references | Yes | User opt-in | Shipped as a model source (`loom model <hub-id>`, `extract/remote/huggingface*.py`); not an `enrich` pass |
 | OpenSSF Scorecard | Supply chain security posture of the upstream project | Yes | User opt-in | Not started |
-| Parlay package enrichment | Package ecosystem metadata (description, homepage, license) | Yes | User opt-in | Not started |
+| Parlay package enrichment | Package ecosystem metadata (description, homepage, licence) | Yes | User opt-in | Not started |
 | PyPI / conda metadata | Version history, maintainers, download stats | Yes | User opt-in | Not started |
 
 Every source defaults **off**, including the local, no-network README
@@ -159,17 +160,18 @@ right in the first place is still the correct fix, not something to
 merge past. **Always pass `loom enrich --project-dir
 <dir>` (or `enrich_model(..., project_target=<dir>)`)** when the
 fragment is meant to merge into a project-level base document -- this
-resolves the project's own identity (see `_project_doc_identity()` in
-`assemble/_model_generator.py`) so the two agree. Covered by
+resolves the project's own identity (see `project_document()` in
+`assemble/_model_enrich.py`, called by `enrich_model()`) so the two
+agree. Covered by
 `tests/core/generator/test_generator_model_fragments.py::test_enrich_model_project_target_merges_correctly_end_to_end`
 (the real regression test -- verifies attachment survives an actual
 merge, not just matching id strings) and
 `test_enrich_model_without_project_target_mismatches_project_level_id`
 (negative-space guard that omitting it really does mismatch).
 
-Similarly, a project using `--registry`/`IdRegistry` to pin a stable
-`ai_AIPackage` id needs `loom enrich --registry <file>` (or
-`enrich_model(..., registry=...)`) too, for the same reason.
+Similarly, a project using `--id-registry`/`IdRegistry` to pin a stable
+`ai_AIPackage` id needs `loom enrich --id-registry <file>` (or
+`enrich_model(..., id_registry=...)`) too, for the same reason.
 
 **Known limitation, not yet fixed:** two AI models in the same project
 that share an identical resolved identity -- no embedded `name` *and*
@@ -213,7 +215,7 @@ An AI agent (e.g. Claude Code, or another Agent-SDK-based runtime) is
 itself an enrichment source, distinct from the code-side enrichers above.
 Where a README/model-card parser is limited to pattern matching, an agent
 can read prose, reason about intent, and infer information no structured
-extractor can reach -- a plausible license from ambiguous wording, what a
+extractor can reach -- a plausible licence from ambiguous wording, what a
 dependency is actually *for*, or a `trainedOn`/`testedOn` dataset
 relationship implied by a paragraph rather than a machine-readable field.
 
@@ -230,7 +232,7 @@ for the full sequencing.
 
 | Source | What it provides | Network required | Default |
 | :----- | :--------------- | :--------------- | :------ |
-| AI agent (Skill / plugin) | Prose-derived inference: license guesses, dependency purpose, dataset relationships, anything requiring reading comprehension rather than parsing | Optional (agent-dependent; Pitloom itself needs none) | User opt-in (agent only enriches when asked, or when a skill/plugin step explicitly runs) |
+| AI agent (Skill / plugin) | Prose-derived inference: licence guesses, dependency purpose, dataset relationships, anything requiring reading comprehension rather than parsing | Optional (agent-dependent; Pitloom itself needs none) | User opt-in (agent only enriches when asked, or when a skill/plugin step explicitly runs) |
 
 ### Delivery path: fragment merge, not direct edits
 
@@ -371,8 +373,8 @@ inference (or no enrichment) for anything these would have covered.
    a `pyproject.toml` in the model file's own directory (no ancestor
    walk-up) and calls `run_enrichers()` after `read_ai_model()`, before
    `build_model()`. Project-level callers -- `generate_project_sbom()` and
-   the Hatchling build hook's `_build_document_model()`
-   (`plugins/hatch.py`) -- both call the same
+   the Hatchling build hook's `build_document_model()`
+   (`plugins/_hatch_document.py`) -- both call the same
    `run_enrichers_for_models()` (`enrich/__init__.py`), which resolves
    each discovered AI model's own directory from
    `AiModelFormatInfo.physical_path` and returns a parallel
@@ -423,7 +425,7 @@ The following namespace is reserved for that purpose:
 - `pitloom:ai:dataset:training:name` -- name or URI of the training dataset
 - `pitloom:ai:dataset:training:size` -- volume of data (e.g., `1.2TB`)
 - `pitloom:ai:dataset:training:split` -- ratio or segment used (e.g., `train`)
-- `pitloom:ai:dataset:preprocessing` -- normalization or transformation applied
+- `pitloom:ai:dataset:preprocessing` -- normalisation or transformation applied
 
 ### Metrics and evaluation
 

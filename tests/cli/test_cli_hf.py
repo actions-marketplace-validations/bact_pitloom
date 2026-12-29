@@ -11,14 +11,17 @@ behaviour.
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
 import pytest
 
 from pitloom import __main__
+from pitloom.__about__ import __version__
 from pitloom.cli.commands import model as mod_model
 from pitloom.core.creation import CreationMetadata
+from tests.kv_helpers import info_kv, sbom_output_path
 
 
 def test_hf_url_routes_to_huggingface_sbom(
@@ -46,7 +49,10 @@ def test_hf_url_routes_to_huggingface_sbom(
     )
 
     assert __main__.main() == 0
-    assert captured["model_source"] == "mistralai/Mistral-7B-v0.1"
+    # As typed, as loom generate gives it: the library reads the URL.
+    assert (
+        captured["model_source"] == "https://huggingface.co/mistralai/Mistral-7B-v0.1"
+    )
 
 
 def test_hf_model_id_routes_to_huggingface_sbom(
@@ -240,9 +246,11 @@ def test_hf_command_verbose_shows_model_id(
     )
 
     assert __main__.main() == 0
-    out = capsys.readouterr().out
-    assert "Qwen/Qwen3-235B-A22B" in out
-    assert "Pitloom version" in out
+    captured = capsys.readouterr()
+    verbose = info_kv(captured.err)
+    assert verbose["HF_MODEL"] == "Qwen/Qwen3-235B-A22B"
+    assert verbose["PITLOOM_VERSION"] == __version__
+    assert sbom_output_path(captured.out) == verbose["OUTPUT_PATH"]
 
 
 def test_hf_url_with_tree_path_resolves_correctly(
@@ -274,5 +282,45 @@ def test_hf_url_with_tree_path_resolves_correctly(
     )
 
     assert __main__.main() == 0
-    # Tree path stripped - only owner/name retained
-    assert captured["model_source"] == "mistralai/Mistral-7B-v0.1"
+    # As typed: the library strips the tree path (owner/name), and the
+    # default output is named after the model.
+    assert captured["model_source"] == (
+        "https://huggingface.co/mistralai/Mistral-7B-v0.1/tree/main"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("https://hf.co/org/mdl", "https://hf.co/org/mdl"),
+        ("http://www.huggingface.co/org/mdl?token=SECRET", None),
+        ("https://huggingface.co/org/mdl", False),
+        ("org/mdl", False),
+    ],
+    ids=["hf-co", "query-token-masked", "canonical", "bare-id"],
+)
+def test_loom_model_says_a_url_it_rewrites_like_the_other_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    source: str,
+    said: str | bool | None,
+) -> None:
+    """``loom model`` logs the same ``INFO:`` as ``loom generate`` and the
+    library, once, naming the URL as written (credentials and tokens
+    masked), before an offline run is refused."""
+    monkeypatch.setattr(sys, "argv", ["loom", "model", source, "--offline"])
+    with caplog.at_level(logging.INFO, logger="pitloom"):
+        assert __main__.main() == 1
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if getattr(r, "pitloom_code", None) == "target-ambiguous/hf-url"
+    ]
+    if said is False:
+        assert lines == []
+        return
+    assert lines == [
+        f"URL={said or source.replace('SECRET', '***')}: "
+        "read as Hugging Face model https://huggingface.co/org/mdl"
+    ]
+    assert "SECRET" not in "".join(lines)

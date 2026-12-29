@@ -3,26 +3,21 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Command-line interface for Pitloom's SBOM generator.
+"""Shared ``add_*_argument()`` flag definitions and the helpers that turn the
+parsed flags into library values (:func:`build_options_from_args`,
+:func:`byte_budget`).
 
-Shared ``add_*_argument()`` flag-definition helpers and their
-``warn_*()`` companions. Config-cascade *resolution* logic (turning
-parsed ``args`` plus ``[tool.pitloom]`` into effective settings) lives
-in :mod:`pitloom.cli.options_resolve`, split out once this file crossed
-the ~400-500 line soft limit -- re-exported below so every existing
-``from pitloom.cli.options import ...`` call site needed no changes.
+Config-cascade resolution (parsed ``args`` plus ``[tool.pitloom]`` into
+effective settings) is in :mod:`pitloom.cli.options_resolve`, re-exported
+here.
 """
 
 from __future__ import annotations
 
 import argparse
 
-# Re-exports (mypy's explicit-reexport check under strict=true needs
-# either "import X as X" or __all__ membership for a name to count as
-# part of this module's own public surface; __all__ below satisfies
-# both mypy and pyflakes -- "as X" self-aliasing satisfies mypy but
-# pyflakes still flags it as an unused import) -- see the module
-# docstring.
+# Re-exports, listed in ``__all__`` below (satisfies both mypy's
+# explicit-reexport check and pyflakes); see the module docstring.
 from pitloom.cli.options_resolve import (
     _load_pitloom_tool_section,
     _quote_optional,
@@ -42,6 +37,11 @@ from pitloom.cli.options_resolve import (
 )
 from pitloom.core._models_wheel_types import parse_build_timeout
 from pitloom.core.build_options import BuildOptions
+from pitloom.core.creation import iso_datetime_or_none
+from pitloom.core.model_extract_limit import positive_problem
+from pitloom.core.provenance import budget_problem
+from pitloom.core.provenance_scan_options import MAX_SCAN_TIMEOUT_SECONDS
+from pitloom.messages.config import must_be
 
 __all__ = [
     "_load_pitloom_tool_section",
@@ -66,6 +66,7 @@ __all__ = [
     "add_build_timeout_argument",
     "build_options_from_args",
     "add_debug_argument",
+    "byte_budget",
 ]
 
 
@@ -146,6 +147,29 @@ def add_allow_build_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_allow_signed_wheel_argument(parser: argparse.ArgumentParser) -> None:
+    """Add the shared ``--allow-signed-wheel`` flag (``embed-wheel`` and
+    ``wheel --embed``).
+
+    A plain ``store_true`` with a literal ``False`` default, like
+    ``--allow-build`` and ``--allow-mismatch``: removing a signature is a
+    per-run decision, so no ``[tool.pitloom]`` key can make it ambient.
+    """
+    parser.add_argument(
+        "--allow-signed-wheel",
+        action="store_true",
+        default=False,
+        help=(
+            "SECURITY: embed into a wheel that carries a RECORD signature "
+            "(RECORD.jws, RECORD.p7s). The embed rewrites RECORD, so the "
+            "signature would no longer verify: it is removed, and the wheel "
+            "must be re-signed afterwards. Without this flag such a wheel "
+            "is refused and left untouched. Deliberately has no "
+            "[tool.pitloom] equivalent."
+        ),
+    )
+
+
 def add_no_build_isolation_argument(parser: argparse.ArgumentParser) -> None:
     """Add the shared ``--no-build-isolation`` flag. No effect without
     ``--allow-build`` (the library warns if passed without it)."""
@@ -208,6 +232,53 @@ def build_options_from_args(args: argparse.Namespace) -> BuildOptions:
         no_isolation=args.no_build_isolation,
         timeout=args.build_timeout,
     )
+
+
+def _flag_integer(text: str) -> int:
+    """*text* as an ``int``, else the flag's refusal (``must be an integer``)."""
+    try:
+        return int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(must_be("integer", text)) from None
+
+
+def byte_budget(text: str) -> int:
+    """``--max-source-metadata-bytes``: ``0`` or at least 8, as
+    :func:`~pitloom.core.provenance.budget_problem` says."""
+    value = _flag_integer(text)
+    problem = budget_problem(value)
+    if problem is not None:
+        raise argparse.ArgumentTypeError(must_be(problem, value))
+    return value
+
+
+def scan_timeout_seconds(text: str) -> int:
+    """``--provenance-scan-timeout``: whole seconds, 1 to 7 days, as
+    :func:`~pitloom.core.provenance_scan_options.validate_scan_timeout`
+    checks them."""
+    value = _flag_integer(text)
+    if not 1 <= value <= MAX_SCAN_TIMEOUT_SECONDS:
+        raise argparse.ArgumentTypeError(must_be("scan-timeout", value))
+    return value
+
+
+def positive_byte_ceiling(text: str) -> int:
+    """A byte ceiling: a plain integer of at least 1, as
+    :func:`~pitloom.core.model_extract_limit.positive_problem` says."""
+    value = _flag_integer(text)
+    problem = positive_problem(value)
+    if problem is not None:
+        raise argparse.ArgumentTypeError(must_be(problem, value))
+    return value
+
+
+def creation_datetime(text: str) -> str:
+    """``--creation-datetime``: *text* as given when it is an ISO 8601
+    date and time
+    (:func:`~pitloom.core.creation.iso_datetime_or_none`)."""
+    if iso_datetime_or_none(text) is None:
+        raise argparse.ArgumentTypeError(must_be("datetime", text))
+    return text
 
 
 def add_debug_argument(parser: argparse.ArgumentParser) -> None:

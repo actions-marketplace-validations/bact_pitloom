@@ -1,17 +1,21 @@
-# ruff: noqa: F403, F405
+# SPDX-FileContributor: Arthit Suriyawongkul
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for read_huggingface() core metadata fields."""
+
 from __future__ import annotations
 
 import sys
 
 import pytest
 
+from pitloom._loom_caller import cwd_relative_label
 from pitloom.core.ai_metadata import AiModelFormat, AiModelMetadata
 from pitloom.core.dataset_metadata import DatasetReference
-from pitloom.extract.remote.huggingface import (
-    read_huggingface,
-)
-
-from .hf_patches._hf_patches_base import (
+from pitloom.extract.remote.huggingface import read_huggingface
+from tests.extract.remote.hf_patches._hf_patches_base import (
     _make_card_data,
     _patch_hf_calls,
 )
@@ -20,7 +24,7 @@ from .hf_patches._hf_patches_base import (
 def test_read_huggingface_name() -> None:
     with _patch_hf_calls():
         meta = read_huggingface("mistralai/Mistral-7B-v0.1")
-    assert meta.name == "Mistral-7B-v0.1"
+    assert meta.name == "mistralai/Mistral-7B-v0.1"
 
 
 def test_read_huggingface_type_of_model() -> None:
@@ -72,7 +76,7 @@ def test_read_huggingface_dataset_role_is_trained_on() -> None:
     card_data = _make_card_data(datasets=["openwebtext"])
     with _patch_hf_calls(card_data=card_data):
         meta = read_huggingface("mistralai/Mistral-7B-v0.1")
-    assert meta.datasets[0].role == "trainedOn"
+    assert meta.datasets[0].relationship_type == "trainedOn"
 
 
 def test_read_huggingface_dataset_download_url() -> None:
@@ -110,10 +114,24 @@ def test_read_huggingface_description_from_card_prose() -> None:
 def test_read_huggingface_provenance_populated() -> None:
     with _patch_hf_calls():
         meta = read_huggingface("mistralai/Mistral-7B-v0.1")
-    assert "name" in meta.provenance
-    assert "type_of_model" in meta.provenance
-    assert "architecture" in meta.provenance
-    assert "license" in meta.provenance
+    repo = "https://huggingface.co/mistralai/Mistral-7B-v0.1"
+    declared = f" | Container: {repo} | Asserter: originator | Basis: declared"
+    # The Hub's answer here states no id: the name is the id as typed, a
+    # claim of the library's caller.
+    assert meta.provenance["name"] == (
+        f"Source: {cwd_relative_label(__file__)} | Kind: caller"
+        " | Asserter: sbom-author | Basis: declared"
+    )
+    assert meta.provenance["type_of_model"] == (
+        "Source: config.json | Kind: repository | Location: #/model_type" + declared
+    )
+    assert meta.provenance["architecture"] == (
+        "Source: config.json | Kind: repository | Location: #/architectures/0"
+        + declared
+    )
+    assert meta.provenance["license"] == (
+        "Source: README.md | Kind: card | Location: #/license" + declared
+    )
 
 
 def test_read_huggingface_extra_data_contains_hf_url() -> None:
@@ -213,8 +231,9 @@ def test_read_huggingface_missing_card_does_not_raise() -> None:
 
 
 def test_read_huggingface_invalid_source_raises() -> None:
-    with pytest.raises(ValueError, match="Not a valid Hugging Face"):
+    with pytest.raises(ValueError, match="not a valid Hugging Face") as caught:
         read_huggingface("/path/to/not/a/hf/model")
+    assert getattr(caught.value, "pitloom_code", None) == "hf-url-invalid"
 
 
 def test_read_huggingface_no_huggingface_hub_raises() -> None:

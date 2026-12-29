@@ -11,41 +11,82 @@ When both are present, ``[project]`` values take precedence and
 
 See also: :mod:`pitloom.extract.project.pyproject_dynamic` for PEP 621
 ``dynamic`` field resolution (``prepare_dynamic_version()``, called from
-:func:`read_pyproject` below).
+:func:`read_pyproject` below), and
+:mod:`pitloom.extract.project._pyproject_license` for ``project.license``
+and the licence classifiers, and
+:mod:`pitloom.extract.project._pyproject_fields` for the ``[project]``
+fields read from :class:`pyproject_metadata.StandardMetadata`.
 """
 
 from __future__ import annotations
 
-import logging
+import os
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from pyproject_metadata import ConfigurationError, StandardMetadata
-
+from pitloom.core._project_toml import load_project_toml
 from pitloom.core.config import PitloomConfig, parse_pitloom_config
-from pitloom.core.models import normalize_dependency_specifier
+from pitloom.core.internal_error import InternalError
+from pitloom.core.lock_origin import LockOrigin, PriorLockRead
 from pitloom.core.project import ProjectMetadata, merge_project_metadata
+from pitloom.core.requirements import normalize_dependency_specifier
 from pitloom.extract._extract_utils import field_declared
-from pitloom.extract._license import (
-    _looks_like_spdx_license_expression,
-    _looks_like_spdx_license_id,
-    detect_license_for_project,
-    resolve_license_concluded,
+from pitloom.extract.authors import states_authors
+from pitloom.extract.lock.common import (
+    POETRY_LOCK_SOURCE_NAME,
+    several_versions_entries,
+    several_versions_names,
+    unsupported_entries,
+    unsupported_names,
 )
-from pitloom.extract._toml_io import load_toml_file
-from pitloom.extract.lock._common import POETRY_LOCK_SOURCE_NAME
 from pitloom.extract.lock.poetry import extract_poetry_lock_dependencies
 from pitloom.extract.lock.poetry_hash import extract_poetry_lock_hashes
+from pitloom.extract.project._optional_dependencies import static_extras
+from pitloom.extract.project._poetry_extras import (
+    defer_to_poetry_lists,
+    poetry_backend_reads,
+    poetry_lists_read,
+    warn_unread_poetry_fields,
+)
+from pitloom.extract.project._poetry_fields import is_table, read_poetry_section
+from pitloom.extract.project._project_unnamed import say_poetry_unread
+from pitloom.extract.project._pyproject_deep import hold_deep_requirements
+from pitloom.extract.project._pyproject_fields import (
+    PROJECT_DEPENDENCIES_ORIGIN,
+    build_provenance,
+    confine_readme_file,
+    extract_authors,
+    extract_readme,
+    pyproject_entry,
+    strip_missing_readme,
+)
+from pitloom.extract.project._pyproject_license import (
+    confine_license_file,
+    license_table_file,
+    project_classifiers,
+    pyproject_licences,
+    stated_pyproject_license,
+)
+from pitloom.extract.project._pyproject_parse import (
+    parse_standard_metadata_with_retry,
+)
+from pitloom.extract.project._setuptools_dynamic import read_setuptools_dynamic
+from pitloom.extract.project._unresolved_version import dynamic_version_source
 from pitloom.extract.project.poetry import extract_poetry_metadata
 from pitloom.extract.project.pyproject_dynamic import prepare_dynamic_version
-
-log = logging.getLogger(__name__)
+from pitloom.extract.project.setuptools import detect_build_backend
+from pitloom.messages import CodedValueError
+from pitloom.messages.lock_files import Said
+from pitloom.messages.metadata import (
+    METADATA_INVALID,
+    METADATA_USE,
+    TYPE_ERROR_LINE,
+)
 
 
 def _read_pyproject_fallback(
     data: dict[str, Any],
     pyproject_path: Path,
-    name: str,
     pitloom_config: PitloomConfig,
     *,
     include_locked_dependencies: bool,
@@ -60,125 +101,37 @@ def _read_pyproject_fallback(
     )
     if poetry_meta is not None:
         return poetry_meta, pitloom_config
-    license_name, license_prov = detect_license_for_project(pyproject_path.parent)
-    prov: dict[str, str] = {}
-    if name:
-        prov["name"] = "Source: pyproject.toml | Field: project.name"
-    if license_prov:
-        prov["license"] = license_prov
-    metadata = ProjectMetadata(name=name, license_name=license_name, provenance=prov)
-    return metadata, pitloom_config
+    return ProjectMetadata(name=""), pitloom_config
 
 
-def _is_license_classifier_conflict(exc: ConfigurationError) -> bool:
-    """Whether *exc* is pyproject-metadata's "SPDX license expression is
-    not compatible with 'License ::' classifiers" validation error --
-    the one specific, narrow case :func:`read_pyproject` relaxes, not a
-    stand-in for treating arbitrary ``project.license`` errors as
-    recoverable.
+def _project_name(project_data: object, pyproject_path: Path) -> str:
+    """The stripped ``name`` of the ``[project]`` table *project_data* of
+    *pyproject_path* (``""`` when it is absent or blank).
 
-    pyproject-metadata raises ``ConfigurationError`` with
-    ``key == "project.license"`` for *two* distinct validation failures
-    (this classifier conflict, and a separate pre-2.4-metadata-version
-    SPDX-string error) -- ``.key`` alone can't tell them apart, so this
-    also matches the full distinguishing phrase from the classifier-
-    conflict message specifically. pyproject-metadata exposes no more
-    stable discriminator than message text for this; if a future release
-    rewords the message, this check starts under-matching (silently
-    stops recovering the transitional state) and needs updating."""
-    return (
-        exc.key == "project.license"
-        and "not compatible with 'License ::' classifiers" in str(exc)
-    )
-
-
-def _drop_redundant_license_classifiers(data: dict[str, Any]) -> dict[str, Any]:
-    """Strip ``License ::`` trove classifiers from a parsed
-    ``pyproject.toml`` mapping, leaving every other classifier and
-    ``[project]`` field untouched."""
-    project_data: dict[str, Any] = data.get("project", {})
-    classifiers = project_data.get("classifiers", [])
-    if not isinstance(classifiers, list):
-        return data
-    kept = [
-        c
-        for c in classifiers
-        if not (isinstance(c, str) and c.startswith("License ::"))
-    ]
-    return {**data, "project": {**project_data, "classifiers": kept}}
-
-
-def _parse_standard_metadata_with_retry(
-    data: dict[str, Any],
-    pyproject_path: Path,
-    dynamic_fields: list[str],
-    *,
-    quiet: bool = False,
-) -> tuple[StandardMetadata, dict[str, Any]]:
-    """Parse *data* via ``StandardMetadata.from_pyproject()``, retrying once
-    if the failure is the PEP 639 transitional classifier conflict.
-
-    Returns ``(std, data)`` -- *data* is returned too since the retry path
-    rewrites it (:func:`_drop_redundant_license_classifiers`), and
-    :func:`read_pyproject` needs that rewritten mapping for its own later
-    ``data.get("project", {})``/``_try_read_poetry()`` calls, not the
-    original.
-
-    *quiet* suppresses the PEP 639 transitional-state ``WARNING:`` -- for a
-    caller that already emitted it once for this same file and is re-parsing
-    only to apply a different, unrelated setting (e.g.
-    :func:`pitloom.extract.project.resolve_project_with_lockfile`'s
-    peek-then-reread), not because anything about the license/classifier
-    data changed.
+    Raises:
+        pitloom.messages.CodedValueError: *project_data* is no table, or
+            ``name`` is present and no string (``metadata-invalid``).
     """
-    try:
-        return (
-            StandardMetadata.from_pyproject(
-                data,
-                project_dir=str(pyproject_path.parent),
-                dynamic_metadata=dynamic_fields or None,
-                allow_extra_keys=True,
-            ),
-            data,
+    if not isinstance(project_data, dict):
+        raise CodedValueError(
+            METADATA_INVALID,
+            line=TYPE_ERROR_LINE,
+            file=pyproject_path,
+            field="[project]",
+            got=project_data,
+            expected="table",
         )
-    except ConfigurationError as exc:
-        if not _is_license_classifier_conflict(exc):
-            raise ValueError(f"Failed to parse project metadata: {exc}") from exc
-        # PEP 639 transitional state: a project declares both a modern
-        # SPDX `license` expression and legacy `License ::` trove
-        # classifiers -- pyproject-metadata treats the combination as a
-        # hard error. Real-world projects mid-migration commonly leave
-        # the old classifiers in place rather than deleting them the
-        # same release they add the SPDX field. Retry once with the
-        # redundant classifiers dropped, keeping the SPDX expression --
-        # the newer, more specific PEP 639 source -- as authoritative.
-        if not quiet:
-            log.warning(
-                "%s declares both an SPDX `license` expression and legacy "
-                "`License ::` classifiers -- dropping the redundant "
-                "classifiers and keeping the SPDX expression (PEP 639 "
-                "transitional state)",
-                pyproject_path,
-            )
-        data = _drop_redundant_license_classifiers(data)
-        try:
-            return (
-                StandardMetadata.from_pyproject(
-                    data,
-                    project_dir=str(pyproject_path.parent),
-                    dynamic_metadata=dynamic_fields or None,
-                    allow_extra_keys=True,
-                ),
-                data,
-            )
-        # pylint: disable-next=broad-exception-caught
-        except Exception as retry_exc:
-            raise ValueError(
-                f"Failed to parse project metadata: {retry_exc}"
-            ) from retry_exc
-    # pylint: disable=broad-exception-caught
-    except Exception as exc:
-        raise ValueError(f"Failed to parse project metadata: {exc}") from exc
+    name = project_data.get("name")
+    if name is not None and not isinstance(name, str):
+        raise CodedValueError(
+            METADATA_INVALID,
+            line=TYPE_ERROR_LINE,
+            file=pyproject_path,
+            field="project.name",
+            got=name,
+            expected="string",
+        )
+    return (name or "").strip()
 
 
 # pylint: disable-next=too-many-locals
@@ -194,280 +147,189 @@ def read_pyproject(
     Parses the ``[project]`` section via ``pyproject-metadata``, resolves
     dynamic versions, and reads Pitloom-specific settings from ``[tool.pitloom]``.
 
-    ``include_locked_dependencies`` is forwarded to :func:`_try_read_poetry`
-    -- see its own docstring for why a build-stage caller must pass
-    ``False``. Defaults to ``True`` so every existing call site (the
-    source-stage path via :func:`pitloom.extract.project.read_project`)
-    keeps its current behaviour unless it explicitly opts out.
+    ``include_locked_dependencies`` (default ``True``) is forwarded to
+    :func:`_try_read_poetry`: ``poetry.lock`` is read only when it is true,
+    and a build-stage caller passes ``False``.
 
-    ``quiet`` suppresses this read's own ``WARNING:`` lines (forwarded to
-    :func:`_parse_standard_metadata_with_retry`) -- for a caller re-reading
-    the same file a second time and only interested in a setting unrelated
-    to the warning's cause, not because the file's content changed.
+    ``quiet`` suppresses this read's own ``WARNING:`` lines, for a second read
+    of a file whose warnings the first already logged.
 
     Without ``read_config``, ``[tool.pitloom]`` is not parsed and the
     defaults are returned: an explicit config replaces it.
-    """
-    if not pyproject_path.exists():
-        raise FileNotFoundError(f"pyproject.toml not found at {pyproject_path}")
 
-    data: dict[str, Any] = load_toml_file(pyproject_path)
+    Raises:
+        FileNotFoundError: *pyproject_path* does not exist.
+        ValueError: the file is not valid TOML, or its metadata (``[project]``
+            is no table, ``name`` is no string) or ``[tool.pitloom]``
+            settings are invalid.
+    """
+    data: dict[str, Any] = load_project_toml(
+        pyproject_path, kind="pyproject.toml", use=METADATA_USE
+    )
 
     project_data: dict[str, Any] = data.get("project", {})
+    # A ``[project]`` that is no table is refused below.
+    stated_dynamic = (
+        project_data.get("dynamic") if isinstance(project_data, dict) else None
+    )
     # Without read_config an explicit config replaces [tool.pitloom], so a
     # fault in it must not fail the read.
-    pitloom_config = parse_pitloom_config(data) if read_config else PitloomConfig()
+    pitloom_config = (
+        parse_pitloom_config(data, source=str(pyproject_path), path=pyproject_path)
+        if read_config
+        else PitloomConfig()
+    )
 
-    name: str = (project_data.get("name") or "").strip()
+    name = _project_name(project_data, pyproject_path)
     if not project_data or not name:
         return _read_pyproject_fallback(
             data,
             pyproject_path,
-            name,
             pitloom_config,
             include_locked_dependencies=include_locked_dependencies,
             quiet=quiet,
         )
 
+    said: set[str] = set()
     data, dynamic_fields, version_source, description_source = prepare_dynamic_version(
-        data, project_data, pyproject_path, quiet=quiet
+        data, project_data, pyproject_path, quiet=quiet, said=said
     )
-    data, readme_override = _strip_missing_readme(project_data, pyproject_path, data)
+    data, readme_override = strip_missing_readme(project_data, pyproject_path, data)
+    data = confine_readme_file(data, pyproject_path.parent, quiet=quiet)
+    data, outside = confine_license_file(data, pyproject_path.parent, quiet=quiet)
+    data, held = hold_deep_requirements(data, quiet=quiet)
 
-    std, data = _parse_standard_metadata_with_retry(
+    # with the ones the retry drops beside a PEP 639 string
+    classifiers = project_classifiers(data["project"])
+    std, data = parse_standard_metadata_with_retry(
         data, pyproject_path, dynamic_fields, quiet=quiet
     )
 
-    license_name, license_prov = _extract_and_detect_license(std, pyproject_path.parent)
-
-    # G2: independently scan the project directory for a second opinion to
-    # compare the declared value against, via the shared resolver every
-    # project-metadata extractor must call (see its docstring) -- without
-    # this, a declared value that already looks like a valid SPDX id would
-    # short-circuit before the LICENSE file is ever read, so there would be
-    # nothing to disagree with.
-    license_concluded, license_concluded_prov = resolve_license_concluded(
-        bool(std.license), pyproject_path.parent
+    license_name, license_prov = stated_pyproject_license(
+        std.license, std.classifiers, pyproject_path.parent
     )
-    license_files = [p.as_posix() for p in (std.license_files or [])]
 
     project_data = data.get("project", {})
-    provenance = _build_provenance(
+    provenance = build_provenance(
         project_data, version_source, license_prov, description_source
     )
-    if license_concluded and license_concluded_prov:
-        provenance["license_concluded"] = license_concluded_prov
-    # Presence-gated, not truthy-gated: an explicit `license-files = []`
-    # is a genuine, authoritative "zero" that merge_project_metadata()
-    # must not silently fill in from a lower-priority source, the same
-    # None-vs-[] distinction _build_provenance() already applies to its
-    # own fields.
-    if field_declared(project_data, "license-files"):
-        provenance["license_files"] = (
-            "Source: pyproject.toml | Field: project.license-files"
-        )
-    # Presence-gated, not truthy-gated -- see AGENTS.md's "tri-state
-    # signal" bullet: `requires-python = ""` resolves to an empty (falsy)
+    # Presence-gated, not truthy-gated -- see AGENTS.md's "``None``/absent
+    # vs ``[]``/``{}``" rule: `requires-python = ""` resolves to an empty (falsy)
     # SpecifierSet, PEP 621's equivalent of Poetry's `python = "*"`.
     if field_declared(project_data, "requires-python"):
-        provenance["requires_python"] = (
-            "Source: pyproject.toml | Field: project.requires-python"
+        provenance["requires_python"] = pyproject_entry(
+            "requires_python", "project.requires-python"
         )
 
+    authors = extract_authors(std, project_data)
+    if not states_authors(project_data.get("authors") or [], authors):
+        provenance.pop("authors", None)
     metadata = ProjectMetadata(
         name=std.name,
         version=str(std.version) if std.version else None,
         description=std.description,
-        readme=_extract_readme(std, readme_override),
+        readme=extract_readme(std, readme_override),
         requires_python=str(std.requires_python) if std.requires_python else None,
         license_name=license_name,
-        license_concluded=license_concluded,
-        license_files=license_files,
+        stated_licences=pyproject_licences(std.license, classifiers),
+        license_table_file=license_table_file(
+            getattr(std.license, "text", None),
+            getattr(std.license, "file", None),
+            pyproject_path.parent,
+        ),
+        licence_files_tried=outside,
         keywords=std.keywords or [],
-        authors=_extract_authors(std),
+        authors=authors,
         urls=std.urls or {},
-        dependencies=[normalize_dependency_specifier(str(d)) for d in std.dependencies],
+        dependencies=held.restore_dependencies(
+            [normalize_dependency_specifier(str(d)) for d in std.dependencies]
+        ),
         provenance=provenance,
     )
-
-    # Fill any remaining gaps from [tool.poetry] (project fields win).
-    poetry_meta = _try_read_poetry(
+    if "version" in dynamic_fields and "version" not in said:
+        backend = detect_build_backend(pyproject_path.parent, pyproject_data=data)
+        metadata.unresolved_version = dynamic_version_source(
+            pyproject_path, data, backend
+        )
+    if "dependencies" in provenance:
+        metadata.record_dependencies_origin(PROJECT_DEPENDENCIES_ORIGIN)
+    # Before the merge: a non-empty list wins it whole, as a static one.
+    dynamic = read_setuptools_dynamic(data, pyproject_path.parent, quiet=quiet)
+    dynamic.add_dependencies(metadata)
+    metadata, from_poetry, base_source = fill_from_poetry(
+        metadata,
         data,
         pyproject_path.parent,
         include_locked_dependencies=include_locked_dependencies,
         quiet=quiet,
     )
-    if poetry_meta is not None:
-        metadata = merge_project_metadata(metadata, poetry_meta)
+    dynamic.add_extras(
+        metadata,
+        held.restore_optional(
+            {
+                extra: [str(r) for r in reqs]
+                for extra, reqs in std.optional_dependencies.items()
+            }
+        ),
+        declared=field_declared(project_data, "optional-dependencies")
+        and not from_poetry,
+        complete=static_extras(stated_dynamic),
+        base_source=base_source,
+        checked=from_poetry,
+        quiet=quiet,
+    )
 
     return metadata, pitloom_config
 
 
-# ---------------------------------------------------------------------------
-# Private helpers
-# ---------------------------------------------------------------------------
+class PoetryFill(NamedTuple):
+    """*metadata* filled from ``[tool.poetry]``; *lists*: its dependency
+    lists, self-references checked, replace ``[project]``'s
+    (:func:`~pitloom.extract.project._poetry_extras.defer_to_poetry_lists`);
+    *base_source*: ``Poetry`` when it gave the base list, else ``None``."""
 
-_FIELD_PROVENANCE = {
-    "description": "Source: pyproject.toml | Field: project.description",
-    "urls": "Source: pyproject.toml | Field: project.urls",
-    "dependencies": "Source: pyproject.toml | Field: project.dependencies",
-    "authors": "Source: pyproject.toml | Field: project.authors",
-    "license": "Source: pyproject.toml | Field: project.license",
-    "keywords": "Source: pyproject.toml | Field: project.keywords",
-    "readme": "Source: pyproject.toml | Field: project.readme",
-}
+    metadata: ProjectMetadata
+    lists: bool = False
+    base_source: str | None = None
 
 
-def _build_provenance(
-    project_data: dict[str, Any],
-    version_source: str | None,
-    license_prov_override: str | None = None,
-    description_source: str | None = None,
-) -> dict[str, str]:
-    """Build the provenance dict from the raw project section data."""
-    prov: dict[str, str] = {
-        "name": "Source: pyproject.toml | Field: project.name",
-    }
-    if version_source:
-        prov["version"] = version_source
-    elif field_declared(project_data, "version"):
-        prov["version"] = "Source: pyproject.toml | Field: project.version"
-
-    for field_key, source in _FIELD_PROVENANCE.items():
-        if field_key == "description" and description_source:
-            prov["description"] = description_source
-        elif field_key == "license":
-            # license_prov_override, when truthy, always sets prov["license"]
-            # here -- nothing downstream can unset it, so no post-loop
-            # fallback is needed for that case.
-            if license_prov_override:
-                prov["license"] = license_prov_override
-            elif field_declared(project_data, field_key):
-                prov["license"] = source
-        elif field_declared(project_data, field_key):
-            prov[field_key] = source
-
-    if project_data.get("authors"):
-        prov["copyright_text"] = (
-            "Source: Pitloom generator | Method: inferred_from_authors"
-        )
-
-    return prov
-
-
-def _strip_missing_readme(
-    project_data: dict[str, Any],
-    pyproject_path: Path,
+def fill_from_poetry(
+    metadata: ProjectMetadata,
     data: dict[str, Any],
-) -> tuple[dict[str, Any], str | None]:
-    """Remove a readme entry whose file does not exist to avoid parse errors.
-
-    Returns the (possibly modified) data dict and an optional readme override
-    value that the caller can use to preserve the declared filename.
-    """
-    readme_field = project_data.get("readme")
-    if not (readme_field and isinstance(readme_field, str)):
-        return data, None
-    if (pyproject_path.parent / readme_field).exists():
-        return data, None
-    stripped = {
-        **data,
-        "project": {k: v for k, v in data["project"].items() if k != "readme"},
-    }
-    return stripped, readme_field
-
-
-def _extract_readme(std: StandardMetadata, override: str | None) -> str | None:
-    """Return the readme text or filename from StandardMetadata."""
-    if override is not None:
-        return override
-    readme = std.readme
-    if readme:
-        if hasattr(readme, "file") and readme.file:
-            return str(readme.file)
-        if hasattr(readme, "text") and readme.text:
-            return readme.text
-    return None
-
-
-def _resolve_license_hint(
-    license_obj: Any,
     project_dir: Path,
-) -> tuple[str | None, str, tuple[str | None, str | None]]:
-    """Extract ``(hint, base_prov, fallback)`` from a raw license object.
+    *,
+    include_locked_dependencies: bool,
+    quiet: bool = False,
+) -> PoetryFill:
+    """*metadata*, read from ``[project]``, with its gaps filled from
+    ``[tool.poetry]`` (``[project]`` fields win): the one gap-fill of the
+    CLI and the Hatchling hook.
 
-    *hint* is the text or string to attempt detection on.  *fallback* is the
-    ``(license_id, provenance)`` pair to return when detection finds nothing
-    new.  Returns ``hint=None`` when the object format is unrecognised or the
-    referenced file cannot be read.
+    Only a Poetry build backend, or none declared, reads ``[tool.poetry]``
+    (:func:`~pitloom.extract.project._poetry_extras.poetry_backend_reads`);
+    for any other, a ``[tool.poetry]`` key that would fill a gap is
+    reported with one ``WARNING:`` and only ``poetry.lock`` is applied.
+    *include_locked_dependencies* and *quiet* are :func:`_try_read_poetry`'s.
     """
-    base = "Source: pyproject.toml | Field: project.license"
-    if isinstance(license_obj, str):
-        # str: let detect_license_for_project provide the fallback
-        return license_obj.strip(), base, (None, None)
-    if hasattr(license_obj, "text") and license_obj.text:
-        hint = license_obj.text
-        return hint, f"{base}.text", (hint, None)
-    if hasattr(license_obj, "file") and license_obj.file:
-        fname = str(license_obj.file)
-        try:
-            text = (project_dir / fname).read_text(encoding="utf-8", errors="replace")
-            return text, f"Source: {fname}", (fname, None)
-        except OSError:
-            return None, base, (fname, None)
-    return None, base, (str(license_obj), None)
-
-
-def _extract_and_detect_license(
-    std: StandardMetadata,
-    project_dir: Path,
-) -> tuple[str | None, str | None]:
-    """Return ``(license_id, provenance_override)`` from StandardMetadata.
-
-    Handles both plain string format (PEP 639) and License object format.
-    When the metadata field contains license text rather than an SPDX License ID,
-    falls back to :func:`~pitloom.extract._license.detect_license_for_project`
-    which searches the project directory and uses the ``licenseid`` library for
-    text-based detection.
-
-    Returns a 2-tuple:
-
-    * ``license_id`` -- SPDX License ID, SPDX License Expression,
-      or raw string fallback.
-    * ``provenance_override`` -- non-``None`` when provenance differs from the
-      default ``pyproject.toml`` field string (e.g. detected from a file).
-    """
-    license_obj = std.license
-    if not license_obj:
-        return detect_license_for_project(project_dir)
-
-    hint, base_prov, fallback = _resolve_license_hint(license_obj, project_dir)
-    if hint is None:
-        return fallback
-
-    if _looks_like_spdx_license_id(hint) or _looks_like_spdx_license_expression(hint):
-        return hint, None
-
-    detected, prov = detect_license_for_project(project_dir, hint)
-    if detected and detected != hint:
-        return detected, f"{base_prov} | Method: licenseid_detection"
-
-    fallback_id, fallback_prov = fallback
-    if fallback_id is not None:
-        return fallback_id, fallback_prov
-    return detected, prov
-
-
-def _extract_authors(std: StandardMetadata) -> list[dict[str, str]]:
-    """Return authors as a list of ``{name, email?}`` dicts."""
-    result = []
-    for name, email in std.authors:
-        entry: dict[str, str] = {"name": name} if name else {}
-        if email:
-            entry["email"] = email
-        if entry:
-            result.append(entry)
-    return result
+    read_fields = poetry_backend_reads(data)
+    if not read_fields:
+        warn_unread_poetry_fields(
+            metadata, data, project_dir / "pyproject.toml", quiet=quiet
+        )
+    poetry_meta = _try_read_poetry(
+        data,
+        project_dir,
+        include_locked_dependencies=include_locked_dependencies,
+        quiet=quiet,
+        read_fields=read_fields,
+        lists_read=poetry_lists_read(metadata, data),
+    )
+    empty = not metadata.dependencies
+    from_poetry = defer_to_poetry_lists(metadata, poetry_meta, data)
+    if poetry_meta is not None:
+        metadata = merge_project_metadata(metadata, poetry_meta)
+    filled = empty and bool(metadata.dependencies)
+    return PoetryFill(metadata, from_poetry, "Poetry" if filled else None)
 
 
 def _try_read_poetry(
@@ -476,13 +338,19 @@ def _try_read_poetry(
     *,
     include_locked_dependencies: bool = True,
     quiet: bool = False,
+    read_fields: bool = True,
+    lists_read: bool = True,
 ) -> ProjectMetadata | None:
     """Return poetry metadata when ``[tool.poetry]`` is present, else ``None``.
 
-    When *include_locked_dependencies* is true (the default, used by every
-    ``read_pyproject()`` caller), also reads a sibling ``poetry.lock`` for
-    the resolved transitive-dependency graph -- source-stage-only
-    enrichment; see :mod:`pitloom.extract.lock.poetry`'s module docstring.
+    Without *read_fields*, ``[tool.poetry]``'s own fields are not read:
+    only ``poetry.lock`` (:func:`_read_poetry_lock`; ``None`` when it is not
+    read either). *lists_read* is
+    :func:`~pitloom.extract.project.poetry.extract_poetry_metadata`'s.
+
+    When *include_locked_dependencies* is true, also reads a sibling
+    ``poetry.lock`` for the resolved transitive-dependency graph
+    (source-stage only; see :mod:`pitloom.extract.lock.poetry`).
     The Hatchling build hook's metadata gap-fill path
     (:func:`pitloom.extract.project.hatchling._poetry_fallback_metadata`) passes
     ``include_locked_dependencies=False``: that path runs at build/embed
@@ -496,40 +364,65 @@ def _try_read_poetry(
     have a perfectly good lock file even when its ``[tool.poetry]`` gap-fill
     metadata can't be extracted.
     """
-    if not data.get("tool", {}).get("poetry"):
+    # Presence, not truthiness: a falsy non-table (`poetry = []`) must
+    # reach extract_poetry_metadata()'s wrong-type warning.
+    poetry = read_poetry_section(data, project_dir / "pyproject.toml", quiet=quiet)
+    if poetry is None or poetry == {}:
         return None
-    locked_dependencies = (
-        extract_poetry_lock_dependencies(project_dir)
-        if include_locked_dependencies
-        else None
-    )
+    lock = _read_poetry_lock(project_dir) if include_locked_dependencies else None
+    if not read_fields:
+        return lock
     try:
-        metadata = extract_poetry_metadata(data, project_dir, quiet=quiet)
-    except (ValueError, KeyError) as exc:
-        if locked_dependencies is None:
-            return None
-        # Not gated by `if not quiet:` like this function's sibling
-        # warnings: this branch is only reachable when locked_dependencies
-        # is not None, i.e. only when include_locked_dependencies=True --
-        # resolve_project_with_lockfile()'s peek always calls this with
-        # include_locked_dependencies=False, so the peek can never reach
-        # this branch to have already logged it. The one real
-        # (include_locked_dependencies=True) call -- whether the single
-        # explicit-use_lockfile read or the peek-then-decide's quiet=True
-        # reread -- is therefore always this warning's only possible
-        # emission, never a duplicate of one the peek already made.
-        log.warning(
-            "%s: [tool.poetry] metadata could not be parsed (%s) -- "
-            "skipping Poetry gap-fill, but still applying poetry.lock's "
-            "resolved dependencies",
-            project_dir,
-            exc,
+        metadata = extract_poetry_metadata(
+            data, project_dir, quiet=quiet, lists_read=lists_read
         )
-        metadata = ProjectMetadata(name="")
+    except InternalError:
+        raise  # a bug, not a gap-fill failure (an InternalError is a ValueError)
+    except ValueError as exc:
+        # Not quiet-gated: reachable only with include_locked_dependencies,
+        # which resolve_project_with_lockfile()'s peek never passes, so
+        # this is the warning's one emission, never a repeat. The
+        # skipped gap-fill and the applied poetry.lock are the entry's
+        # `did`. A non-table [tool.poetry] was said by extract itself.
+        if (
+            lock is not None
+            and lock.locked_dependencies_origin is not None
+            and is_table(poetry)
+        ):
+            say_poetry_unread(project_dir, exc)
+        return lock
+    if lock is not None:
+        metadata.prior_lock_read = lock.prior_lock_read
+        if lock.locked_dependencies_origin is not None:
+            metadata.locked_dependencies = lock.locked_dependencies
+            metadata.record_lock_origin(lock.locked_dependencies_origin)
+            metadata.locked_dependency_hashes = lock.locked_dependency_hashes
+    return metadata
+
+
+def _read_poetry_lock(project_dir: Path) -> ProjectMetadata | None:
+    """What *project_dir*'s ``poetry.lock`` gives, as metadata with no name:
+    its pins, their origin and hashes, or none of them for a lock that is
+    unusable (said); either way ``prior_lock_read``, so that the cascade does
+    not read it again. ``None`` with no ``poetry.lock``."""
+    if not os.path.lexists(project_dir / POETRY_LOCK_SOURCE_NAME):
+        return None
+    said: Said = set()
+    with unsupported_entries() as skipped, several_versions_entries() as several:
+        locked_dependencies = extract_poetry_lock_dependencies(project_dir, said)
+    metadata = ProjectMetadata(
+        name="",
+        prior_lock_read=PriorLockRead(POETRY_LOCK_SOURCE_NAME, frozenset(said)),
+    )
     if locked_dependencies is not None:
         metadata.locked_dependencies = locked_dependencies
-        metadata.provenance["locked_dependencies"] = (
-            f"Source: {POETRY_LOCK_SOURCE_NAME} | Method: resolved_lockfile"
+        metadata.record_lock_origin(
+            LockOrigin(
+                POETRY_LOCK_SOURCE_NAME,
+                "resolved_lockfile",
+                unsupported=unsupported_names(skipped),
+                several_versions=several_versions_names(several),
+            )
         )
         hashes = extract_poetry_lock_hashes(project_dir, locked_dependencies)
         metadata.locked_dependency_hashes = hashes or {}

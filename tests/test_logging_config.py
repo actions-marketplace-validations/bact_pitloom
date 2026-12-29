@@ -7,16 +7,22 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import os
+import sys
 import threading
 
 import pytest
 
+from pitloom import logging_config
 from pitloom.logging_config import (
     PITLOOM_DEBUG_ENV_VAR,
     apply_debug_override,
     configure_logging,
+    escape_controls,
+    line_formatter,
+    print_error,
 )
 
 _LOG = logging.getLogger("pitloom.test_logging_config")
@@ -31,13 +37,22 @@ def test_configure_logging_prefixes_warning(capsys: pytest.CaptureFixture[str]) 
     assert captured.out == ""
 
 
+def test_line_formatter_is_the_one_the_command_line_uses() -> None:
+    configure_logging()
+    (handler,) = logging.getLogger("pitloom").handlers
+    assert handler.formatter is not None
+    assert isinstance(line_formatter(), type(handler.formatter))
+    record = logging.makeLogRecord(
+        {"levelname": "WARNING", "levelno": logging.WARNING, "msg": "a\nb"}
+    )
+    assert line_formatter().format(record) == handler.formatter.format(record)
+    assert line_formatter().format(record) == "WARNING: a\\nb"
+
+
 def test_configure_logging_prefixes_info(capsys: pytest.CaptureFixture[str]) -> None:
-    """Regression: before this fix, INFO records never reached any handler
-    (the ``pitloom`` logger's effective level defaulted to ``WARNING``,
-    inherited from the root logger), so status messages like the
-    Hatchling build hook's "staged SBOM" line were silently invisible --
-    a real "no silent deviations" violation despite superficially being
-    logged."""
+    """INFO records reach a handler (the ``pitloom`` logger's level does not
+    default to the root's ``WARNING``), so status messages such as the
+    Hatchling hook's "staged SBOM" line are visible."""
     configure_logging()
     _LOG.info("staged SBOM for wheel injection")
 
@@ -120,7 +135,7 @@ def test_apply_debug_override_true_sets_env_var(
     # only records one when the name is already present) -- otherwise
     # apply_debug_override(True)'s direct os.environ[...] = "1" write
     # below would leak PITLOOM_DEBUG=1 into every later test in this
-    # process, exactly the class of bug this function exists to fix.
+    # process.
     monkeypatch.setenv(PITLOOM_DEBUG_ENV_VAR, "0")
     apply_debug_override(True)
     assert os.environ[PITLOOM_DEBUG_ENV_VAR] == "1"
@@ -153,14 +168,10 @@ def test_apply_debug_override_survives_a_second_bare_configure_logging(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Regression for the exact bug this exists to fix: a CLI-level
-    debug=True passed straight to configure_logging() (instead of routed
-    through PITLOOM_DEBUG first) was silently discarded by a second,
-    argument-less configure_logging() call downstream -- exactly what
-    every generate_*_sbom() function does. Simulates that call sequence
-    directly rather than only via the CLI-level test in
-    tests/cli/test_cli_parser.py, to pin the mechanism, not just the
-    end-to-end outcome."""
+    """A debug override routed through PITLOOM_DEBUG survives a second,
+    argument-less configure_logging() call (what every generate_*_sbom()
+    does); a bare ``debug=True`` would be discarded. Pins the mechanism
+    directly, beside the CLI-level test in tests/cli/test_cli_parser.py."""
     # setenv, not delenv -- see test_apply_debug_override_true_sets_env_var.
     monkeypatch.setenv(PITLOOM_DEBUG_ENV_VAR, "0")
 
@@ -177,9 +188,9 @@ def test_apply_debug_override_survives_a_second_bare_configure_logging(
 def test_configure_logging_reentrant_no_duplicate_output(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Regression: calling configure_logging() more than once in the same
-    process (e.g. a build tool invoking the Hatchling hook repeatedly)
-    must not stack handlers and duplicate every subsequent message."""
+    """Calling configure_logging() repeatedly in one process (e.g. a build
+    tool invoking the Hatchling hook) must not stack handlers or duplicate
+    messages."""
     configure_logging()
     configure_logging()
     _LOG.warning("only once")
@@ -191,10 +202,9 @@ def test_configure_logging_reentrant_no_duplicate_output(
 def test_configure_logging_concurrent_calls_never_stack_handlers(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Regression: configure_logging() called from multiple threads at
-    once (e.g. a library consumer starting several public generator
-    functions concurrently) must never leave more than one handler
-    attached -- the clear-then-add swap is serialized by a lock."""
+    """configure_logging() called from several threads at once must never
+    leave more than one handler attached: the clear-then-add swap is
+    serialised by a lock."""
     threads = [threading.Thread(target=configure_logging) for _ in range(16)]
     for t in threads:
         t.start()
@@ -212,13 +222,10 @@ def test_configure_logging_concurrent_calls_never_stack_handlers(
 def test_configure_logging_concurrent_reconfigure_never_drops_a_record(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Regression: a log record emitted on one thread while another
-    thread is mid-reconfigure must never be silently dropped. The old
-    ``handlers.clear()`` then ``addHandler()`` sequence had a window
-    where the handler list was briefly empty; a record logged in that
-    window vanished with no trace. The fix builds the new handler first
-    and swaps ``logger.handlers`` in one assignment, so a concurrent
-    record always sees either the fully-old or fully-new list."""
+    """A record emitted while another thread reconfigures is never dropped:
+    the new handler is built first and ``logger.handlers`` swapped in one
+    assignment, so a concurrent record sees the old or the new list, never
+    an empty one."""
     stop = threading.Event()
 
     def _reconfigure_loop() -> None:
@@ -238,3 +245,113 @@ def test_configure_logging_concurrent_reconfigure_never_drops_a_record(
     captured = capsys.readouterr()
     seen = captured.err.count("WARNING: record ")
     assert seen == emitted, f"expected {emitted} records, saw {seen} (some dropped)"
+
+
+@pytest.mark.parametrize(
+    ("text", "escaped"),
+    [
+        ("plain caf\u00e9 / path", "plain caf\u00e9 / path"),
+        ("a\nWARNING: forged", "a\\nWARNING: forged"),
+        ("a\r\nb", "a\\r\\nb"),
+        ("x\x1b[31m", "x\\x1b[31m"),
+        ("a\u202eb", "a\\u202eb"),
+        ("tab\there", "tab\\there"),
+    ],
+)
+def test_escape_controls_keeps_text_and_escapes_controls(
+    text: str, escaped: str
+) -> None:
+    """Only what is not printable, or a display control, is written as an
+    escape; no quotes are added and non-ASCII letters stay."""
+    assert escape_controls(text) == escaped
+
+
+@pytest.mark.parametrize("method", ["warning", "info", "error"])
+def test_a_record_is_one_tagged_line_whatever_it_holds(
+    capsys: pytest.CaptureFixture[str], method: str
+) -> None:
+    """The handler's formatter backstops every call site: a newline in an
+    interpolated path cannot start a second line or forge a tag."""
+    configure_logging()
+    getattr(_LOG, method)("bad dir %s: failed", "x\nERROR: forged\x1b[0m")
+    lines = capsys.readouterr().err.splitlines()
+    assert lines == [f"{method.upper()}: bad dir x\\nERROR: forged\\x1b[0m: failed"]
+
+
+def test_a_traceback_is_still_appended_whole(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging()
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        _LOG.exception("failed")
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: failed\nTraceback")
+    assert "ValueError: boom" in err
+
+
+@pytest.mark.uncoded_output(r"^ERROR: bad 'a\\nWARNING: forged'")
+def test_print_error_is_one_error_line(capsys: pytest.CaptureFixture[str]) -> None:
+    """The CLI's one way to write an error: tagged, on stderr, on one line."""
+    print_error("bad 'a\nWARNING: forged'\x1b[0m")
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "ERROR: bad 'a\\nWARNING: forged'\\x1b[0m\n"
+
+
+# pylint: disable-next=too-few-public-methods
+class _Proxy:
+    """A stand-in for the capture proxy: a stream that points at another."""
+
+    def __init__(self, behind: object) -> None:
+        self._behind = behind
+
+    @property
+    def uncaptured_stderr(self) -> object:
+        return self._behind
+
+
+def test_uncaptured_stderr_sees_through_proxies_and_a_missing_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handler is bound to the stream behind any chain of capture proxies,
+    and to a null stream when the proxies have none behind them."""
+    real = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", _Proxy(_Proxy(real)))
+    # pylint: disable-next=protected-access
+    assert logging_config._uncaptured_stderr() is real
+    monkeypatch.setattr(sys, "stderr", _Proxy(_Proxy(None)))
+    # pylint: disable-next=protected-access
+    nothing = logging_config._uncaptured_stderr()
+    nothing.write("dropped")
+    assert isinstance(nothing, io.StringIO)
+    assert nothing is not real
+
+
+def test_warn_once_keys_are_scoped_to_their_logger(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One key on two loggers is said once at each; the repeat is DEBUG."""
+    first, second = logging.getLogger("a.once"), logging.getLogger("b.once")
+    with caplog.at_level(logging.DEBUG):
+        for log in (first, second, first):
+            logging_config.warn_once(log, "key", "said")
+    levels = [(r.name, r.levelno) for r in caplog.records if r.name.endswith(".once")]
+    assert levels == [
+        ("a.once", logging.WARNING),
+        ("b.once", logging.WARNING),
+        ("a.once", logging.DEBUG),
+    ]
+
+
+def test_once_path_with_the_current_directory_gone_is_the_path_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def gone(path: object) -> str:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr("pitloom.logging_config.os.path.abspath", gone)
+    given = logging_config.once_path("README.md")
+    monkeypatch.undo()
+    assert given == "README.md"

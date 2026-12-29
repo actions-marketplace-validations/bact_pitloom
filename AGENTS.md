@@ -1,321 +1,176 @@
 # Agent instructions
 
+Rationale and examples for rules marked "Why:":
+[agents-md-rationale.md](working-docs/implementation/agents-md-rationale.md).
+
 ## Project context
 
 - SBOM generator targeting Python/Hatchling ecosystem, outputting SPDX 3 JSON-LD.
-- Design docs: `working-docs/design/` -- future work, plans, sketches; may be discarded, not yet built.
-- **`roadmap.md` stays a summary, not a duplicate**: once a roadmap item's design/open-questions detail grows enough to warrant its own file under `working-docs/design/`, move the detail there and trim the `roadmap.md` bullet back to one-to-two lines plus a `See [doc.md](doc.md)` link. Don't leave full detail in both places -- one will drift from the other unnoticed. The same split applies by kind, not just size: a completed item's decisions/rationale/paths-rejected belongs in `working-docs/implementation/` (not `design/`), trimmed from `roadmap.md` the same way once it has its own doc. A roadmap item that's abandoned or superseded but still worth keeping to prevent re-litigating it later moves to `working-docs/archive/` instead of staying in the active list. A still-unimplemented item that's genuinely small (a few lines, no real design decisions yet) is fine to keep inline in `roadmap.md` with no dedicated file -- split it out only once it grows enough to actually warrant one.
-- Implementation docs and progress reports: `working-docs/implementation/` -- record of what WAS built: decisions made, why things are the way they are, paths considered and rejected in service of something that did get built, revisions. Not a user manual.
-- Rejected paths: `working-docs/archive/` -- evaluations of something wholesale rejected.
-- Test fixtures: `tests/fixtures/README.md`
 - Private alpha, one developer. No backward compat needed yet.
-- `working-docs/` is internal notes only -- content can change without notice. The user-facing website (`docs/`) must never link into it. Reference a PR or issue number instead.
-- **Global file size**: soft limit ~400-500 lines, hard limit ~800 lines (~30KB). This applies to ALL files (source code, tests, documentation). Split before crossing it.
-- **Naming and grouping**: kebab-case, topic-first filenames. If a topic outgrows 3+ closely related files, group them in a same-named subfolder.
-- **Cross-linking**: every split or grouped file gets a "See also" pointer near the top.
-- Every commit need a sign-off line (DCO) in the commit message.
-- **CHANGELOG entries**: concise, to the point. No background/rationale -- link the PR for that. Target ~160 chars per bullet; exception for a genuinely complex PR.
+- `working-docs/design/`: future work, plans, sketches (not yet built). `working-docs/implementation/`: what WAS built (decisions, why, paths rejected, progress reports). `working-docs/archive/`: evaluations of something wholesale rejected.
+- **`roadmap.md` stays a summary**: an item that outgrows a bullet moves to its own file (`design/` unbuilt, `implementation/` built, `archive/` if worth keeping), leaving 1-2 lines plus a `See [doc.md](doc.md)` link. Why: one copy drifts unnoticed.
+- Paper notes (sourced raw material for a write-up; add findings worth publishing): `working-docs/implementation/sbom-generator-field-notes/README.md` and `working-docs/implementation/ai-model-scan-security-lessons.md`. Test fixtures: `tests/fixtures/README.md`.
+- **Provenance taxonomy redesign** (`working-docs/design/provenance-taxonomy/`, the claim model): in progress; code in `src/pitloom/core/claim/`, wired area by area, no release from `main` until the last step. Start from [wiring-step-2/content-facts.md](working-docs/design/provenance-taxonomy/wiring-step-2/content-facts.md) (step plan, owner rulings), then [handover-0-25-2.md](working-docs/design/provenance-taxonomy/handover-0-25-2.md) (licence `Rule`s, BSI TR); its code stage goes before the mutation backfill (`roadmap.md`).
+- `working-docs/` is internal notes only, changed without notice: the user-facing website (`docs/`) never links into it; cite a PR or issue number.
+- **Global file size**: soft ~400-500 lines, hard ~800 lines (~30KB), ALL files (source, tests, docs). Split before crossing. Filenames: kebab-case, topic-first; 3+ related files share a same-named subfolder; each split or grouped file gets a "See also" pointer at the top. `tests/test_file_size_limits.py` ratchets it.
+- Every commit needs a sign-off line (DCO) in the commit message.
+- **CHANGELOG entries** (`CHANGELOG.md`; `CHANGELOG-archive.md` is frozen): concise, no rationale, link the PR; ~160 chars per bullet. Merge related PRs into one entry; sort per section by lowest PR number; only user-facing changes: no entry for docs, refactors, tests, CI or version bumps (label such a PR `refactoring`, `tests` or `documentation`; the CHANGELOG check skips it).
 
 ### SBOM output
 
-- Deterministic: SBOMs must be bit-for-bit identical across builds when input/environment unchanged.
-- Idempotency: No non-deterministic data (timestamps, random UUIDs).
-- Schema compliance: Validate every SBOM against primary spec (CycloneDX/SPDX) and serialization format before finalization.
+- Deterministic and idempotent: bit-for-bit identical across builds when input/environment unchanged; no random UUIDs, set/dict order or absolute temp paths. The timestamp comes from `--creation-datetime`, else `SOURCE_DATE_EPOCH`, else the clock; a reproducible build or a test pins one of the first two.
+- Schema compliance: validate every SBOM against the spec (SPDX) and serialisation format before finalisation.
 
 ### Metadata sources
 
-- The Hatchling build hook (`pitloom.plugins.hatch`) reads project metadata from `self.metadata` via `pitloom.extract.hatchling.metadata_from_hatchling()`.
-- The CLI (`pitloom.__main__`) and `generate_project_sbom()`'s default parsing path both resolve metadata via `pitloom.extract.project.read_project()`.
-- Both paths converge on `pitloom.assemble.spdx3.document.build()`.
-- **`physical_path` vs `distribution_path`**: on-disk project-root-relative path vs in-package/built path -- diverge for any `src/`-layout project. `software_File.name` in the SPDX graph always uses `distribution_path`. Any file-lookup/registry code keyed by path must check both, not just `physical_path`. A second hazard, distinct from the `src/`-layout divergence: for a `--allow-build` build-and-read discovered file, `physical_path` is an *absolute* path into a temporary extraction directory, not project-relative at all (see `ProjectFile.physical_path`'s own docstring in `core/project.py`). This recurred three times across independent consumers before being consolidated (PR #215) into one shared helper, `pitloom.core.project.project_relative_or_fallback(physical_path, fallback)` -- any new consumer that joins `physical_path` onto `project_dir`, uses it as a registry-lookup key, or bakes it into a determinism-sensitive string should call this helper instead of writing a new inline `Path(...).is_absolute()` check by hand.
-- **Stage-scoped helpers must take an explicit stage flag**: a helper shared by both a source-stage caller (e.g. `read_pyproject()`) and a build-stage caller (e.g. the Hatchling hook's metadata gap-fill) must not rely on call-site discipline to stay stage-appropriate -- thread an explicit parameter (`include_locked_dependencies=False`-style) through it. A source-stage-only artifact (e.g. `poetry.lock`) silently leaking into a build-stage helper because both callers happened to share one function is the same class of bug the `physical_path`/`distribution_path` split above warns about.
+- The Hatchling hook reads `self.metadata` via `pitloom.extract.project.hatchling.metadata_from_hatchling()`; the CLI and `generate_project_sbom()`'s default path use `pitloom.extract.project.read_project()`. Both converge on `pitloom.assemble.spdx3.document.build()`.
+- **`physical_path` vs `distribution_path`**: on-disk project-relative vs in-package/built path (differ for a `src/` layout); `software_File.name` uses `distribution_path`; registry keys only from `pitloom.id_registry.keys.file_lookup_key`. An `--allow-build` `physical_path` is *absolute*: join or embed it only via `pitloom.core.project.project_relative_or_fallback()`. Why: [rationale](working-docs/implementation/agents-md-rationale.md#metadata-sources).
+- **A `Source` path** is project-relative with `/`, else the file name: `pitloom.core.source_path`.
+- **Stage-scoped helpers take an explicit stage flag** when source-stage and build-stage callers share them: no source-only artefact (`poetry.lock`) leaks into the build.
 
 ### Usage surfaces
 
-Pitloom is invoked from several usage surfaces (CLI, the Hatchling build hook, the public library API, the GitHub Action, the AI skills in `skills/*/SKILL.md`, and the Claude Code plugin in `.claude-plugin/`), and the CLI itself branches into 10+ subcommands. A change that updates one surface/subcommand and not the others is easy to ship by accident, because each surface's own tests keep passing in isolation -- only a cross-surface check catches the gap. (E.g.: `--debug` was wired into the top-level parser but 7 of 10 subcommand generators each called `configure_logging()` again with no arguments, silently reverting to `INFO` -- every subcommand's *own* tests passed.) The skills/plugin surfaces have no test suite of their own -- a CLI flag rename, a changed output format, or a new required argument silently goes stale there unless it's checked by hand; when editing anything a `SKILL.md` documents invoking, grep `skills/` for the changed command/flag/output shape and update it in the same change.
+Surfaces: CLI, Hatchling hook, library API, GitHub Action, AI skills (`skills/*/SKILL.md`), Claude Code plugin (`.claude-plugin/`). A change to one ships without the others. Skills/plugin have no behaviour tests: when a command/flag/output shape a `SKILL.md` documents changes, grep `skills/` and update it in the same change; a `skills/` change runs `tests/test_skill_frontmatter.py` (size cap).
 
-- **Route a cross-cutting choice through one shared, explicit mechanism** that every surface already calls or reads, instead of updating each surface's call site by hand. E.g. `--debug` threads through the `PITLOOM_DEBUG` env var so every downstream no-argument `configure_logging()` call agrees, rather than requiring every subcommand generator to remember to pass `debug=True` itself.
-- **A docstring or comment describing "how surface X does Y" is a claim, not a fact.** Verify it against that surface's actual entry-point code (`__main__.main()`, `plugins/hatch.py`, the public library-API functions) before trusting or writing it -- a stale claim invites the exact regression it was meant to prevent, the moment someone trusts it instead of rereading the code.
-- **A pattern hand-copied across 3+ call sites drifts.** When the same kind of message/check/value is written at several call sites (e.g. a `WARNING:` naming which SBOM field a failure skips), factor the shared shape into one helper/constant instead of retyping it per site -- otherwise wording or behavior silently diverges between sites with no single place to notice or fix it.
-- **A test asserting on one surface doesn't cover the others.** When behavior must hold identically across surfaces (CLI vs library API vs Hatchling hook vs GitHub Action) or across every subcommand, add a regression test that exercises each surface/subcommand it's meant to hold for -- not just whichever one was easiest to reach from a test.
-- **A skill is discovered through its frontmatter `description` only.** A body section documenting a command does not make it triggerable, and the skills have no tests. When a CLI command/flag is added or renamed, enumerate `add_parser(` subcommands against every `skills/*/SKILL.md` description; keep Pitloom's *verify* (structural) vs *validate* (schema/SHACL) distinction explicit, since users treat them as synonyms; give combined asks ("generate SBOM meeting CISA") an explicit hand-off in both skills; and give every "ask a follow-up" step a non-interactive fallback. Audit method, decisions and the deferred gaps: [skills-trigger-coverage.md](working-docs/implementation/skills-trigger-coverage.md).
+- **Route a cross-cutting choice through one shared, explicit mechanism** every surface reads, not per-call-site updates.
+- **A docstring/comment saying "how surface X does Y" (or "how this mechanism decides") is a claim, not a fact**: check it against the entry-point code (`__main__.main()`, `plugins/hatch.py`, the library) first.
+- **A pattern hand-copied across 3+ call sites drifts**: factor it into one helper/constant.
+- **A test on one surface doesn't cover the others**: for behaviour that must hold across CLI, library, hook and Action, or every subcommand, test each.
+- **A skill is discovered through its frontmatter `description` only**: on a CLI command/flag add/rename, check `add_parser(` subcommands against every `skills/*/SKILL.md` description; keep *verify* vs *validate* explicit; try a skill's check on a legitimate input where it should do nothing. Hand-offs, fallbacks: [rationale](working-docs/implementation/agents-md-rationale.md#usage-surfaces); audit: [skills-trigger-coverage.md](working-docs/implementation/skills-trigger-coverage.md).
 
 ## Design principles
 
-- **Honor user intent over silent fallbacks**: Do not implement implicit fallbacks that contradict the user's explicit instructions.
-- **No silent deviations**: Always emit a clear `WARNING:` log or stderr message explaining what decision was made and why if deviating from instruction.
-- **Respect configuration hierarchy**: Always honor the configuration cascade (CLI flags > `pyproject.toml` > hardcoded defaults).
-- **Resource efficiency**: Prevent excessive network access (use caching and route optimization). Prevent memory spikes by streaming data for large structures. Never load entire files (like ML models or archives) into memory. Always use chunked reads (`read(8192)`), memory mapping, or native lazy header extraction (e.g., `np.lib.format` for NumPy, stream loading for fickling/pickle) to extract metadata.
-- **Explicit pin beats local environment**: when a dependency's version is explicitly pinned by its own data source (a lock file, an exact `==`/`===` in the spec), that pin is always authoritative -- never silently overridden by introspecting Pitloom's own execution environment, which has no relationship to the target project's environment. Environment introspection is a fallback signal only for the unpinned case.
-- **Absent source data is not an error; a genuine read/access failure is.** Every extractor and metadata source (AI model format readers, project metadata parsers, lock-file readers, Hugging Face Hub / network fetches, etc.) must degrade gracefully -- a field the source simply doesn't carry stays `None`/empty/absent, silently, with no `WARNING:`/`ERROR:` and no raised exception; that's not a "no silent deviations" violation, since nothing was deviated from -- the source never claimed to carry it. This is already the convention every AI model extractor follows (`read_numpy()`'s docstring enumerates which fields stay `None`; PT2/GGUF/Safetensors do the same for their own always-absent fields) -- treat it as a general rule for any current or future extraction source, not a per-format decision to re-derive each time. Reserve `WARNING:`/`ERROR:` and raised exceptions for genuine disruptions: file corruption, an unreadable/truncated archive, a network error or timeout fetching from a remote source, a parse failure on data the format's own marker already confirmed should be well-formed. The dividing line is "did the source have an opinion and fail to deliver it" (real failure, log/raise) vs. "the source never had this data to begin with" (normal absence, stay quiet).
+- **Honour user intent over silent fallbacks**: no implicit fallback that contradicts the user's explicit instruction.
+- **No silent deviations**: emit a clear `WARNING:` log or stderr message saying what was decided and why when deviating from an instruction. A rejected input (URL, scheme, ref) is logged as well as raised.
+- **Respect the configuration cascade**: CLI flags > `pyproject.toml` > hardcoded defaults.
+- **Resource efficiency**: cache and route to limit network access; stream large structures; never load whole files (ML models, archives): chunked reads (`read(8192)`), memory mapping, lazy header reads.
+- **Explicit pin beats local environment**: a version pinned by its own data source is authoritative; Pitloom's own environment is a fallback for the unpinned case only.
+- **Match through the producer's transform**: join two spellings of a value a tool rewrote (gguf-py's `id_to_title`) by running its writer forward; never guess back.
+- **Absent source data is not an error; a read/access failure is.** A field a source lacks stays `None`/empty/absent, silently; `WARNING:`/`ERROR:`/raising only for real disruption (corruption, truncation, a network error, a parse failure on data its format marker calls well-formed). Why: [rationale](working-docs/implementation/agents-md-rationale.md#design-principles).
+- **Caps bound reading, never reporting; every fact has an evidence level**: a size or time cap is for security and hangs only; record the first of **measured**, **declared** (with its source, never passed off as measured), a **lower bound** (provenance only), else `not_measured` and why. A declared value never gates a cap or a read. Rule: [evidence-levels.md](working-docs/design/evidence-levels.md#the-agentsmd-rule).
 
 ## Code health and continuous refactoring
 
-- **The Boy Scout Rule**: Always leave the codebase cleaner than you found it. Refactor proactively during small changes.
-- **Prevent Monoliths**: Never let a single file (like `parser.py` or `__main__.py`) become a dumping ground. Extract cohesive pieces into dedicated modules or subpackages early.
-- **Consolidate Patterns**: Extract duplicated logic into shared utilities, constants files, or decorators immediately. Don't copy-paste code.
-- **Reuse/dedup is a defensiveness strategy, not just an efficiency one**: with this many usage surfaces, backends, and file formats (see "Usage surfaces" below), two independent implementations of the same operation (a hash, a type check, a message string, a cascade rule) don't just cost extra lines -- they're two places that can silently disagree the next time either one is touched. Reuse a shared helper even when the duplicate is small/cheap and the duplication itself wastes nothing measurable; the point is to make drift structurally impossible, not to save a few lines.
-- **Enforce File Size Limits**: Strictly obey the ~400-500 lines soft limit. Split files *before* they become a problem.
+- **Boy Scout Rule**: leave the codebase cleaner than you found it; refactor during small changes.
+- **Prevent monoliths**: extract cohesive pieces into modules/subpackages early; split *before* the ~400-500 line soft limit.
+- **Consolidate patterns**: extract duplicated logic into shared utilities, constants or decorators at once; reuse the shared helper even for a small duplicate (two copies drift).
 
 ## Recurring bug patterns
 
-General-purpose failure modes that have recurred across more than one
-subsystem -- worth checking for by name in any code that resembles the
-shape described, not just the module where each was first found. Full
-detail (war stories, PR references, exact code shapes) lives in
-[working-docs/implementation/recurring-bug-patterns.md](working-docs/implementation/recurring-bug-patterns.md)
-(data and semantics) and
-[recurring-bug-patterns-platform.md](working-docs/implementation/recurring-bug-patterns-platform.md)
-(platform, concurrency, test harness, CI) -- read them before extending
-or citing any of these one-liners.
+Failure modes that recurred; check by name. Read the detail before extending or
+citing a one-liner: [data](working-docs/implementation/recurring-bug-patterns.md),
+[platform](working-docs/implementation/recurring-bug-patterns-platform.md),
+[test harness](working-docs/implementation/recurring-bug-patterns-test-harness.md),
+[CI matrix](working-docs/implementation/recurring-bug-patterns-ci-matrix.md),
+[review rounds](working-docs/implementation/recurring-bug-patterns-review-rounds.md),
+[fuller wording](working-docs/implementation/recurring-bug-patterns-examples.md).
 
-- **`None` vs `[]`/`{}` (empty-but-present) is a distinct signal, not two
-  spellings of the same thing.** `None`/absent means "this source doesn't
-  apply, try the next one"; an empty-but-real container means "authoritative,
-  zero results, stop looking." Recurs as: truthiness checks colliding "any
-  result at all" with "was populated"; `dict.get(key, [])` conflating
-  "legitimately absent" with "present but empty"; provenance dicts gated on
-  resolved-value truthiness instead of raw-source-key presence (missed this
-  way in 5 separate `ProjectMetadata` producers in one PR); the presence
-  signal getting lost across a merge/inheritance boundary
-  (`merge_project_metadata()`, `configparser`'s `[DEFAULT]` section); the
-  same tri-state rule applying to scalars that can legitimately be `None`,
-  not just containers; a fix applied to one field in a same-shaped set
-  missing its siblings (`requires_python`/`license_name`/`version` in
-  `extract/project/installed.py`).
-- **Compare domain identifiers the way the ecosystem/spec does, not as raw
-  strings.** PEP 503 name canonicalization, PEP 440 version equality (never
-  SemVer -- `"1.0"` == `"1.0.0"`, not a compatibility range) apply both to
-  equality checks in prose/docstrings and to conflict detection across a
-  lock file's duplicate-name entries.
-- **A private third-party API (`obj._attr`) owes no structural guarantee
-  beyond what it returns today** (e.g. `packaging.markers.Marker()._markers`
-  doesn't pre-group same-precedence boolean terms) -- verify its shape
-  interactively, prefer the library's own public algorithm.
-- **Warning/error/log wording drifts across sibling modules doing the same
-  check** -- factor the shared message into one helper, check siblings when
-  adding a check to one.
-- **A decode/parse helper catching only the format-specific exception
-  (`TOMLDecodeError`, `json.JSONDecodeError`) can still crash on a bare
-  `UnicodeDecodeError`** from the underlying encoding layer.
-- **A doc/docstring claim about "how this mechanism decides" must be
-  re-verified against the actual code before being trusted or restated.**
-- **Picking one candidate from an unordered collection needs an explicit,
-  stable tie-break for determinism** -- never rely on dict/set iteration
-  order.
-- **Reusing a helper outside the contract it was built for silently narrows
-  behavior** -- check its docstring's stated preconditions, not just the
-  return type, before reusing at a new call site.
-- **A dedup/conflict-exclusion fix must cover every path that can produce
-  the same identity**, not just the path the original bug was in --
-  otherwise a passthrough bucket reintroduces the double-emission it fixed.
-- **A test fixture/mock modeling an external system's shape must be
-  broadened in lockstep with what the production code inspects**, or new
-  branches go untested despite "the tests pass."
-- **A source that can legitimately resolve to zero entries needs its own
-  "is this genuinely a file of this format" check** in a priority cascade,
-  or an empty-but-real result loses to an unrelated file of the same name.
-- **A presence-only check misfires the moment one key in the set is
-  genuinely boolean-valued instead of presence-implies-true** (e.g.
-  `Pipfile.lock`'s `"editable": false`).
-- **An opt-out flag that skips populating an accumulator breaks any
-  pre-existing emptiness/exit check keyed off that list** -- re-derive the
-  check from a proxy still unconditionally populated (PR #213).
-- **Removing a read/computation to save cost can silently remove an
-  error-surfacing side effect** (e.g. the `PermissionError` a full
-  `read_bytes()` call incidentally raised) -- replace with a cheap probe
-  that still triggers the same failure path (PR #213).
-- **A guard added for one direction of a symmetric hazard often leaves the
-  mirror direction open** (PR #215's write-then-write vs. write-then-read
-  deadlock) -- enumerate every symmetric interaction, and for a
-  concurrency claim, write a live timeout-bounded repro rather than
-  reasoning statically.
-- **A log message inside a function with multiple exit branches must
-  describe what that branch actually did**, not the function's typical
-  behavior (PR #215).
-- **A shared helper's return type should match what every caller needs**,
-  not force each to re-narrow it (`_resolve_bool_cascade()`, PR #215).
-- **Reaching into another module's leading-underscore name from outside is
-  a maintenance trap** even when it currently works -- promote a narrow
-  public accessor instead (PR #215).
-- **A circular-import claim needs a live interpreter test** (both import
-  orders), not static reasoning about import order (PR #215).
-- **A hardcoded POSIX-style path literal in a test silently stops
-  exercising the "genuinely absolute" branch on Windows** --
-  `PureWindowsPath.is_absolute()` requires a drive letter. Build the
-  literal from real `tempfile.gettempdir()` at test-run time instead (PR
-  #220, [windows-macos-ci.md](working-docs/implementation/windows-macos-ci.md)).
-- **A bit-for-bit POSIX permission assertion is unwinnable on Windows** --
-  NTFS only tracks a single read-only attribute. Spy on the `os.chmod`
-  call's arguments (`Mock(wraps=os.chmod)`) instead of asserting `stat()`
-  there; keep the real bit-for-bit assertion on POSIX (PR #220,
-  [windows-macos-ci.md](working-docs/implementation/windows-macos-ci.md)).
-- **A third-party library's undocumented breaking API change can be
-  survived without an upper version pin** by detecting its actual
-  runtime shape (e.g. `len(SomeClass.__parameters__)` for a changed
-  generic arity) instead of hardcoding a version check, paired with a
-  `TYPE_CHECKING` branch so static analysis still sees one concrete shape
-  (PR #222, [hatchling-build-hook.md](working-docs/implementation/hatchling-build-hook.md)).
-- **GitHub Actions substitutes `${{ }}` even inside a `run:` block's
-  shell comments** -- a literal `${{ }}` example written to explain the
-  syntax, if placed inside `run: |` rather than above it (e.g. in a
-  step-level comment before `env:`), becomes a malformed expression and
-  fails the whole workflow/action to load, reported at the block's line,
-  not the actual one (PR #222,
-  [ci-install-composite-action.md](working-docs/implementation/ci-install-composite-action.md)).
-- **A version floor asserted in many places drifts, and no script checks
-  it** (`check_version_consistency.py` covers only Pitloom's own version).
-  Keep a dependency floor at its empirically verified technical minimum
-  (raising it to "latest known-good" defeats a version-agnostic compat
-  fix), and when changing it grep every spelling, classifying each hit as
-  enforced requirement / illustrative example (both move) or historical
-  narrative (stays factual) (PR #223,
-  [recurring-bug-patterns.md](working-docs/implementation/recurring-bug-patterns.md)).
-- **A manual repro that fails is first suspect for a wrong replication**
-  (missing install steps, a raw `str` where the real call site passes a
-  parsed object) -- replicate the real call shape before calling it an
-  incompatibility (PR #223, same doc).
-- **pip's `--no-build-isolation` is invocation-global, not per-package**
-  -- combining a self-referential local-package install with unrelated
-  `--group`/extras packages in one `pip install` call forces isolation
-  off for all of them, a real risk for any of those packages that needs
-  to build from source (PR #222,
-  [ci-install-composite-action.md](working-docs/implementation/ci-install-composite-action.md)).
-- **A test helper that normalises what it captures hides the bug class
-  under test** -- `subprocess.run(text=True)` turns CRLF into LF, so no
-  assertion could see a stray CR (PR #224). Decode bytes yourself, and
-  mutation-test a shell/CI change (break key lines one at a time; a
-  surviving mutant is a missing or blind test).
-- **`Path.exists()`/`.is_file()` only swallow a specific errno set
-  (ENOENT/ENOTDIR/EBADF/ELOOP on POSIX) -- any other `OSError`, e.g.
-  `PermissionError`, propagates uncaught.** A bare `.exists()` call
-  crashed a real build on a permission-denied fragment before this was
-  classified explicitly (PR #217). The POSIX/Windows split in that
-  classification must `OR` both errno and winerror checks
-  unconditionally -- a real Windows `FileNotFoundError` carries both --
-  never short-circuit on "winerror is set" (PR #217's own first fix got
-  this wrong and wasn't caught until the next review round).
-  **Python 3.14 changes this**: there they swallow `PermissionError` too
-  and return `False`, so the same call raises on 3.10-3.13 and does not
-  on 3.14. Use `os.path.isfile`/`isdir` where the intent is "never
-  raises" (true on every version, no gate needed); in a test, gate the
-  raising assertion on `sys.version_info < (3, 14)` and keep a
-  version-independent probe (`read_bytes()`) so the 3.14 branch is not
-  vacuous (PR #226).
-- **A `skipif` decorator's condition is evaluated at import time, on
-  every platform.** `@pytest.mark.skipif(os.geteuid() != 0, ...)` raises
-  `AttributeError` while *collecting* the module on Windows, so the whole
-  file errors out and the skip never applies -- one red leg, everything
-  else green. Compute one short-circuited module constant
-  (`sys.platform != "win32" and os.geteuid() != 0`) and pass that; same
-  trap for any POSIX-only name in a decorator argument, a default
-  argument or a module-level `parametrize` list (PR #226).
-- **A context manager whose `__exit__` can be interrupted must reset its
-  shared state in `__enter__`, not in `__exit__`** -- and must not take
-  its lock to do so (a worker may hold it for a whole build), must
-  install a *fresh* container rather than `.clear()` one a late writer
-  still references, and must detect "my block ended" by object identity,
-  never by mere presence. An interrupt handler releases its own
-  resources and nothing else: state behind a lock belongs to whoever
-  holds the lock, so "retry the cleanup without the lock" deletes things
-  under a live caller (PR #226, and that retry *was* the previous review
-  round's fix -- reproduce a concurrency claim, never reason it through).
-- **Mutation testing lies in two ways**: an *equivalent* mutant (a
-  rearrangement that changes no semantics) cannot be killed and proves
-  nothing, so reinstate the exact pre-fix shape; and an assertion aimed
-  at a lazily-installed side effect (signal handlers installed at first
-  use) observes nothing and passes either way (PR #226).
-- **`json.loads(bytes)` auto-strips a leading UTF-8 BOM; `json.loads(str)`
-  after `.decode("utf-8")` raises on one instead.** Recurred twice,
-  independently, in the same PR (#217) -- once fixed, then found again
-  in a different file nobody thought to re-check. Prefer
-  `json.loads(raw_bytes)` directly for any JSON read meant to match a
-  binary-file-handle parse elsewhere.
-- **`dict.get(key, default)` only guards the key's absence, not the key
-  being present with the wrong type** -- `data.get("@graph", [])` still
-  yields a non-list and crashes `len()` if `@graph` is present but not a
-  list (PR #217). Add an explicit `isinstance` check on the value for
-  any external/user-editable file.
+Data and semantics:
+
+- **`None`/absent vs `[]`/`{}` (empty-but-present) are different signals**: absent = try the next source; empty-but-real = authoritative, stop. Watch truthiness, `dict.get(k, [])`, a merge, sibling fields.
+- **A schema validator may not check a relationship's end types**: test the ends from the spec bindings and check them at the fragment merge.
+- **Keying a merge on an identifier's spelling unifies what only the spelling shares**: unify a `LicenseRef-` only when its spelling proves it is content-derived (`LicenseRef-loom-text-<16 hex>`).
+- **Compare identifiers the ecosystem's way**: PEP 503 names, PEP 440 versions, in code, docstrings and lock-file conflict detection.
+- **A placeholder (`UNKNOWN`, `N/A`) is not a claim**: keep it weak in a cascade (emit it only if nothing better); a real "none" ends it; held state is per item.
+- **A source that can resolve to zero entries needs its own "is this really a file of this format" check** in a priority cascade.
+- **A presence-only check misfires when a key is genuinely boolean**.
+- **`dict.get(key, default)` guards absence, not a wrong type**: `isinstance`-check values from external files.
+- **A parse helper catching only the format's exception can still die on a bare `UnicodeDecodeError`.**
+- **`json.loads(bytes)` strips a UTF-8 BOM; `json.loads(str)` after `.decode()` raises on it**: pass raw bytes where a binary parse matches.
+- **Picking one candidate from an unordered collection needs a stable tie-break**; choose a merge survivor from counts over all inputs.
+- **A dedup/conflict-exclusion fix must cover every path that can produce the same identity**; a conflict branch must skip itself, not the whole cascade.
+- **A second source adds a relationship, never retypes the first.**
+- **A guard before a side-effecting step drops that effect**: do the effect first.
+- **"No digest" is not "not a file"**: an empty directory, an over-ceiling or unreadable file also hash to `None`; a dangling link is a path. Ask existence with `kind`/`lexists`; test two "is it a path" helpers where they can disagree.
+- **Every route that builds one entity shares its identity rule**: one function, plus a test comparing the routes' counts; a fold says (`INFO:`) what it kept.
+- **An identity key must carry every field that tells two releases apart** (a package's version), else every release shares one id, silently.
+- **A fix scoped to "explicit input" needs an explicit flag.**
+- **A field added to a dataclass must be set by every constructor call site**, from one shared helper.
+- **An opt-out flag that skips filling an accumulator breaks emptiness/exit checks keyed on it**: re-derive from a populated proxy.
+- **Removing a read to save cost can remove an error-surfacing side effect**: use a cheap probe.
+- **A ruling that reverses a reading needs a before/after sweep**: run a probe corpus through HEAD and the tree; list inputs that lost every record.
+- **Narrowing a derived field's rule needs an inventory of its writers**: run each through the new rule; derive from the value's shape as well as its key.
+- **A doc claim "after X, every Y has Z" names the code path deriving Z** and the Y it reaches.
+- **Measure the real tools before designing a reader**: probe each backend, put the matrix in the working doc.
+- **A dependency's new answer shape can switch a rule off with every test green**: on an upgrade, sweep real multi-input cases before/after; a sweep proves only fields it recorded non-empty.
+- **`Path("")` is `Path(".")`**: check every argument's raw type and value at the entry, before any side effect.
+- **A model reader records what the file stores, not what a binding defaults**, and a new format maps every field its siblings do: [model-format-mapping-parity.md](working-docs/implementation/model-format-mapping-parity.md).
+- **A failing manual repro is first suspect for a wrong replication**: use the real call shape.
+- **`Path.relative_to` does not collapse `..`**: `normpath` lexically first, `realpath` only as fallback.
+- **An alias rule must test that the shorter key names no real file**, else two real files with equal bytes alias.
+- **Write the key the lookup used, not the element's name**; a typed path takes its on-disk spelling, a derived one is used as given, both through one helper; a `License-File` path is exact, never a basename.
+
+Code shape:
+
+- **A path in a message goes through one helper** (`quote_source`, never `repr()`); `loggable()` every interpolated value, test with a newline, test each emitter with a repeated input (said once).
+- **A provenance string is built only through `provenance_source`/`provenance_segment`** (a `|` in a name forges a segment); `tests/test_provenance_builders_lint.py` enforces it.
+- **A log message in a multi-exit function describes what that branch did**, not the typical path.
+- **Reusing a helper outside its contract narrows behaviour silently**: read its docstring preconditions, not only the return type. A shared helper's return type should fit every caller.
+- **A ContextVar misses import-time text, new threads and handlers called directly.**
+- **A private third-party API (`obj._attr`) has no structural guarantee**: verify its shape interactively; prefer the public algorithm. Do not reach into another module's `_name`: promote a public accessor.
+- **A check on the URL does not cover every client a fetch starts**: list each program run, switch off what is not needed. Server and subprocess text is attacker text: `loggable()`, one line, credentials masked where built. A fallback names its condition.
+- **A circular-import claim needs a live interpreter test** (both import orders).
+- **A guard for one direction of a symmetric hazard leaves the mirror open**: enumerate both; reproduce a concurrency claim with a timeout-bounded run.
+- **A context manager whose `__exit__` can be interrupted resets shared state in `__enter__`.**
+- **A version floor asserted in many places drifts unchecked**: keep it at the verified minimum; on change grep every spelling (requirement/example move; history stays).
+- **An undocumented third-party breaking change can be survived without an upper pin**: detect its runtime shape plus a `TYPE_CHECKING` branch.
+- **Linters**: read messages and exit code, not the score, with CI's exact command; compare an error count to HEAD with the same interpreter (`pyrefly --python-interpreter`); a `# type: ignore` that a library's type change flips becomes an `Any` view plus `cast`, checked on the lowest supported version. Build the licence database first (`licenseid update --source packaged`, `licenseid` >= 0.10.5; rebuild after an upgrade), else tests fail on `main`; in another degraded sandbox compare failing test-id sets against a baseline.
+
+Tests, platform and CI:
+
+- **A fixture/mock of an external system carries what production inspects**: spec fakes on the real class.
+- **A byte-identity test must not let the writer stamp the clock** (`ZipFile.writestr("name", ...)`): use `ZipInfo`, run on a clock that moves every call. A rerun cannot prove a flake gone: perturb the variance source.
+- **For `A and B` in a derived rule, one test where only `A` fails and one where only `B` fails**; mutation testing finds the missing one.
+- **Mutation testing lies two ways**: an equivalent mutant proves nothing (reinstate the exact pre-fix shape); asserting a lazily installed side effect observes nothing.
+- **A test helper that normalises what it captures hides the bug class** (`text=True` turns CRLF into LF): decode bytes yourself; mutation-test shell/CI changes.
+- **A guard or mock raising inside a stdlib call must raise what that call cleans up on, or close the resource itself**: a third-party `ResourceWarning` in a flaky test is first suspect for our harness.
+- **A test reaching the network via a subprocess/library bypasses the socket block**: mark it `network` (real host), route through `tests/_network.py`; a local server is `loopback`.
+- **Patching a function on a shared stdlib module patches it for every thread**: import the name into the module under test and patch that.
+- **A logging handler bound to `sys.stderr` under `capsys` outlives the capture stream**: `tests/conftest.py` resets the `pitloom` logger per test; new process-global state a test mutates needs the same.
+- **A long `parametrize` value becomes the test id** (a Windows cap): short `ids=`; conftest fails ids over 1,000.
+- **A `skipif` condition runs at import time on every platform**: use one short-circuited module constant; same for POSIX-only names in decorators and `parametrize`.
+- **OS traps in path tests**: build an absolute path from `tempfile.gettempdir()`; probe the file system before case-variant paths; spy `os.chmod` (assert the mode on POSIX); `write_bytes` when a digest is asserted (`write_text` writes CRLF on Windows); `os.path.isfile`/`isdir` for "never raises" (`Path.exists()` varies by version); a textual "under the project" check falls back to a `(st_dev, st_ino)` ancestor match.
+- **Coverage counts one leg (Linux, Python 3.14)**: a branch only another OS/Python reaches shows as missing; cover each `except` portably.
+- **Python 3.14 reports a temp file closed by `__del__` (`urllib.error.HTTPError`) as unraisable**: `with exc:`, `gc.collect()` in the test. **`os.killpg` on an exited, unreaped group is `ESRCH` (Linux) or `EPERM` (macOS)**: catch both. Wait for a condition, never a fixed sleep.
+- **Run the whole suite before a PR**; **fail-fast CI hides legs**: read the cancelled jobs.
+- **CI installs the newest release in a declared range, on another interpreter patch version**: compare the CI log's versions with yours before a push ([detail](working-docs/implementation/recurring-bug-patterns-ci-matrix.md)).
+- **Tool traps**: Actions substitutes `${{ }}` even in `run:` comments (put examples above `env:`); pip's `--no-build-isolation` is invocation-global (no self-referential local install beside other packages); never start a wrapped Markdown code-span line with `<` (an HTML block).
+- **Parallel agents**: fence file ownership in writing, announce a reversed rule, gate after all land, clean stray files.
 
 ## CLI output
 
-Unix philosophy. Consistent, predictable, parseable.
+Unix philosophy: consistent, predictable, parseable.
 
-- Default: line-delimited, one data point per line. A "data point" is one
-  record/entity, not one field -- a record with several attributes (e.g.
-  one configured fragment's path/role/required/exists/element-count/
-  hash-status/modified-time) is still one data point, and its `KEY=VALUE`
-  pairs belong together on that one line, space-separated (e.g. `PATH=...
-  ROLE=... REQUIRED=... EXISTS=...`), not split one-field-per-line. Only
-  split across lines when there's more than one record to list (one line
-  per record, e.g. one line per configured fragment).
-- Key-value: `KEY=VALUE` -- uppercase KEY, no spaces around `=`. Several
-  `KEY=VALUE` pairs on the same line are fine when they describe the same
-  data point (see above) -- e.g. `FORMAT=%s FILE=%s: ...` for a single
-  per-model-file scanning warning, or `pitloom fragment list`'s one line
-  per configured fragment.
-- Three levels reach stderr, every line starting with exactly one:
-  `ERROR: <short description>`, `WARNING: <short description>`,
-  `INFO: <short description>`. Nothing else is grep-able output -- a
-  message doesn't get a second competing tag, and isn't split across a
-  tagged line and an untagged continuation line.
-  - `ERROR:` -- via the CLI's own `print(..., file=sys.stderr)` calls
-    (`cli_error_handler` in `cli/commands/utils.py` adds it
-    automatically around any raised exception). Fatal to the current
-    operation.
-  - `WARNING:` -- a "no silent deviations" decision or a recovered,
-    non-fatal problem. Internal `logging.warning()` calls get this
-    prefix automatically.
-  - `INFO:` -- a normal status update worth a human seeing (e.g. "SBOM
-    generation skipped: hook disabled"), not an error or a deviation.
-    Internal `logging.info()` calls get this prefix automatically.
-  - `logging.debug()` stays a developer-only diagnostic -- never
-    prefixed, never reaches stderr in a normal invocation.
-  - All three are wired up once, identically, by
-    `pitloom.logging_config.configure_logging()` -- every CLI command,
-    the Hatchling build hook, and every public library-API entry point
-    (`generate_project_sbom()`, etc.) call it first, so the same
-    `log.warning(...)` call looks identical regardless of which one
-    invoked Pitloom. A new entry point that skips this call is a bug,
-    not a style choice.
-- Within one subsystem, prefer a shared, literal sub-prefix so its
-  messages are easy to compare/grep as a group (e.g. `Registry: ...` for
-  every `pitloom.ids`/`IdRegistry` warning, `FORMAT=%s FILE=%s: ...` for
-  per-model-file scanning warnings) -- match an existing sibling
-  message's wording before inventing a new phrasing for the same kind of
-  event. Not a single global schema across unrelated subsystems: forcing
-  one would make many messages read unnaturally for no parsing benefit
-  beyond the `LEVEL:` tag itself, which is the one prefix every consumer
-  (grep, `caplog`) actually keys on.
-- Messages get trimmed to essentials.
+- Default: line-delimited, one data point per line. A data point is one record/entity, not one field: its attributes are `KEY=VALUE` pairs (uppercase KEY, no spaces around `=`) on one space-separated line.
+- Stdout is data only (`--help`/`--version` excepted): `KEY=VALUE` lines from `pitloom.cli.kv_output.print_kv()`, or the SBOM itself for `-o -` (`_sbom_io.write_stdout_lf()`); counts, summaries, hints and `-v` details go to stderr as `INFO:`. A value that may hold a space goes last.
+- Three levels reach stderr, each line starting with one of `ERROR: ` (fatal; `print_error()` with the exception's `[code]`, `cli_error_handler` wraps any raised exception), `WARNING: ` (a "no silent deviations" decision or a recovered problem) or `INFO: ` (status); `logging.warning()`/`info()` add it. No second tag, no untagged continuation line; `logging.debug()` is never prefixed, never on stderr normally.
+  - `pitloom.logging_config.configure_logging()` wires all three identically; every CLI command, the hook and every public library-API entry point must call it first. Skipping it is a bug.
+- Within one subsystem use a shared literal sub-prefix (`ID registry: ...`) and match a sibling's wording before inventing one. The `LEVEL:` tag is the one prefix every consumer keys on until the catalogue is built.
+- **The message catalogue is the contract with the skills** (its level, condition, lines and advice are an interface). Adding or changing a message: reuse an existing code first (`src/pitloom/messages/`, `docs/message-codes*.md`); say it through `pitloom.messages` (code `family[/variant]`, by cause, as `pitloom_code`), never a bare `log.*`, `raise ValueError("...")` or `print_error("...")`; shape `LEVEL: [SUBJECT=value: ]CONDITION[; ACTION]`; attacker text through the field writers; a programming error raises `InternalError`. Change it, the generated reference and skill quotes together. Before handoff `python -m scripts.message_inventory --check`, `python scripts/generate_message_reference.py --check` and `pytest tests/messages tests/test_message_ratchet.py` pass; the uncoded count only falls. Steps, traps: [message-catalogue-agent-rules.md](working-docs/implementation/message-catalogue-agent-rules.md); plan: [message-catalogue-and-skills.md](working-docs/design/message-catalogue-and-skills.md).
 
 ## Python
 
-- Min version: Python 3.10. No syntax/features unavailable before 3.10 unless via `__future__`.
-- No `A | B` union syntax outside `TYPE_CHECKING` blocks below 3.10.
-- Verify types with mypy (strict=true). Use pyright/pytype for second opinions.
-- **Untyped third-party dependency**: before adding an `ignore_missing_imports`/`ignore-missing-imports` override (mypy `[[tool.mypy.overrides]]`, `[tool.pyrefly] ignore-missing-imports`, etc.), check PyPI for a legitimate, trusted `types-<package>` stub package (the typeshed-maintained ones, e.g. `types-PyYAML`, `types-setuptools`). Add it to the `typecheck` dependency group instead -- real stubs catch genuine type errors an `Any`-blanket override would hide, and (unlike a suppression) don't need re-verifying every time a type checker changes how it treats an unresolvable/stub-less import (e.g. pyrefly 1.2 vs 1.3 disagreeing on whether `ignore-missing-imports` still applies once a module is merely stub-incomplete rather than fully unresolvable). Only fall back to a suppression override when no such stub package exists.
-- Fully qualified names in docstrings for non-stdlib types (e.g., `numpy.ndarray`).
-- No `assert` in production -- tests only.
-- All config in `pyproject.toml` where possible.
-- No wildcard imports (e.g., `from module import *`). Always use explicit imports.
-- **Import order**: Groups: stdlib -> third-party -> local, alphabetically within each. Don't reorder imports with comments explaining required order (circular import/init constraint). Use `ruff check --fix --select I` to automate this.
-- Type completeness: All visible class vars, instance vars, methods, params, and return types must be annotated. Generic base classes must have type args specified. (Except simple literals, enum members, and standard dunders).
+- Min version 3.10: no later syntax/features unless via `__future__`; no `A | B` unions outside `TYPE_CHECKING` blocks.
+- Verify types with mypy (strict=true); pyright/pytype as second opinions.
+- **Untyped third-party dependency**: add a trusted `types-<package>` stub to the `typecheck` group; an `ignore_missing_imports` override only if none exists. Why: [rationale](working-docs/implementation/agents-md-rationale.md#python).
+- Fully qualified names in docstrings for non-stdlib types.
+- No `assert` in production (tests only). No wildcard imports. All config in `pyproject.toml` where possible.
+- **Import order**: stdlib -> third-party -> local, alphabetical within each; do not reorder imports that a comment says must stay in order (circular import/init). `ruff check --fix --select I` automates it.
+- Type completeness: annotate visible class/instance vars, methods, params and returns; give generic bases type args (not simple literals, enum members, dunders).
 
 ## Cross-platform compatibility
 
-- Pitloom must work seamlessly across Windows, macOS, and Linux.
-- Always use `pathlib.Path` for file resolution and manipulation.
-- `/tmp/` and POSIX-directories are not exist on Windows.
+- Must work on Windows, macOS and Linux. Use `pathlib.Path` for paths. `/tmp/` and POSIX directories do not exist on Windows.
+- **Dry-run Windows when you cannot run it**: read each path test as Windows would (separators, case, POSIX-only APIs, `..` collapsed before the open, symlink privilege); emulate with `PureWindowsPath`/`ntpath`; put it in each review agent's brief.
 
 ## Linting and formatting
 
-Run and fix all errors before committing. Our linters strictly enforce code style, formatting, unused imports, and complexity thresholds:
+Run and fix all errors before committing:
 
 ```shell
-ruff format
+ruff format examples/ src/ tests/
 ruff check --fix
-pylint
+pylint examples/ src/ tests/ tests/*/
 mypy
 pyright
 pyrefly check
@@ -323,22 +178,14 @@ bandit -r
 flake8
 ```
 
-- Avoid ambiguous variable name (E741).
-- Complexity targets: Returns≤6, Args≤5, Locals≤15, Nesting≤5, Branches≤20, Statements≤80, McCabe≤10, Cognitive≤15.
-  Enforced ceilings in `pyproject.toml`/`.flake8` are currently interim
-  ratchets above some of these targets (`max-args=6`, `max-locals=18`,
-  McCabe=35, Cognitive=60) -- see
-  `working-docs/design/complexity-and-file-size-roadmap.md` for the
-  backlog that has to shrink before each ceiling can drop to its target.
-- Enforce max line length 88 (prefer 80).
-- Sort all imports alphabetically and logically (enforced by `ruff` / `isort`).
-- Remove unused imports and trailing whitespace.
-- Restrict non-ASCII characters to human language messages and diagrams.
-- Place `# pylint: disable=` comments on the preceding line rather than inline to save line length.
+- pylint needs `tests/*/` too (it does not descend into subfolders without `__init__.py`); pass directories, not single files (a file loses its dotted name: false E0402).
+- No ambiguous names (E741). Lines <= 88 (prefer 80).
+- Complexity targets: Returns<=6, Args<=5, Locals<=15, Nesting<=5, Branches<=20, Statements<=80, McCabe<=10, Cognitive<=15. Enforced ceilings (`pyproject.toml`, `.flake8`) are interim ratchets; backlog: `working-docs/design/complexity-and-file-size-roadmap.md`.
+- Pylint suppressions go on the preceding line as `# pylint: disable-next=<msg>`.
 
 ## File headers
 
-All source files must have SPDX tags in this order (alphabetical):
+Source files carry SPDX tags in this order:
 
 ```text
 SPDX-FileCopyrightText: <year> <name>
@@ -346,103 +193,64 @@ SPDX-FileType: SOURCE                # or DOCUMENTATION
 SPDX-License-Identifier: Apache-2.0  # or CC0-1.0 for docs
 ```
 
-For `working-docs/` standalone docs, include `Created` and `Last-Modified` (`YYYY-MM-DD`).
-`SKILL.md` files are the exception: use `#` YAML comments for these headers at the top of the block.
+`working-docs/` standalone docs add `Created` and `Last-Modified` (`YYYY-MM-DD`). `SKILL.md` files use `#` YAML comments for these headers at the block's top.
 
 ## Testing
 
-- **Bug fixes and regressions**: Always add a regression test that fails without the fix and passes with it.
-- **Guard against vacuous passes**: for a "changed input -> unchanged output" test (e.g. stability/idempotency), assert the input actually changed, not just that the output didn't -- a misplaced setup edit can make the test pass without exercising anything.
-- Use pytest patterns. Use `spec`/`autospec` when mocking. Use `@pytest.mark.parametrize`.
-- **Test suite structure**: Adhere to the same file size limits as source code.
-- **Naming**: `test_<area>.py`, 1:1 with the source module. Disambiguate when two source packages could produce the same tail.
-- **Grouping**: Group tests in same-named subfolders under `tests/` mirroring `src/pitloom/<package>/` when a source package's tests grow to 3+ related files. No `__init__.py` needed in test folders.
-- **No non-deterministic assertions**: Never assert against real wall-clock time (`datetime.now()`, `time.time()`, `date.today()`), unseeded random/UUID values, or set/dict iteration order. Use a fixed/frozen timestamp, mock the random source, or sort before comparing. Elapsed-duration checks (e.g. concurrency regression tests bounding `time.monotonic()` deltas) are a different category and fine with a generous bound.
-- **Don't couple tests to undocumented internals**: A `pytest.raises(match=...)` or log-message assertion should target wording the source documents as intentional (a deliberate user-facing error/warning, a documented format's field/member name), not an incidental internal string that could change during a harmless refactor. Prefer a short, stable substring over the full message. SPDX3 field/type assertions must come from the spec (`spdx_python_model.bindings`), not an undocumented Pitloom-internal layout.
-- **Runtime warnings are test failures**: `filterwarnings = ["error"]` (OpenSSF `warnings_strict`) turns every `DeprecationWarning`/`ResourceWarning`/pytest-internal warning into a hard failure -- there is no silent "printed but ignored" path. If a genuinely unavoidable third-party warning appears, add a specific, narrowly-scoped `ignore::` filter entry (module/category-qualified), never a blanket one, and say why in a comment next to it.
-- **Drift-guard test for two independent implementations of the same
-  operation**: when a public-API path and an internal path both do
-  "find then parse" (or similar) over separate code, don't refactor one
-  into the other just to kill the duplication -- add a test asserting
-  both resolve to the exact same result for one shared fixture. Cheap,
-  catches one side changing without the other, no risk to working code.
-- **Adversarial edge-case tests pay off most on tri-state (None/empty/
-  absent) and cascade/tie-break logic**: per new field or merge path,
-  one test per boundary -- declared-but-empty vs. absent, spec-
-  equivalent-but-differently-formatted values (not a real conflict),
-  multiple candidates needing a deterministic tie-break, malformed/
-  truncated input. Catches the bug classes under "Recurring bug
-  patterns" above before real-world input does.
-- **Manual CLI checks (below) complement pytest, not redundant with
-  it**: pytest catches in-process logic bugs; a real CLI run against a
-  hand-crafted adversarial fixture catches what in-process tests can't
-  -- correct `WARNING:` wording/count on real stderr, `--debug`/env-var
-  threading, determinism, CLI/library-API parity. Run both for any
-  change touching a metadata source or reconciliation/cascade logic.
+- **Bug fix**: add a regression test failing without the fix, passing with it.
+- **Guard against vacuous passes**: in a "changed input -> unchanged output" test, assert the input changed.
+- Pytest style; `spec`/`autospec` for mocks.
+- **Keep tests compact**: same coverage and adversarial nature; fold near-duplicates into one `parametrize` (a case per boundary), share fixtures; never drop the only case killing a mutant.
+- **Structure**: naming `test_<area>.py`, 1:1 with the source module (disambiguate tail clashes). Group tests in same-named subfolders mirroring `src/pitloom/<package>/` at 3+ related files (no `__init__.py`).
+- **No non-deterministic assertions**: no real wall-clock time, unseeded random/UUID, or set/dict iteration order; freeze time, mock the source or sort. Generous `time.monotonic()` bounds are fine.
+- **Don't couple tests to undocumented internals**: `raises(match=...)` and log assertions target wording documented as intentional (a short stable substring); SPDX3 field/type assertions come from the spec (`spdx_python_model.bindings`).
+- **Runtime warnings are test failures** (`filterwarnings = ["error"]`): an unavoidable third-party warning gets a narrow module/category-qualified `ignore::` entry with a comment, never a blanket one.
+- **A test fails on an uncoded `INFO:`/`WARNING:`/`ERROR:` line** (not a summary, detail or relay) unless `@pytest.mark.uncoded_output(<regex>)` allows it: [rules](working-docs/implementation/message-catalogue-agent-rules.md).
+- **Drift-guard test for two independent implementations of one operation**: assert both agree on one shared fixture; keep both.
+- **Adversarial edge cases pay most on tri-state (None/empty/absent) and cascade/tie-break logic**: one test per boundary per new field or merge path.
+- **OS coverage in CI is partial on a PR**: Linux runs all tests, Windows/macOS only `-m platform` (`tests/_platform.py`). A new or changed test touching paths, files, processes, encodings, line ends, permissions or packaging: run `pytest <file> -m platform --collect-only -q`; nothing collected: add `pytestmark = pytest.mark.platform` (or extend `OS_USE`); unsure: mark it. Label such a PR `test-all-os`.
+- **Green CI is merge-ready only once the full tests ran on every OS**: the PR has `test-all-os` and the `Unit tests` and `Build wheels` runs for the head SHA started after the label (re-run if not), and each leg's test count is the full suite's; else report "green on the platform subset only", name the label, ask the user. Neither `Unit tests` alone nor the push-to-`main` run counts. Why: [rationale](working-docs/implementation/agents-md-rationale.md#tests-platform-and-ci).
+- **Test tiers, two gates per PR** ([policy](working-docs/implementation/testing-and-review-policy.md)):
+  - Tier 1, between gates and fix rounds: touched tests (`-k`, `--lf`), linters, an SBOM/stderr/`--json` diff vs main; never the full suite or coverage.
+  - Gate A, once reviews converge: full suite (agents' workers <= `nproc`), every CI linter (pyrefly too), each new regression test failing on the base tree, branch coverage of changed files; timing tests use small inputs.
+  - Gate B (Tier 3), at handoff: mutation testing, full manual CLI checks, parity/determinism harness, Windows dry-run, a fresh-context sweep, a fresh read of changed `SKILL.md`s.
+  - Batch review fixes. A main merge where both sides changed only docs (CHANGELOG, generated pages; no code or test) runs the tests reading them, then pushes.
 
 ### Manual CLI integration checks (post-pytest, pre-commit)
 
-pytest exercises functions in-process only -- it doesn't exercise the
-`loom` entry point, subprocess argv parsing, real filesystem/archive I/O,
-or drift between the CLI/library-API/Hatchling-hook/skills surfaces (see
-"Usage surfaces" above). Run 13 checks by hand -- or have an agent run
-them -- against a real project (scratch dir, never the repo tree) after
-any change touching `assemble/`, `extract/`, `core/`, `embed.py`,
-`__main__.py`, or `plugins/hatch.py`, before committing: determinism,
-CLI/library-API/hook parity, embed-wheel/`wheel --embed` parity,
-embed->verify->validate round trip, `--debug`/`PITLOOM_DEBUG` reaching
-every subcommand, skills/plugin surface drift, fragment merge
-determinism, offline-mode zero-network-calls, registry round trip,
-`--allow-build` with/without/ground-truth parity, and a setting that
-changes no bytes (`--content-type-method`) still reaching `project` and
-`embed-wheel`, no implicit config for a non-project target, and an
-sdist reading its own config as its unpacked directory does.
-Full commands for each in
-[working-docs/implementation/manual-cli-checks.md](working-docs/implementation/manual-cli-checks.md).
-Run them all with `.venv/bin/python scripts/manual_cli_checks` (add
-`--network` for the network ones): it also runs the declared CLI matrix
-(subcommand x option x environment variable) and order-dependent command
-sequences. A new CLI option or subcommand must get an entry in
-`scripts/manual_cli_checks/_matrix_plan.py` -- `M/completeness` fails in
-CI until it does.
+`.venv/bin/python scripts/manual_cli_checks` covers what in-process pytest misses (entry point, argv, real I/O, surface drift). Skip it for a docs-, tests- or `working-docs/`-only change; Gate A touching `assemble/`, `extract/`, `core/`, `embed.py`, `__main__.py` or `plugins/hatch.py`: that area's `--only` set ([when to run](working-docs/implementation/manual-cli-checks.md#when-to-run)); Gate B, and after a main merge with code: the full run (`-j` <= `nproc`).
+
+A new CLI option or subcommand needs an entry in `scripts/manual_cli_checks/_matrix_plan.py` (else CI fails `M/completeness`).
 
 ## Shell scripts
 
-- Account for GNU/BSD/macOS/Unix tool differences.
-- Defensive variable expansion; quote paths and variables.
-- **Composite-action scripts** (`scripts/action/`, tested by `tests/scripts/action/` against stub programs): CI lints only `examples/ src/ tests/`, so run the linters, `shellcheck -x` and `actionlint` on `scripts/` by hand. Notes: [github-action.md](working-docs/implementation/github-action.md).
-- **Windows Git Bash / macOS bash 3.2**: native Windows Python ends lines with CR that `$(...)` keeps; Git Bash has no `/dev/stderr`; bash 3.2 has no `readarray` and is quadratic on `${x//pat/}`. Normalise `GITHUB_ACTION_PATH` backslashes; keep `*.sh` and `action.yml` LF (`.gitattributes`).
-- **Never let a step log tool output raw**: a `::` line is run as a workflow command. Fence the echo with `::stop-commands::<random token>`; the runner does not order stdout against stderr, so fence, echo and annotations must share one stream.
+- Account for GNU/BSD/macOS tool differences; defensive variable expansion; quote paths and variables.
+- **Composite-action scripts** (`scripts/action/`): CI lints only `examples/ src/ tests/`; run the linters, `shellcheck -x` and `actionlint` on `scripts/` by hand. Notes: [github-action.md](working-docs/implementation/github-action.md).
+- **Windows Git Bash / macOS bash 3.2**: strip the CR `$(...)` keeps from Windows Python; no `/dev/stderr`, `readarray` or `${x//pat/}` on long input; normalise `GITHUB_ACTION_PATH` backslashes; keep `*.sh`, `action.yml` LF.
+- **Never let a step log tool output raw**: a `::` line runs as a workflow command. Fence the echo with `::stop-commands::<random token>`; fence, echo and annotations must share one stream.
 
 ## Naming
 
-- **Python module leading underscore**: a module gets a leading underscore (e.g. `_common.py`) when nothing outside its own package directory imports it. No prefix (e.g. `wheel.py`) when something outside the package imports it. Check actual importers (`grep`) or public API markers before renaming.
-- Consult Schema.org, NIEM Model, FIBO, and OBO Foundry for ontology naming.
+- **Python module leading underscore** when nothing outside its package directory imports it; none when something does.
+- Consult Schema.org, NIEM Model, FIBO and OBO Foundry for ontology naming.
 
 ## SPDX / Output Specifics
 
-- SPDX 3 JSON: follow canonical serialization and RFC 8785.
-- JSON-LD: follow RDF canonicalization.
-- Dates: ISO 8601. Timezone: UTC+0.
-- **`spdx3` vocabulary terms are plain `str`, not enum instances**: `spdx3.RelationshipType`/`RelationshipCompleteness`/etc. members (e.g. `spdx3.RelationshipCompleteness.complete`) are `str`-valued NamedIndividual IRIs, not instances of an enum type. Type a parameter accepting one as `str`, never as the class name -- `spdx3.RelationshipCompleteness | None` fails mypy since the actual runtime value is `str`.
+- SPDX 3 JSON: canonical serialisation and RFC 8785. JSON-LD: RDF canonicalization. Dates: ISO 8601, UTC+0.
+- **Format gaps go in a ledger**: a fact a format or mapping cannot record precisely gets an entry in `working-docs/design/sbom-format-gaps.md` in the same change; never work around a gap silently.
+- **`spdx3` vocabulary terms are plain `str`** (`RelationshipType`/`RelationshipCompleteness` members are IRIs, not enum instances): type a parameter as `str`, never as the class.
 
 ## Writing style
 
-- British English for docs, comments, text. American English for code only.
-- IETF verbal forms (RFC 2119/8174) for internet/web/semantic web projects; ISO verbal forms for SPDX docs.
-- Code comments must direct, concise and about current implementation. Do not discuss history. Legimate current behavior vs alternative design is ok.
-- **PR text defaults** (when a request for a PR title/summary/description gives no style or length; an explicit per-request limit overrides): title <= 60 chars, no markdown; summary <= 280 chars, concise bullets, markdown allowed; description <= 600 chars, concise, structured, with a short rationale/why. Count characters before presenting. Give each in its own fenced code block, copy-paste ready.
+- British English for docs, comments and text. American spelling only for code identifiers and for field, key, type or file-format names a specification fixes exactly.
+- IETF verbal forms (RFC 2119/8174) for internet/web/semantic-web projects; ISO verbal forms for SPDX docs.
+- Code comments are direct, concise and about the current implementation; no history. Legitimate current behaviour vs an alternative design is fine.
+- **No invisible or uncommon characters in source**: write an escape (`\u200b`, `\ufeff`, `\x1b`) for an invisible space, BOM, bidi mark or control character; in comments and docstrings `--`, `-`, straight quotes, `...`, `->`, not their typographic forms (they defeat grep). Non-ASCII only in human-language messages and diagrams. Why: [rationale](working-docs/implementation/agents-md-rationale.md#writing-style).
+- **Product name**: write LicenseID, never licenseid, for the product in prose; lowercase `licenseid` only for the package, command, import, requirement or an identifier.
+- **PR text defaults** (an explicit limit overrides): title <= 60 chars, no markdown; summary <= 280 chars, concise bullets, markdown allowed; description <= 600 chars, structured, with a short rationale. Count characters; use code blocks.
 
 ## Boundaries
 
-**Ask before doing:**
+**Ask before doing:** large cross-package refactors; new dependencies with broad impact; destructive data or migration changes.
 
-- Large cross-package refactors.
-- New dependencies with broad impact.
-- Destructive data or migration changes.
-
-**Never:**
-
-- Edit generated files by hand when generation workflow exists.
-- Use destructive git operations unless explicitly requested.
-- Auto-commit changes; leave all changes uncommitted in the working directory for the user to review and commit manually, unless they explicitly request otherwise.
+**Never:** edit generated files by hand when a generation workflow exists; use destructive git operations unless explicitly requested; auto-commit (leave all changes uncommitted for the user to review and commit, unless they explicitly ask).

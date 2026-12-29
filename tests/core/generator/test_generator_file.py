@@ -1,14 +1,24 @@
-# ruff: noqa: F403, F405
+# SPDX-FileContributor: Arthit Suriyawongkul
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for software_File elements built by build()."""
+
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import cast
 
-from pitloom.assemble.spdx3.document import build
-from pitloom.core.creation import CreationMetadata
+import pytest
+
 from pitloom.core.document import DocumentModel
-from pitloom.core.project import ProjectFile, ProjectMetadata
-from pitloom.ids import FileEntry, IdRegistry
+from pitloom.core.project import FilesOrigin, ProjectFile, ProjectMetadata
+from pitloom.id_registry import FILE_TYPE
+from tests._assembling import build
+from tests._license_graph import license_elements, license_value
+from tests.registry_helpers import make_registry
 
 from ...conftest import fake_build_and_read_path
 from ..conftest import (
@@ -20,7 +30,7 @@ from ..conftest import (
 
 def test_build_file_native_copyright_and_declared_license() -> None:
     """A file's own SPDX-FileCopyrightText/License-Identifier tags set
-    native fields directly; the license relationship is hasDeclaredLicense,
+    native fields directly; the licence relationship is hasDeclaredLicense,
     never hasConcludedLicense (a file's own tag always is its own claim,
     nothing to classify against)."""
     files = [
@@ -46,29 +56,21 @@ def test_build_file_native_copyright_and_declared_license() -> None:
     assert isinstance(license_targets, list)
     license_target_id = license_targets[0]
     license_elem = next(
-        e
-        for e in graph
-        if e.get("type") == "simplelicensing_SimpleLicensingText"
-        and e.get("spdxId") == license_target_id
+        e for e in license_elements(graph) if e.get("spdxId") == license_target_id
     )
-    assert license_elem["simplelicensing_licenseText"] == "MIT"
+    assert license_elem["type"] == "simplelicensing_LicenseExpression"
+    assert license_value(license_elem) == "MIT"
 
 
 def test_build_file_absolute_physical_path_uses_distribution_path_in_provenance() -> (
     None
 ):
-    """Regression: a build-and-read-discovered file's ``physical_path``
-    is an absolute path into a ``tempfile.mkdtemp()`` directory that
-    differs every run (see ``ProjectFile.physical_path``'s docstring and
-    ``_models_wheel_build_and_read.py``) -- emitting it verbatim into a
-    "Source: ..." provenance string breaks CLAUDE.md's "SBOM output"
-    determinism invariant, since two runs of an unchanged project would
-    then never be bit-for-bit identical. Confirmed live via a real
-    ``--allow-build`` run against a synthetic uv_build project before
-    this fix: two runs' emitted ``comment``/Annotation ``source`` fields
-    differed only in the temp directory's random suffix. The fix uses
-    ``distribution_path`` (always deterministic) instead of
-    ``physical_path`` whenever the latter is absolute."""
+    """A build-and-read-discovered file's ``physical_path`` is an absolute
+    path into a ``tempfile.mkdtemp()`` directory that differs every run (see
+    ``ProjectFile.physical_path`` and ``_models_wheel_build_and_read.py``).
+    Emitting it verbatim into a "Source: ..." provenance string would break
+    the SBOM determinism invariant, so ``distribution_path`` is used
+    whenever ``physical_path`` is absolute."""
     files = [
         ProjectFile(
             physical_path=fake_build_and_read_path("abc123", "pkg", "tagged.py"),
@@ -85,8 +87,12 @@ def test_build_file_absolute_physical_path_uses_distribution_path_in_provenance(
 
     assert "pitloom-build-and-read" not in comment
     assert comment == (
-        "Metadata provenance: copyright_text: Source: pkg/tagged.py | "
-        "Field: SPDX-FileCopyrightText"
+        "Metadata provenance/2: copyright_text: Source: pkg/tagged.py | "
+        "Kind: artifact-content | Location: SPDX-FileCopyrightText | "
+        "Asserter: originator | Basis: declared; "
+        "license: Source: pkg/tagged.py | Kind: artifact-content | "
+        "Location: SPDX-License-Identifier | Asserter: originator | "
+        "Basis: declared | Value: MIT"
     )
 
     fields = _annotation_fields_for(graph, file_elem["spdxId"])
@@ -97,7 +103,7 @@ def test_build_file_absolute_physical_path_uses_distribution_path_in_provenance(
     license_rels = [r for r in relationships if r.get("from") == file_elem["spdxId"]]
     license_target_id = cast("list[str]", license_rels[0]["to"])[0]
     license_elem = next(e for e in graph if e.get("spdxId") == license_target_id)
-    assert license_elem["simplelicensing_licenseText"] == "MIT"
+    assert license_value(license_elem) == "MIT"
 
 
 def test_build_file_absolute_physical_path_is_deterministic_across_runs() -> None:
@@ -105,9 +111,7 @@ def test_build_file_absolute_physical_path_is_deterministic_across_runs() -> Non
     ``physical_path`` -- as two separate ``--allow-build`` runs of the
     same unchanged project would produce, since ``tempfile.mkdtemp()``
     picks a fresh random directory name each time. The two runs' graphs
-    must be identical, guarding against the exact non-determinism bug
-    fixed alongside this test (see the sibling test above for the full
-    failure mode)."""
+    must be identical (see the sibling test above for the failure mode)."""
     common_kwargs = {
         "distribution_path": "pkg/tagged.py",
         "digest_sha256": "a" * 64,
@@ -161,16 +165,16 @@ def test_build_file_primary_purpose_and_content_type_independent() -> None:
     assert fields is not None
     # declared: no Method segment recorded.
     assert "method" not in fields["file_type"]
-    # detected: Method segment present, distinct field key from file_type.
-    assert fields["content_type"]["method"] == "extension_guess"
+    # Pitloom's own: a method and its technique, under a key of its own.
+    assert fields["content_type"]["technique"] == "file-extension"
 
 
 def test_build_file_content_type_config_override_is_sbom_author_supplied() -> None:
     """A [[tool.pitloom.content-type.override]] match
     (content_type_method="config_override") sets contentType natively,
-    same as a detected value, but records role sbomAuthorSupplied in
-    provenance -- never magika_content_detection/extension_guess,
-    since Pitloom didn't detect anything for this file."""
+    same as a detected value, but its claim is the SBOM author's, with no
+    method: Pitloom didn't detect anything for this file. One built in
+    code names the script that built it."""
     files = [
         ProjectFile(
             physical_path="vendor/lib.bin",
@@ -187,9 +191,13 @@ def test_build_file_content_type_config_override_is_sbom_author_supplied() -> No
 
     fields = _annotation_fields_for(graph, file_elem["spdxId"])
     assert fields is not None
-    assert fields["content_type"]["role"] == "sbomAuthorSupplied"
-    assert "method" not in fields["content_type"]
-    assert "tool" not in fields["content_type"]
+    source = fields["content_type"].pop("source")
+    assert source.endswith(".py")
+    assert fields["content_type"] == {
+        "kind": "caller",
+        "asserter": "sbom-author",
+        "basis": "declared",
+    }
 
 
 def test_build_file_unmapped_file_type_goes_to_summary_not_content_type() -> None:
@@ -221,7 +229,7 @@ def test_build_file_unmapped_file_type_goes_to_summary_not_content_type() -> Non
 
 
 def test_build_file_primary_purpose_never_inferred_from_content_type() -> None:
-    """Regression guard: a resolved content_type must never backfill
+    """A resolved content_type must never backfill
     primaryPurpose, even when file_type is absent entirely -- SoftwarePurpose
     is about usage, not content, per the SPDX 3 spec."""
     files = [
@@ -260,8 +268,8 @@ def test_build_file_contributors_only_in_summary_never_native() -> None:
 
     fields = _annotation_fields_for(graph, file_elem["spdxId"])
     assert fields is not None
-    assert "Alice" not in fields["file_contributors"]["source"]
-    assert "Bob" not in fields["file_contributors"]["source"]
+    assert "Alice" not in fields["file_contributor"]["source"]
+    assert "Bob" not in fields["file_contributor"]["source"]
 
 
 def test_build_file_summary_combines_contributors_and_file_type_sorted() -> None:
@@ -287,7 +295,7 @@ def test_build_file_summary_combines_contributors_and_file_type_sorted() -> None
 
 def test_build_file_no_header_data_emits_nothing_extra() -> None:
     """A file with no header-derived data at all gets no summary, no
-    Annotation, no license relationship, and no native copyright/purpose/
+    Annotation, no licence relationship, and no native copyright/purpose/
     contentType fields -- matches today's pre-feature output exactly."""
     files = [
         ProjectFile(
@@ -308,18 +316,19 @@ def test_build_file_no_header_data_emits_nothing_extra() -> None:
     assert not [r for r in relationships if r.get("from") == file_elem["spdxId"]]
 
 
-def test_add_package_files_falls_back_to_distribution_path_lookup() -> None:
-    """A registry entry keyed by distribution_path (the only path an
-    auto-harvested ``software_File`` element can carry -- see
-    `pitloom.ids.IdRegistry.harvest`) is still found, even though the
-    live-scan lookup tries physical_path first. Without this fallback, a
-    src/-layout project (physical_path != distribution_path) would never
-    match auto-harvested file entries, silently defeating cross-run id
-    stability for exactly the most common Python project layout."""
+@pytest.mark.parametrize("in_root", [True, False], ids=["in-root", "no-project"])
+def test_add_package_files_finds_held_layout_alias(
+    tmp_path: Path, in_root: bool
+) -> None:
+    """A registry entry keyed by distribution_path (a wheel's harvest) is
+    the layout alias of a src/-layout project file's key: found, by equal
+    content, when the project lies in the registry's root; with no project
+    directory the file is looked up by its physical path alone."""
     registered_id = "https://spdx.org/spdxdocs/pinned-1#File-9"
-    registry = IdRegistry(
+    registry = make_registry(
+        {(FILE_TYPE, "pkg/mod.py"): (registered_id, "a" * 64)},
         namespace="https://spdx.org/spdxdocs/pinned-1",
-        files={"pkg/mod.py": FileEntry(spdx_id=registered_id, sha256="a" * 64)},
+        project_root=tmp_path,
     )
     files = [
         ProjectFile(
@@ -329,18 +338,21 @@ def test_add_package_files_falls_back_to_distribution_path_lookup() -> None:
         )
     ]
     project = ProjectMetadata(name="fallback-project", version="1.0.0", files=files)
-    doc = DocumentModel(project=project, creation_metadata=CreationMetadata())
+    origin = FilesOrigin(project_dir=tmp_path if in_root else None)
+    doc = DocumentModel(project=project, files_origin=origin)
 
     exporter = build(doc, registry=registry)
     graph = json.loads(exporter.to_json())["@graph"]
     file_elem = _find_file_element(graph, "pkg/mod.py")
 
-    assert file_elem["spdxId"] == registered_id
+    assert (file_elem["spdxId"] == registered_id) is in_root
+    key = exporter.registry_keys[str(file_elem["spdxId"])]
+    assert key == (FILE_TYPE, "src/pkg/mod.py")
 
 
 def test_build_file_shared_license_dedupes_to_one_element() -> None:
     """Two files declaring the same SPDX-License-Identifier reuse one
-    SimpleLicensingText element, with two separate relationships."""
+    LicenseExpression element, with two separate relationships."""
     files = [
         ProjectFile(
             physical_path="pkg/a.py",
@@ -357,15 +369,10 @@ def test_build_file_shared_license_dedupes_to_one_element() -> None:
     ]
     graph = _build_graph_for_files(files)
 
-    license_elements = [
-        e
-        for e in graph
-        if e.get("type") == "simplelicensing_SimpleLicensingText"
-        and e.get("simplelicensing_licenseText") == "Apache-2.0"
-    ]
-    assert len(license_elements) == 1
+    apache = [e for e in license_elements(graph) if license_value(e) == "Apache-2.0"]
+    assert len(apache) == 1
 
-    license_spdx_id = license_elements[0]["spdxId"]
+    license_spdx_id = apache[0]["spdxId"]
     declared_rels = [
         e
         for e in graph

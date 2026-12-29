@@ -1,6 +1,6 @@
 ---
 Created: 2026-08-11
-Last-Modified: 2026-09-21
+Last-Modified: 2026-12-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -12,39 +12,36 @@ Use this when you're calling Pitloom from Python code you control --
 a build script, a notebook, or a training/evaluation pipeline that wants
 to record its own provenance as it runs.
 
-Three different needs, three different entry points:
+Three entry points:
 
 - **[Generator functions](#generator-functions)** -- call `generate()` (or
   a target-specific function) to produce a full SBOM, the same output
   `loom project`/`loom model`/`loom env` produce on the [CLI](cli.md).
 - **[Standalone enrichment](#standalone-enrichment)** -- call
-  `enrich_model()` to fill AI-model metadata gaps (license, datasets) from
-  a local README/model-card's YAML frontmatter, writing a mergeable
-  fragment -- no code annotation needed, the Python equivalent of `loom
-  enrich`.
-- **[Tracking decorator](#tracking-decorator)** -- annotate a training or
+  `enrich_model()` to read a local README/model-card's YAML frontmatter
+  (licence, datasets, base models) into a mergeable fragment, with their
+  `hasDeclaredLicense`, `trainedOn` and `descendantOf` links
+  -- no code annotation needed, the Python equivalent of `loom enrich`.
+- **[Tracking decorator](python-api-tracking.md)** -- annotate a training or
   evaluation script with `@loom.run(...)` to emit a small SPDX fragment
   describing what that run produced, to be merged into the SBOM later.
 
+To embed an SBOM in a built wheel from code, see [Wheel SBOMs from
+Python](wheel-sbom-from-python.md).
+
 See the [API reference](api.md) for exact call signatures, parameter
 types, and defaults, generated from the docstrings.
+
+See also: [Python API: remote targets](python-api-remote.md) (Git URL,
+PyPI URL and Hugging Face targets) and [Python API: tracking
+decorator](python-api-tracking.md) (`loom.run`).
 
 ## Installation
 
 ```bash
 pip install pitloom
-```
-
-Install with AI model metadata extraction support:
-
-```bash
-pip install "pitloom[ai]"
-```
-
-Install with extra content type detection:
-
-```bash
-pip install "pitloom[content-type]"
+pip install "pitloom[ai]"            # AI model metadata extraction
+pip install "pitloom[content-type]"  # content type detection (magika)
 ```
 
 ## Generator functions
@@ -59,7 +56,9 @@ generate(Path("/path/to/project"), output_path=Path("sbom.spdx3.json"))
 ```
 
 `generate()` always returns the SBOM as a JSON string; pass `output_path`
-to also write it to disk.
+to also write it to disk, or `"-"` (or `Path("-")`) to write it to standard
+output, as `-o -` does. Every generator and `embed_wheel_sbom()` read
+`output_path` this way.
 
 ### Usage details
 
@@ -82,6 +81,12 @@ generate_project_sbom(
 )
 ```
 
+A project in a Git repository, or a release on PyPI, is read through its URL
+with `generate()` or a target-specific function (`generate_git_sbom()`,
+`generate_pypi_sbom()`); a URL can name an AI model too. The options,
+the errors and the safety rules are in [Python API: remote
+targets](python-api-remote.md).
+
 When a supported lock file (`pylock.toml`, `uv.lock`, `poetry.lock`,
 `pdm.lock`, `Pipfile.lock`, or pinned `requirements.txt`) is present
 next to `pyproject.toml`, project generation automatically resolves and
@@ -99,92 +104,124 @@ below.
 ### Explicit config (`pitloom_config=`)
 
 Every generator function (`generate()`, `generate_project_sbom()`,
-`generate_wheel_sbom()`, `generate_model_sbom()`, `generate_env_sbom()`,
-`enrich_model()`) and `embed_wheel_sbom()` take `pitloom_config=`, the
-library equivalent of the CLI's `--config FILE` -- pass an already-built
-`PitloomConfig` instead of a path. It **replaces** the target's own
-`[tool.pitloom]` outright, not merges with it: a field the given
-`PitloomConfig` leaves at its default reverts to the default, not to
-whatever the target's own config would have set. On a target with no
-`[tool.pitloom]` of its own (a wheel, an installed environment, a model
-file, `enrich_model()` without `project_target=`), it is the *only*
-config that call can ever get -- nothing is read from the current
-directory. See [Where settings come from in
-Configuration](configuration.md#where-settings-come-from) for the full
-per-surface table.
+`generate_wheel_sbom()`, `generate_model_sbom()`, `generate_env_sbom()`, the
+Git and PyPI URL ones, `enrich_model()`) and `embed_wheel_sbom()` take
+`pitloom_config=`, the library equivalent of `--config FILE`: an already-built
+`PitloomConfig`. It **replaces** the target's own `[tool.pitloom]` outright: a
+field left at its default reverts to the default, not to what the target's
+config would set. On a target with no `[tool.pitloom]` of its own (a wheel, an
+installed environment, a model file, `enrich_model()` without
+`project_target=`) it is the *only* config that call can get: nothing is read
+from the current directory. See [Where settings come
+from](configuration.md#where-settings-come-from).
 
-On `generate_project_sbom()` specifically, passing `pitloom_config=`
-*together with* `project_metadata=` skips re-reading the project
-entirely (the caller is asserting the two are already consistent, e.g.
-re-using a prior resolution); passing `pitloom_config=` alone still
-re-reads `project_target`'s metadata fresh, but with the project's own
-`[tool.pitloom]` replaced by the value given -- that replaced config is
-not parsed, so an invalid one in the project (or inside an sdist) does
-not fail the call. An sdist's own config is read as its unpacked
-directory's is (see [Where settings come
-from](configuration.md#where-settings-come-from)).
+A `PitloomConfig` checks its sizes (`max_dataset_hash_bytes`,
+`max_model_extract_bytes`, `max_download_bytes`,
+`provenance_max_source_metadata_bytes`) when it is made, before anything is
+read: not an integer raises `TypeError`, one the option does not take
+`ValueError`, both `option-invalid`.
 
-`max_source_metadata_bytes=` is also new on `generate()`,
-`generate_wheel_sbom()`, `generate_env_sbom()` and
-`generate_model_sbom()` -- the same byte cap as
-`--max-source-metadata-bytes` on the CLI (see [Metadata
-provenance](metadata-provenance.md)).
+On `generate_project_sbom()`, `pitloom_config=` *with* `project_metadata=`
+skips re-reading the project (the caller asserts the two are consistent);
+`pitloom_config=` alone re-reads `project_target`'s metadata with the project's
+own `[tool.pitloom]` replaced by the value given. The replaced config is not
+parsed, so an invalid one in the project (or inside an sdist) does not fail the
+call. An sdist's own config is read as its unpacked directory's is.
 
-A relative `registry=` path resolves against the project directory for
-a project directory target (and `embed_wheel_sbom(project_dir=...)`),
-and against the current directory for any other target, an sdist
-included. The CLI makes `--registry`
-absolute against the current directory first, so there it always means
-the file under the current directory.
+Other arguments that mirror a CLI flag or config key:
 
-Pass `build_options=BuildOptions(allow=True)` to
-`generate()`/`generate_project_sbom()` to let Pitloom invoke a project's
-own PEP 517 build backend to discover its real file list, when static
-discovery has no module for the backend (e.g. `uv_build`) or a supported
-backend's own static discovery fails -- see
-[`--allow-build`](allow-build.md) for the full security rationale, which
-applies identically here. Unlike
-`use_lockfile` above, it has **no** `[tool.pitloom]` config-file
-equivalent and must be passed explicitly every call -- there is no
-config layer for a scanned project to silently opt itself into.
+- `max_source_metadata_bytes=` (`generate()`, `generate_project_sbom()`,
+  `generate_wheel_sbom()`, `generate_env_sbom()`, `generate_model_sbom()`,
+  the Git and PyPI URL ones): `--max-source-metadata-bytes`; see [Metadata
+  provenance](metadata-provenance.md).
+- `scan_model_usage=` (`generate()`, `generate_project_sbom()`,
+  `generate_wheel_sbom()`, the Git and PyPI URL ones;
+  `ConfigOverrides.scan_model_usage` for
+  `embed_wheel_sbom()`, with or without `project_dir=`): `--scan-model-usage`.
+  Other targets warn that it has no effect.
+- `trust_model_files=True` (`generate()`, `generate_wheel_sbom()`,
+  `generate_git_sbom()`, `generate_git_project_sbom()`,
+  `generate_pypi_sbom()`; `ConfigOverrides.trust_model_files` for
+  `embed_wheel_sbom()` without
+  `project_dir=`): `--trust-model-files`, for a wheel or Git repository you
+  trust only. It has no config key, so a config cannot opt in. Never set it
+  from a request a third party can make (a service that takes repository or
+  wheel URLs): a hostile model file can crash or hang the process. Other
+  targets warn that it has no effect.
+- `provenance_scan=ProvenanceScanOptions(...)`
+  (`pitloom.core.provenance_scan_options`; `generate()`,
+  `generate_project_sbom()`, `generate_model_sbom()`, `enrich_model()`;
+  `ConfigOverrides.provenance_scan` for `embed_wheel_sbom()` with
+  `project_dir=`): `--provenance-scan`, with `command=` and `timeout=` for
+  its two companions. Opt-in, with no config key: the Model Provenance Kit
+  loads the model's weights, so set it only for models you trust and never
+  from a request a third party can make. A kit that is not there, is refused
+  or cannot be started raises; a Git URL and the other targets warn that it
+  has no effect. See [Model Provenance Kit](model-provenance-kit.md).
+- `max_model_extract_bytes=` (`generate()`, `generate_wheel_sbom()`,
+  `generate_pypi_sbom()`;
+  `ConfigOverrides.max_model_extract_bytes` for `embed_wheel_sbom()` without
+  `project_dir=`): `--max-model-extract-bytes`, the per-model ceiling of a
+  wheel's model scan; it wins over `pitloom_config=`'s
+  `max-model-extract-bytes`. Other targets warn that it has no effect; on every
+  target a value that is not an integer (`True` and `"5"` included) raises
+  `TypeError` and one below 1 or over 2^63-1 `ValueError`, both `option-invalid`.
+- `max_download_bytes=` (`generate()`, `generate_wheel_sbom()`,
+  `generate_project_sbom()`, `generate_pypi_sbom()`, `generate_git_sbom()`,
+  `generate_git_project_sbom()`, `generate_model_sbom()`):
+  `--max-download-bytes`, the cap on a file downloaded from a PyPI URL, on
+  the disk a Git URL's checkout takes, and on each metadata file of a
+  Hugging Face model (512 MiB by default); it wins over `pitloom_config=`'s
+  `max-download-bytes`. Other targets warn that it has no effect; on every
+  target a value that is not an integer (`True` and `"5"` included) raises
+  `TypeError` and one below 1 or over 2^63-1 `ValueError`, both `option-invalid`.
+- `credentials=CredentialPolicy(...)` (every generator function,
+  `loom.Run`; `ConfigOverrides.credentials` for `embed_wheel_sbom()`;
+  `generate_merged_sbom()`, keyword only, which reads no config):
+  `--accept-url-credential` (`accepted=`) and `--refuse-url-credentials`
+  (`refuse=True`), added to the config's `accept-url-credentials` and
+  `url-credentials` (`PitloomConfig(url_credentials="refuse")`; `refuse=True`
+  turns refusal on, never off). By default (the `warn` mode) an SBOM with a URL
+  field that holds a credential is written, and one `WARNING:` per value is
+  logged, ending with `credentials=CredentialPolicy(refuse=True)`
+  (`ConfigOverrides.credentials=CredentialPolicy(refuse=True)` from
+  `embed_wheel_sbom()`). In the `refuse` mode it raises `ValueError`
+  (`credentials-unsafe/refused`) and nothing is written; the `ERROR:` line of
+  each value is logged and ends with the way to accept it
+  (`credentials=CredentialPolicy(accepted=["<fingerprint>"])`, or
+  `ConfigOverrides.credentials=...` from `embed_wheel_sbom()`);
+  see [Credentials in URLs](url-credentials.md#by-surface). A `PitloomConfig`
+  or `CredentialPolicy` whose fingerprint or mode is not one raises
+  `ValueError` when it is built, not at its first use.
+  `IdRegistry.register()` stores a key that holds one with a `WARNING:`, or
+  raises for it when the registry was made with `refuse_credentials=True`.
+  An `IdRegistry` passed as `id_registry=` takes the run's mode: one loaded
+  in the default `warn` mode (an entry that holds a credential said with a
+  `WARNING:` at load) and passed to a run that refuses is checked again and
+  raises `ValueError` (`credentials-unsafe/registry`) for that entry; one
+  made with `refuse_credentials=True` stays in the `refuse` mode in a `warn`
+  run.
+- `id_registry=`: `--id-registry`; see [Loom ID
+  registry](id-registry.md#from-python).
+- `project_dir=` (`generate_wheel_sbom()`, `generate_project_sbom()` on an
+  sdist, `generate()` on either): `--project-dir` of `wheel`/`project`, the
+  project directory the archive was built from, so its files are keyed below
+  that directory's path from the registry's root (see
+  [Monorepo](id-registry-keys.md#monorepo)). A path that is not a directory
+  raises `FileNotFoundError`; without a registry, or for any other target, it
+  warns that it has no effect.
+- `build_options=BuildOptions(...)`: `--allow-build` and its companions, with
+  no config-file equivalent; see [`--allow-build`](allow-build.md#from-python).
 
-```python
-from pathlib import Path
-from pitloom import BuildOptions, generate
+What `scan_model_usage` records, and which wheel models are listed without
+metadata and why: [Configuration](configuration.md) and [AI model scan
+limits](ai-model-scan-limits.md#formats-gated-in-wheels). For a wheel, a bad
+`max_model_extract_bytes` in `pitloom_config=` is refused the same way
+(`TypeError` or `ValueError`, `option-invalid`).
 
-generate(
-    Path("/path/to/project"),
-    output_path=Path("sbom.spdx3.json"),
-    build_options=BuildOptions(allow=True, timeout=900),
-)
-```
-
-`BuildOptions` mirrors the three CLI flags:
-
-| Field | CLI flag | Default |
-| --- | --- | --- |
-| `allow` (`bool`) | `--allow-build` | `False` |
-| `no_isolation` (`bool`) | `--no-build-isolation` | `False` |
-| `timeout` (`int` seconds or `None`) | `--build-timeout` | `None` (1200 s) |
-
-`timeout` is plain `int` seconds -- **not** a duration string; the CLI's
-own `h`/`m`/`s` grammar is a CLI/Action-layer convenience only.
-`BuildOptions(...)` validates its fields when constructed, for every
-target: a non-`bool` `allow`/`no_isolation` (e.g. the string `"false"`)
-or a non-`int` `timeout` raises `TypeError`; a `timeout` outside 1 to
-604800 raises `ValueError`. A field set where it has no effect -- a
-target other than a project directory, or `no_isolation`/`timeout`
-without `allow` -- logs one `WARNING: Build: ...` line per field,
-naming the field by its CLI flag spelling (e.g. `--build-timeout`)
-followed by "has no effect" and the reason -- even when `BuildOptions`
-was constructed directly and no CLI flag was ever typed. Intentional:
-the same warning stays recognisable and grep-able regardless of which
-surface (CLI, library API, ...) triggered it. Logged as early as
-possible on every surface -- before any project-metadata or lock-file
-`WARNING:` a project directory target might also trigger -- so it's
-never buried later in a run's output.
-
-`pitloom.assemble` also exposes `generate_wheel_sbom()`,
+`pitloom.assemble` also exposes `generate_wheel_sbom()` (and
+`generate_wheel_sbom_with_metadata()`, which returns `(json, metadata)`: the
+SBOM and the `ProjectMetadata` read from the wheel),
 `generate_model_sbom()`, and `generate_env_sbom()` -- the same target
 kinds the [CLI](cli.md)'s `loom wheel` / `loom model` / `loom env`
 subcommands cover. See [AI model formats](ai-model-formats.md) for what
@@ -194,99 +231,14 @@ beside the wheel/model file -- either may belong to an unrelated
 project; `pitloom_config=` is the only config any of them can get (see
 above).
 
-### Wheel embedding functions
-
-For programmatic PEP 770 post-build wheel injection:
-
-```python
-from pathlib import Path
-from pitloom.assemble import ConfigOverrides, embed_sbom_in_wheel, embed_wheel_sbom
-
-# 1. Generate and embed SBOM in one step
-modified_wheel, arcname, sbom_json, removed, floored = embed_wheel_sbom(
-    wheel_path=Path("dist/mypackage-1.0.0-py3-none-any.whl"),
-    project_dir=Path("."),
-    overrides=ConfigOverrides(offline=True),  # optional
-    # ConfigOverrides also accepts build_options=BuildOptions(...) (no
-    # [tool.pitloom] equivalent) -- see the --allow-build docs above.
-)
-
-# 2. Or embed an externally-generated, pre-written SBOM file (checked)
-modified_wheel, arcname, sbom_json, removed, floored = embed_wheel_sbom(
-    wheel_path=Path("dist/mypackage-1.0.0-py3-none-any.whl"),
-    sbom_path=Path("sbom.spdx3.json"),
-    allow_mismatch=False,  # default: raise ValueError on a name/version mismatch
-)
-
-# 3. Or embed arbitrary pre-generated SBOM content (unchecked, lower-level)
-modified_wheel, arcname, removed, floored = embed_sbom_in_wheel(
-    wheel_path=Path("dist/mypackage-1.0.0-py3-none-any.whl"),
-    sbom_content=sbom_json_string,
-    sbom_filename="custom.spdx3.json",  # optional
-)
-```
-
-`removed` lists any prior Pitloom-embedded SBOM entries cleaned up as part
-of the embed; `floored` is `True` when the wheel's ZIP entry timestamp had
-to be floored to 1980-01-01 (see [Configuration](configuration.md#toolpitloomcreation)).
-
-With `sbom_path=` (form 2, the equivalent of the CLI's `embed-wheel --sbom`),
-the SBOM's declared subject name/version (PEP 503/440-normalised) is
-cross-checked against the wheel's own `.dist-info/METADATA` *before*
-anything is written: a mismatch raises `ValueError` and nothing is
-written, unless `allow_mismatch=True` downgrades it to a `WARNING:` log
-and lets the embed proceed. Form 1 (a Pitloom-generated SBOM) is never
-checked -- it's built from the same wheel metadata, so it can't diverge.
-Form 3, `embed_sbom_in_wheel()`, is the lower-level, unchecked archive
-primitive both forms 1 and 2 converge on -- calling it directly (bypassing
-`embed_wheel_sbom()`) skips the cross-check entirely, same as it skips
-SBOM *generation*.
-
-#### Batch embedding with `EmbedFileCache`
-
-Embedding into several wheels from the same *project_dir* in a loop --
-what the CLI's `embed-wheel dist/*.whl --project-dir .` does -- should
-share one `EmbedFileCache` across the whole batch instead of calling
-`embed_wheel_sbom()` per wheel with no cache: without it, each call
-independently resolves *project_dir*'s file list (and, with
-`--allow-build`, reruns the real PEP 517 build) once per wheel instead of
-once for the batch, and repeats each ineffective build flag's
-`WARNING:` once per wheel.
-
-```python
-from pathlib import Path
-from pitloom.embed import EmbedFileCache, embed_wheel_sbom
-
-wheels = [Path("dist/mypackage-1.0.0-py3-none-any.whl"), Path("dist/mypackage-1.0.0-py2-none-any.whl")]
-
-with EmbedFileCache() as cache:
-    for wheel in wheels:
-        embed_wheel_sbom(
-            wheel_path=wheel,
-            project_dir=Path("."),
-            file_cache=cache,
-        )
-```
-
-`EmbedFileCache` must be used as a context manager around the whole
-batch: it resolves *project_dir*'s file list (and any `--allow-build`
-build) once, on the batch's first call, and removes its temporary
-directories on exit -- including on SIGTERM/SIGHUP or Ctrl-C, via the
-same `TerminationGuard` the `--allow-build` docs describe. Every call
-in one batch must use the same *project_dir*, file-scan settings and
-build options -- a call that doesn't raises `ValueError`. Passing
-`file_cache=` to `embed_wheel_sbom()` outside the `with` block raises
-`RuntimeError`.
-Advanced/batch use only -- a single `embed_wheel_sbom()` call needs no
-`file_cache` and manages its own resolve-then-cleanup cycle.
-
 ### Config
 
 Pass `creation_metadata=CreationMetadata(...)` to name creators, tools, a
 timestamp, or a comment on the record -- see [Creation
 metadata](creation-metadata.md) for the full field reference. Without
-it, these functions fall back to `[[tool.pitloom.creator]]` /
-`[tool.pitloom.provenance]` from whichever config applies to the target
+it, these functions fall back to `[[tool.pitloom.creator]]`,
+`[[tool.pitloom.creation-tool]]` and `[tool.pitloom.creation]` from whichever
+config applies to the target
 -- the project's own `[tool.pitloom]` for `generate_project_sbom()` and
 `embed_wheel_sbom(project_dir=...)`, or an explicit `pitloom_config=`
 for every other target (see [Explicit config](#explicit-config-pitloom_config)
@@ -320,115 +272,66 @@ default, `None`) to auto-match `project_target`'s own
 `[tool.pitloom] use-lockfile` config; pass it explicitly only when the
 base SBOM's generation used an explicit override that disagreed with
 that config.
-Pass `registry=` (a path, or an already-loaded `IdRegistry`) to reference
+Pass `id_registry=` (a path, or an already-loaded `IdRegistry`) to reference
 a pinned entity id (a relative path resolves against `project_target`
 when it is a directory, else against the current directory) instead of
 one freshly computed from the model's own
-identity. Raises `ValueError` for a Hugging Face Hub source -- Hugging
-Face model cards are already parsed natively when generating the SBOM,
-so local enrichment doesn't apply there.
+identity. Raises `ValueError` (`target-wrong-format`) for a Hugging Face Hub
+source -- Hugging Face model cards are already parsed natively when
+generating the SBOM, so local enrichment doesn't apply there.
+Pass `offline=` (else `pitloom_config=`'s `offline`) for the offline mode of
+a `provenance_scan=` run, as for `generate_model_sbom()`; without a scan
+nothing here uses the network. A value that is not a `bool` raises
+`TypeError` (`option-invalid`).
+
+`generate_model_sbom()` and `generate()` also take a folder that holds exactly
+one model file (for `generate()`, and no project). A folder with neither raises
+`ValueError`: from `generate()` coded `project-or-model-not-found`, from `generate_model_sbom()` coded
+`model-wrong-format` (neither an AI model directory of a supported format nor holding an AI model file of one). `generate()` reads a file as a model by its header too (a
+GGUF file named `x.dat`), not only by suffix. `generate_model_sbom(..., shown=)` names
+the model file in messages as the caller knows it (a path in a repository)
+when it has been copied elsewhere; the SBOM names it by its own file name.
+
+A local model is read as a project scan reads it: one whose read fails
+(truncated, over a bound, a missing extra) does not raise. `enrich_model()`
+and `generate_model_sbom()` log the scan's one `WARNING:`, and the model is a
+format-only entry. Both raise `ValueError` for a file that is not a model
+(empty, an unknown format, a header that contradicts the suffix),
+`FileNotFoundError` for an absent one (a path spelt `folder/name` that does not
+exist is taken for a Hugging Face ID instead) and `OSError` for an unreadable
+one; see
+[AI model scan limits](ai-model-scan-limits.md#which-scans-apply-which-limits).
+
+The refusal of a file that is not a model carries the code
+`model-wrong-format`, and of a file that opens like a Git LFS pointer
+`lfs-pointer` or `lfs-pointer-malformed` (see [Message
+codes](message-codes.md)): the `ValueError` carries the text `loom model`
+prints and the attribute `pitloom_code` (`pitloom.messages.code_of(exc)`).
+`read_ai_model()` in `pitloom.extract.ai_model.reader` raises the same errors.
+A Hugging Face model read without `huggingface_hub` raises an `ImportError`
+coded `library-missing`, naming the extra to install
+(`library-unusable` when it is installed but fails to import).
 
 ## Tracking decorator
 
-Annotate scripts or Jupyter notebooks to generate external SBOM fragments
-that Pitloom merges during the build process, as a function decorator or
-a context manager. Use `set_model` when generating a new model, and
-`use_model` when consuming one for inference or evaluation.
-
-### Quick guide
-
-```python
-from pitloom import loom
-
-
-@loom.run(output_file="fragments/train.json")
-def train_model():
-    loom.set_model("model-name")
-    loom.add_dataset("dataset-name", dataset_type="text")
-    # ... training logic ...
-```
-
-### Usage details
-
-```python
-from pitloom import loom
-
-
-@loom.run(output_file="fragments/train.json")
-def train_model():
-    loom.set_model("model-name")  # <-- (A)
-    loom.add_dataset("dataset-name", dataset_type="text")  # <-- (B)
-    # ... training logic ...
-
-
-@loom.run(output_file="fragments/eval.json")
-def evaluate_model():
-    loom.use_model("model-name")  # <-- (C)
-    loom.add_dataset("dataset-name", dataset_type="text")  # <-- (B)
-    # ... evaluation logic ...
-```
-
-- (A) and (C) set the relationship between the code and the model.
-- (B) sets the relationship between the code and the dataset.
-
-The run also records *which script produced what*: the calling script
-becomes a `software_File` (with a SHA-256 hash) with `generates`
-relationships to the model it trained and/or the output datasets it
-wrote. Datasets that exist on disk get `verifiedUsing` SHA-256 hashes.
-These `generates` edges are scoped `build` -- they describe a build-time
-step, not something that runs in the shipped artifact. Contrast with the
-`hasDataFile` relationship Pitloom emits when it detects a script *using*
-a model file at runtime -- that one is scoped `runtime`.
-
-`loom.run` can also be used as a context manager instead of a decorator,
-which lets a single run cover more than one independent output batch
-without their lineage bleeding into each other. Pass `input_datasets=` on
-`add_output_dataset()` to name exactly which `add_input_dataset()` calls a
-given output derives from:
-
-```python
-with loom.run("fragments/preprocess.json") as run:
-    for split in ("train", "valid", "test"):
-        sources = [f"rawdata/{split}/{label}.txt" for label in labels]
-        for source in sources:
-            run.add_input_dataset(source, dataset_type="text")
-        run.add_output_dataset(
-            f"data/{split}.txt", dataset_type="text", input_datasets=sources
-        )
-```
-
-Omit `input_datasets` (the default) when a run has exactly one output
-batch -- it then derives from every input the run declared.
-
-### Config
-
-Register the fragment file(s) so a later `generate()`/`loom
-project`/`loom generate` call merges them into the main SBOM:
-
-```toml
-[tool.pitloom.fragment]
-files = ["fragments/train.json", "fragments/eval.json"]
-```
-
-`loom.run` accepts the same creator/tool/timestamp overrides as the CLI
-and build hook, via `creation_metadata=CreationMetadata(...)`. With none
-given, the fragment records the unattended-run default (Pitloom itself as
-both creator and tool). See [Creation metadata](creation-metadata.md).
-
-The merge itself (`pitloom.assemble.merge_fragments`, called internally
-by `generate()`/`generate_project_sbom()` whenever `[tool.pitloom.fragment]`
-lists files) raises `pitloom.assemble.FragmentMergeError` if any element
-in the merged graph references an id that resolves to nothing -- most
-commonly a fragment recorded against a base SBOM whose element ids have
-since changed (e.g. after a Pitloom upgrade that affects file discovery).
-Regenerate the base SBOM and re-run the fragment-producing script before
-merging again. See [API reference](api.md#fragment-merging).
+`@loom.run(...)` and `loom.Run` record what a training or evaluation run
+used and produced in a fragment merged into the SBOM later: see [Python API:
+tracking decorator](python-api-tracking.md).
 
 ## See also
 
 - [Command line](cli.md) -- the same generation targets, from a shell.
+- [Python API: remote targets](python-api-remote.md) -- Git URL, PyPI URL
+  and Hugging Face targets from code.
+- [Python API: tracking decorator](python-api-tracking.md) -- `loom.run`
+  fragments from a training or evaluation script.
+- [Wheel SBOMs from Python](wheel-sbom-from-python.md) -- embedding an SBOM in a wheel.
+- [Loom ID registry](id-registry.md#from-python) and
+  [`--allow-build`](allow-build.md#from-python) -- their library arguments.
 - [Dependency sources and precedence](dependency-sources.md) -- how
   resolved lock files feed into Source SBOM dependencies.
+- [Credentials in URLs](url-credentials.md) -- when an SBOM is warned of or
+  refused, and `credentials=`.
 - [Hatchling build hook](hatchling-build-hook.md) -- how registered
   fragments get merged automatically at build time.
 - [Creation metadata](creation-metadata.md) and [Metadata

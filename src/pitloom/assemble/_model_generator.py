@@ -3,104 +3,97 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""AI model SBOM and enrichment fragment generators."""
+"""AI model SBOM generator (``generate_model_sbom``); the enrichment fragment
+generator and the project document id are re-exported from
+:mod:`pitloom.assemble._model_enrich`.
+
+See also: :mod:`pitloom.assemble._model_local` for the local-file steps
+(read, hash, registry lookup) both generators share.
+"""
 
 from __future__ import annotations
 
-import dataclasses
-import logging
+from collections.abc import Callable
 from pathlib import Path
 
-from pitloom._sbom_io import write_sbom_output
-from pitloom.assemble.spdx3.document import build_enrichment_fragment, build_model
+from pitloom._sbom_io import refuse_empty_output, write_sbom_output
+from pitloom.assemble._model_enrich import enrich_model, project_document_id
+from pitloom.assemble._model_local import (
+    ModelRegistryHits,
+    asks_for_scan,
+    model_file_digests,
+    model_folder,
+    model_registry_hits,
+    read_local_model,
+)
+from pitloom.assemble.spdx3.document import build_model
+from pitloom.core.bool_arguments import checked_bools
 from pitloom.core.config import PitloomConfig
-from pitloom.core.config_cascade import ConfigOverrides, resolve_standalone_config
+from pitloom.core.config_cascade import (
+    ConfigOverrides,
+    overrides_without,
+    require_download_override,
+    resolve_fetch_policy,
+    resolve_standalone_config,
+)
 from pitloom.core.creation import CreationMetadata
+from pitloom.core.credential_policy import CredentialPolicy
+from pitloom.core.git_state import GitState
+from pitloom.core.hub_model_url import asked_of_hub_url
 from pitloom.core.inert_options import (
-    ENRICH_STANDALONE,
     HF,
     MODEL_FILE,
-    SDIST,
+    settle_configured,
     settle_inert,
 )
-from pitloom.core.models import compute_doc_uuid, get_wheel_files
-from pitloom.core.project import ProjectMetadata, is_sdist_archive
 from pitloom.core.provenance import ProvenanceConfig
-from pitloom.enrich import run_enrichers
-from pitloom.enrich.base import EnrichmentResult
-from pitloom.extract.ai_model import read_ai_model
-from pitloom.extract.project import (
-    resolve_project_with_lockfile,
+from pitloom.core.provenance_scan_options import (
+    ScanArgument,
+    provenance_scan_argument,
 )
-from pitloom.extract.remote import is_huggingface_source, read_huggingface
-from pitloom.ids import IdRegistry, resolve_explicit_registry, resolve_registry
+from pitloom.core.run_route import run_settings_of
+from pitloom.enrich import kit_runner, run_model_enrichers
+from pitloom.enrich.base import EnrichmentResult
+from pitloom.extract.model_target import model_path_of
+from pitloom.extract.remote import (
+    is_huggingface_source,
+    read_huggingface,
+    require_hf_model_id,
+)
+from pitloom.extract.remote.pypi_url import is_pypi_url
+from pitloom.id_registry import (
+    IdRegistry,
+    resolve_registry,
+)
 from pitloom.logging_config import configure_logging
+from pitloom.messages import CodedValueError, url_text
+from pitloom.messages.config import require_path_argument
+from pitloom.messages.pypi import MODEL_URL_LINES, PYPI_URL_UNUSABLE
+from pitloom.messages.targets import MODEL_FILE_KIND, refuse_empty_input
 
-log = logging.getLogger(__name__)
+__all__ = ["enrich_model", "generate_model_sbom", "project_document_id"]
 
 
-def _project_doc_identity(
-    project_dir: Path,
-    *,
-    use_lockfile: bool | None = None,
-    explicit_config: PitloomConfig | None = None,
-) -> tuple[str, str]:
-    """Compute ``(doc_name, doc_uuid)`` for a project directory.
+def _refuse_pypi_url(source: Path | str) -> None:
+    """Raise ``pypi-url-unusable`` when *source* is a PyPI URL, which would
+    otherwise be read as a missing local path.
 
-    ``doc_uuid`` is content-addressed via ``merkle_root`` (see
-    :func:`~pitloom.core.models.compute_doc_uuid`), so it changes
-    whenever :func:`~pitloom.core.models.get_wheel_files`'s resolved
-    file set changes for this project -- including when a backend's
-    file-discovery accuracy improves without any file on disk actually
-    changing. Callers merging an enrichment fragment against a
-    previously-generated SBOM should regenerate that base SBOM first
-    after a Pitloom upgrade that changes file discovery for this
-    project's backend, or the fragment's element references may not
-    match the base document's spdxIds.
-
-    ``use_lockfile`` must match whatever setting produced the base document
-    being merged into, or the computed ``doc_uuid`` will diverge from it
-    (see ``pitloom.core.models.compute_doc_uuid``'s use of its own
-    ``locked_dependencies`` data). When omitted, it follows
-    *explicit_config*'s ``use-lockfile``, else *project_dir*'s own, as
-    :func:`~pitloom.extract.project.resolve_project_with_lockfile` decides
-    for the base document.
+    Raises:
+        CodedValueError: It is one (raised, not logged: the caller says
+            it once, as the Git route does).
     """
-    project_metadata, _pitloom_config, _config_path = resolve_project_with_lockfile(
-        project_dir, use_lockfile, explicit_config
+    if not isinstance(source, str) or not is_pypi_url(source):
+        return
+    error = CodedValueError(
+        PYPI_URL_UNUSABLE,
+        line=MODEL_URL_LINES,
+        url=url_text(source.strip()),
     )
-    return _doc_identity_of(project_dir, project_metadata)
+    raise error
 
 
-def _doc_identity_of(
-    project_dir: Path, project_metadata: ProjectMetadata
-) -> tuple[str, str]:
-    """``(doc_name, doc_uuid)`` for *project_metadata*, resolved from
-    *project_dir* (see :func:`_project_doc_identity`)."""
-    # build_options intentionally omitted (no --allow-build): this doc-identity
-    # helper is only reachable from the model/enrich commands, which have
-    # no --allow-build CLI flag of their own to read. The returned
-    # cleanup is therefore always a no-op; call it immediately.
-    merkle_root: str | None = None
-    if not project_dir.is_file():  # an sdist has no file walk, as in its SBOM
-        merkle_root, project_files, _cleanup = get_wheel_files(project_dir)
-        _cleanup()
-        project_metadata.files = project_files
-    doc_uuid = compute_doc_uuid(
-        name=project_metadata.name,
-        version=project_metadata.version or "unknown",
-        dependencies=project_metadata.dependencies,
-        merkle_root=merkle_root,
-        locked_dependencies=project_metadata.locked_dependencies,
-        locked_dependencies_provenance=project_metadata.provenance.get(
-            "locked_dependencies"
-        ),
-    )
-    return project_metadata.name, doc_uuid
-
-
-# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-# pylint: disable=too-many-arguments,too-many-locals
+@checked_bools
+# pylint: disable-next=too-many-arguments,too-many-locals
 def generate_model_sbom(
     source: Path | str,
     *,
@@ -109,11 +102,17 @@ def generate_model_sbom(
     creation_metadata: CreationMetadata | None = None,
     pretty: bool | None = None,
     describe_relationship: bool | None = None,
-    registry: str | Path | IdRegistry | None = None,
+    id_registry: str | Path | IdRegistry | None = None,
     provenance: ProvenanceConfig | None = None,
     enrich: bool | None = None,
     max_source_metadata_bytes: int | None = None,
     pitloom_config: PitloomConfig | None = None,
+    shown: str | None = None,
+    max_download_bytes: int | None = None,
+    check_url: Callable[[str], None] | None = None,
+    credentials: CredentialPolicy | None = None,
+    provenance_scan: ScanArgument = None,
+    git_state: GitState | None = None,
 ) -> str:
     """Generate an Analyzed SPDX 3 AIBOM for a local model file or HF repository.
 
@@ -122,152 +121,182 @@ def generate_model_sbom(
     built-in defaults. Nothing is read from the current directory or from
     the model file's own directory.
 
-    Three parameters apply to one source kind only, and warn when given for
-    the other (see :data:`pitloom.core.inert_options.INERT`): *offline* for
-    a Hugging Face source (a local file never reaches the network), and
-    *enrich*/*registry* for a local file.
+    Some parameters apply to one source kind only, and warn when given for
+    the other (see :data:`pitloom.core.inert_options.INERT`):
+    *offline* and *max_download_bytes* for a Hugging Face source (a local
+    file reaches the network only through *provenance_scan*, and *offline*
+    then applies to it too), and *enrich*/*id_registry*/*provenance_scan*
+    for a local file; a local folder, its one model file
+    (:func:`~pitloom.extract.model_target.model_path_of`).
+
+    A Hugging Face source's metadata files are downloaded as
+    :func:`~pitloom.extract.remote.read_huggingface` describes, under the
+    policy every remote route resolves
+    (:func:`~pitloom.core.config_cascade.resolve_fetch_policy`): with
+    *offline* (else *pitloom_config*'s) true nothing is fetched
+    (``huggingface.offline``, ``offline-unusable``); each file is capped at
+    *max_download_bytes* (else *pitloom_config*'s ``max-download-bytes``,
+    else 512 MiB); *check_url* is called with each file's URL and each
+    redirect target before it is requested (a local file does not use it).
+
+    *shown* is how messages name a local model file (default: as given): a
+    caller that copied it to a temporary directory names it as its user
+    knows it (its path in a Git repository). The SBOM names the file by its
+    own name alone either way.
+
+    *git_state* is what the Git address of the file resolved to (set by
+    :func:`~pitloom.assemble.generate_git_sbom`): the commit read on the
+    model, and what the run record keeps of the address. A Hugging Face URL
+    that names a revision is kept in the run record too, as its files are
+    read at the default branch.
+
+    *credentials* (:class:`~pitloom.core.credential_policy.CredentialPolicy`)
+    adds to the credentials *pitloom_config* accepts.
+
+    *provenance_scan* (``True``, or a
+    :class:`~pitloom.core.provenance_scan_options.ProvenanceScanOptions`)
+    runs Cisco's Model Provenance Kit on a local model's folder
+    (:mod:`pitloom.enrich.provenance_kit._runner`: ``provenancekit scan``,
+    and ``compare`` against a declared base model's Hub id unless
+    *offline*), whether or not *enrich* is set. The kit must be there: the
+    call fails before the model is read when it is not. It has no effect
+    for a Hugging Face source.
+
+    Raises:
+        pitloom.messages.CodedFileNotFoundError: With *provenance_scan*,
+            no ``provenancekit`` is on ``PATH`` (``provenance-kit-missing``)
+            or the command named is not there (``input-not-found``), before
+            any model is read.
+        pitloom.messages.CodedValueError: With *provenance_scan*, the
+            kit's executable is a file not run
+            (``provenance-scan-unusable/kit-command``), as early.
+        pitloom.messages.CodedRuntimeError: With *provenance_scan*, the
+            system would not start it (``provenance-scan-unusable/start``).
+        pitloom.messages.CodedTypeError: An argument is of the wrong type
+            (a path that is no ``str`` or ``os.PathLike``, a ``bool``
+            that is not one): ``option-invalid``, before anything is read.
+        CodedValueError: ``pypi-url-unusable``: *source* is a PyPI URL (a
+            release is not a model), refused as ``loom model`` refuses it,
+            before anything is read or fetched.
+        pitloom.messages.CodedFileNotFoundError: *source* is given as empty
+            (``input-not-found``).
+        pitloom.messages.CodedOSError: The system refused a write
+            (``file-unwritable``): the ``-o`` copy at *output_path* (as
+            given).
     """
     configure_logging()
+    refuse_empty_output(output_path)
+    require_path_argument(source, "source")
+    _refuse_pypi_url(source)
+    refuse_empty_input(source, MODEL_FILE_KIND)
+    if max_download_bytes is not None:
+        require_download_override(max_download_bytes)  # even if inert
     source_str = str(source)
     is_hf = is_huggingface_source(source_str)
-    settle_inert(
-        HF if is_hf else MODEL_FILE,
-        source_str,
-        {"offline": offline, "enrich": enrich, "registry": registry},
-    )
-    cfg = resolve_standalone_config(
-        pitloom_config,
-        ConfigOverrides(
-            provenance=provenance,
-            enrich=enrich,
-            offline=offline,
-            pretty=pretty,
-            describe_relationship=describe_relationship,
-            max_source_metadata_bytes=max_source_metadata_bytes,
-        ),
-    )
-    enrichment_results: list[EnrichmentResult] = []
-
     if is_hf:
-        if cfg.offline:
-            raise ValueError(
-                "Offline mode enabled: cannot fetch remote Hugging Face source "
-                f"'{source_str}'"
-            )
-        model = read_huggingface(source_str)
-        entity_spdx_id = None
-    else:
-        model_path = Path(source)
-        model = read_ai_model(model_path)
-        resolved_registry = resolve_explicit_registry(registry, cfg.ids_file)
-        entity_spdx_id = (
-            resolved_registry.lookup_entity(model_path.stem, "ai_AIPackage")
-            if resolved_registry is not None
-            else None
+        source_str = source_str.strip()
+        require_hf_model_id(source_str)  # refused before any option settles
+    scan_given = provenance_scan_argument(provenance_scan)
+    kind = HF if is_hf else MODEL_FILE
+    inert = settle_inert(
+        kind,
+        source_str,
+        {
+            # With a scan, a local model's run may use the network too.
+            "offline": (
+                None
+                if not is_hf and asks_for_scan(scan_given, pitloom_config)
+                else offline
+            ),
+            "enrich": enrich,
+            "id_registry": id_registry,
+            "max_download_bytes": max_download_bytes,
+            "provenance_scan": scan_given,
+        },
+    )
+    if pitloom_config is not None:
+        settle_configured(kind, source_str, pitloom_config)
+    overrides = ConfigOverrides(
+        provenance=provenance,
+        enrich=enrich,
+        offline=offline,
+        pretty=pretty,
+        describe_relationship=describe_relationship,
+        max_source_metadata_bytes=max_source_metadata_bytes,
+        max_download_bytes=max_download_bytes,
+        credentials=credentials,
+        provenance_scan=scan_given,
+    )
+    # offline is kept: nothing used the network, as the run record then says.
+    dropped = [name for name in inert if name != "offline"]
+    cfg = resolve_standalone_config(
+        pitloom_config, overrides_without(overrides, dropped)
+    )
+    # Made before the model is read: a kit that is not there fails fast. It
+    # is never run on a Hub model, also when a caller's own config asks.
+    runner = None if is_hf else kit_runner(cfg.enrich)
+    enrichment_results: list[EnrichmentResult] = []
+    asked: dict[str, str] | None = None
+
+    resolved_registry: IdRegistry | None = None
+    if is_hf:
+        policy = resolve_fetch_policy(
+            pitloom_config,
+            offline=offline,
+            max_download_bytes=max_download_bytes,
+            check_url=check_url,
         )
-        enrichment_results = run_enrichers(model, cfg.enrich, model_path.parent)
+        model = read_huggingface(source_str, policy=policy)
+        asked = asked_of_hub_url(source_str, model.version)
+        held, digest = ModelRegistryHits(), None
+    else:
+        model_path = model_path_of(Path(source), subject=source_str)
+        # Resolved before read_local_model()/run_enrichers() below -- a
+        # declared-but-missing/malformed registry should fail fast, never
+        # after paying for a model read and enrichment first.
+        resolved_registry = resolve_registry(
+            id_registry,
+            cfg.id_registry,
+            None,
+            refuse_credentials=cfg.credential_policy.refuse,
+        )
+        model = read_local_model(model_path, shown)
+        digest = model_file_digests(model_path)
+        held = model_registry_hits(
+            resolved_registry,
+            model,
+            model_path,
+            lambda: None if digest is None else digest.sha256,
+        )
+        enrichment_results = run_model_enrichers(
+            model, cfg.enrich, model_folder(model_path), runner
+        )
 
     exporter = build_model(
         model,
-        creation_metadata or cfg.creation_metadata,
-        entity_spdx_id=entity_spdx_id,
+        creation_metadata or cfg.used_creation_metadata(),
+        entity_spdx_id=held.package,
+        member_spdx_ids=held.members,
+        registry=resolved_registry,
         provenance=cfg.provenance,
         enrichment_results=enrichment_results,
+        digest=digest,
+        run_settings=run_settings_of(
+            cfg,
+            kind,
+            has_registry=resolved_registry is not None,
+            build_options=None,
+        ),
+        git_state=git_state,
+        asked=asked,
     )
 
     sbom_json = exporter.to_json(
         pretty=cfg.pretty,
         describe_relationship=bool(cfg.describe_relationship),
+        credentials=cfg.credential_policy,
     )
 
     write_sbom_output(sbom_json, output_path)
 
     return sbom_json
-
-
-# pylint: disable=too-many-arguments,too-many-locals
-def enrich_model(
-    source: Path | str,
-    *,
-    output_path: Path | None = None,
-    creation_metadata: CreationMetadata | None = None,
-    pretty: bool | None = None,
-    enrich: bool | None = None,
-    project_target: Path | str | None = None,
-    registry: str | Path | IdRegistry | None = None,
-    use_lockfile: bool | None = None,
-    pitloom_config: PitloomConfig | None = None,
-) -> str:
-    """Run enrichment only for a local model file.
-
-    Settings come from the arguments, then an explicit *pitloom_config*,
-    then the built-in defaults; nothing is read from the current directory
-    or from the model file's directory. The registry is *registry*, else
-    the explicit config's ``ids-file``; with *project_target*, a registry is
-    also looked for in that project, since it is the document the fragment
-    will merge into.
-    """
-    configure_logging()
-    source_str = str(source)
-    if is_huggingface_source(source_str):
-        raise ValueError(
-            f"'{source_str}' is a Hugging Face source; local enrichment "
-            "does not apply there -- Hugging Face model cards are already "
-            "parsed natively when generating the SBOM."
-        )
-    # The CLI passes use_lockfile through, so this is the one layer that
-    # settles it, before any work (an sdist project target as a project).
-    if project_target is None:
-        settle_inert(ENRICH_STANDALONE, source_str, {"use_lockfile": use_lockfile})
-    elif is_sdist_archive(Path(project_target)):
-        settle_inert(SDIST, project_target, {"use_lockfile": use_lockfile})
-    cfg = resolve_standalone_config(pitloom_config, ConfigOverrides(pretty=pretty))
-
-    model_path = Path(source)
-    model = read_ai_model(model_path)
-    # Unlike generate_model_sbom()/generate_project_sbom(), the config's
-    # enrich setting is NOT an "off by default" gate here: calling
-    # enrich_model() at all is itself the opt-in (see
-    # test_enrich_model_writes_bare_graph_fragment's docstring). Only an
-    # explicit enrich=False turns it back off.
-    enrich_config = dataclasses.replace(cfg.enrich, local=enrich is not False)
-    results = run_enrichers(model, enrich_config, model_path.parent)
-
-    if project_target is None:
-        base_doc_identity = None
-        resolved_registry = resolve_explicit_registry(registry, cfg.ids_file)
-    else:
-        # The project the fragment merges into, resolved as its base SBOM
-        # is: its identity and registry come from the config that SBOM
-        # used (an explicit config, else the project's own).
-        project_dir = Path(project_target)
-        base_metadata, base_config, _ = resolve_project_with_lockfile(
-            project_dir, use_lockfile, pitloom_config
-        )
-        base_doc_identity = _doc_identity_of(project_dir, base_metadata)
-        ids_file = registry if registry is not None else base_config.ids_file
-        # An sdist's directory is not its project, as in its base SBOM.
-        resolved_registry = (
-            resolve_explicit_registry(registry, base_config.ids_file)
-            if project_dir.is_file()
-            else resolve_registry(project_dir, ids_file)
-        )
-    entity_spdx_id = (
-        resolved_registry.lookup_entity(model_path.stem, "ai_AIPackage")
-        if resolved_registry is not None
-        else None
-    )
-
-    exporter = build_enrichment_fragment(
-        model,
-        results,
-        creation_metadata or cfg.creation_metadata,
-        entity_spdx_id=entity_spdx_id,
-        base_doc_identity=base_doc_identity,
-    )
-
-    fragment_json = exporter.to_json(pretty=cfg.pretty)
-
-    write_sbom_output(fragment_json, output_path)
-
-    return fragment_json

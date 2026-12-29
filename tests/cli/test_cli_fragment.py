@@ -19,30 +19,34 @@ import pytest
 
 from pitloom import __main__
 from pitloom.cli.commands.fragment import _run_fragment_command
+from tests.kv_helpers import info_lines, kv_stdout
+from tests.warning_helpers import error_lines
 
 FIXTURE_DIR = Path(__file__).parent.parent / "fixtures"
 VALID_FRAGMENT = FIXTURE_DIR / "fragments" / "dataset-fragment.spdx3.json"
 CONFLICTING_FRAGMENT = FIXTURE_DIR / "fragments" / "training-run-fragment.spdx3.json"
+#: What a run without the validator prints: the extra to install, and the code.
+_MISSING_VALIDATOR = (
+    "ERROR: loom fragment validate: required library not installed: spdx3_validate; "
+    "install pitloom[validate] [library-missing]"
+)
 
 
-@pytest.mark.pypi_network
+@pytest.mark.usefixtures("offline_spdx3_validate")
 def test_fragment_validate_command_success(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A valid SPDX 3 document exits 0 and reports success on stdout.
-
-    Needs a live socket: spdx3-validate fetches its JSON Schema from
-    schema_url rather than shipping it bundled.
-    """
+    """A valid SPDX 3 document exits 0 and reports success on stdout."""
     monkeypatch.setattr(
         "sys.argv", ["loom", "fragment", "validate", str(VALID_FRAGMENT)]
     )
     result = __main__.main()
+    captured = capsys.readouterr()
     assert result == 0
 
-    captured = capsys.readouterr()
-    assert "pitloom fragment validate: 1 document(s) valid" in captured.out
+    assert kv_stdout(captured.out) == [{"FILE": str(VALID_FRAGMENT), "STATUS": "valid"}]
+    assert info_lines(captured.err) == ["fragment validate: 1 document(s) valid"]
 
 
 def test_fragment_validate_command_invalid_document(
@@ -64,7 +68,7 @@ def test_fragment_validate_command_invalid_document(
         assert line.startswith("ERROR: ")
 
 
-@pytest.mark.pypi_network
+@pytest.mark.usefixtures("offline_spdx3_validate")
 def test_fragment_validate_command_multiline_shacl_error_every_line_tagged(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -72,9 +76,6 @@ def test_fragment_validate_command_multiline_shacl_error_every_line_tagged(
     """A SHACL violation's message embeds newlines (Severity/Source
     Shape/Focus Node breakdown); every resulting stderr line must carry
     its own ERROR: tag, not just the finding's first line.
-
-    Needs a live socket: spdx3-validate fetches its JSON Schema from
-    schema_url rather than shipping it bundled.
     """
     monkeypatch.setattr(
         "sys.argv",
@@ -87,9 +88,9 @@ def test_fragment_validate_command_multiline_shacl_error_every_line_tagged(
         ],
     )
     result = __main__.main()
+    captured = capsys.readouterr()
     assert result == 1
 
-    captured = capsys.readouterr()
     lines = captured.err.splitlines()
     assert len(lines) > 1  # a genuine multi-line SHACL violation
     for line in lines:
@@ -98,7 +99,7 @@ def test_fragment_validate_command_multiline_shacl_error_every_line_tagged(
 
 def test_fragment_cli_invalid_command() -> None:
     # argparse catches this normally; test `_run_fragment_command` directly
-    # for the fallback branch (mirrors test_cli_ids.py's equivalent check).
+    # for the fallback branch (mirrors test_cli_id.py's equivalent check).
     args = argparse.Namespace(fragment_command="invalid")
     result = _run_fragment_command(args)
     assert result == 1
@@ -119,7 +120,10 @@ def test_fragment_validate_command_directory_path(
     assert result == 1
 
     captured = capsys.readouterr()
-    assert f"ERROR: directory: {directory}" in captured.err
+    assert (
+        f"ERROR: loom fragment validate: SBOM file not found: '{directory}' "
+        "is not a file [input-not-found]"
+    ) in captured.err
 
 
 def test_fragment_validate_command_file_not_found(
@@ -135,7 +139,10 @@ def test_fragment_validate_command_file_not_found(
     assert result == 1
 
     captured = capsys.readouterr()
-    assert f"ERROR: file not found: {missing_path}" in captured.err
+    assert (
+        f"ERROR: loom fragment validate: SBOM file not found: '{missing_path}'"
+        in captured.err
+    )
 
 
 def test_fragment_validate_command_missing_dependency(
@@ -152,11 +159,7 @@ def test_fragment_validate_command_missing_dependency(
     assert result == 1
 
     captured = capsys.readouterr()
-    assert (
-        "ERROR: the 'spdx3-validate' package is required for SPDX 3 "
-        "validation" in captured.err
-    )
-    assert 'pip install "pitloom[validate]"' in captured.err
+    assert error_lines(captured.err) == [_MISSING_VALIDATOR]
 
 
 def test_fragment_validate_command_missing_dependency_and_bad_path(
@@ -174,26 +177,26 @@ def test_fragment_validate_command_missing_dependency_and_bad_path(
     assert result == 1
 
     captured = capsys.readouterr()
-    assert "ERROR: the 'spdx3-validate' package is required" in captured.err
-    assert f"ERROR: file not found: {missing_path}" in captured.err
+    assert _MISSING_VALIDATOR in error_lines(captured.err)
+    assert (
+        f"ERROR: loom fragment validate: SBOM file not found: '{missing_path}'"
+        in captured.err
+    )
 
 
-@pytest.mark.pypi_network
+@pytest.mark.usefixtures("offline_spdx3_validate")
 def test_fragment_validate_command_no_merge_flag(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """--no-merge is passed through as check_merged=False.
-
-    Needs a live socket: spdx3-validate fetches its JSON Schema from
-    schema_url rather than shipping it bundled.
-    """
+    """--no-merge is passed through as check_merged=False."""
     monkeypatch.setattr(
         "sys.argv",
         ["loom", "fragment", "validate", str(VALID_FRAGMENT), "--no-merge"],
     )
     result = __main__.main()
+    captured = capsys.readouterr()
     assert result == 0
 
-    captured = capsys.readouterr()
-    assert "pitloom fragment validate: 1 document(s) valid" in captured.out
+    assert kv_stdout(captured.out) == [{"FILE": str(VALID_FRAGMENT), "STATUS": "valid"}]
+    assert info_lines(captured.err) == ["fragment validate: 1 document(s) valid"]

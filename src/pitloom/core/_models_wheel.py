@@ -17,81 +17,70 @@ fallback) and :data:`~pitloom.core._models_wheel_lock._DISCOVERY_LOCK`;
 :mod:`pitloom.core.models` for SPDX model identifiers and Merkle
 calculation; :mod:`pitloom.core._models_wheel_types` for the shared
 ``IncludedFile``/``FileHeaderExtras``/``FileScanConfig`` types;
+:mod:`pitloom.core._models_wheel_header` for one file's header and
+content type;
 :mod:`pitloom.core.build_signals` for the termination guard that keeps a
 build-and-read result from leaking.
 """
 
 from __future__ import annotations
 
-import hashlib
+import dataclasses
 import logging
 import operator
+import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 
+from pitloom.core._models_wheel_clone import drop_outside_clone
 from pitloom.core._models_wheel_dispatch import (
     _discover_included_files,
     _noop_cleanup,
 )
+from pitloom.core._models_wheel_header import _resolve_file_header_extras
 from pitloom.core._models_wheel_types import (
-    FileHeaderExtras,
     FileScanConfig,
     IncludedFile,
+    override_sources,
 )
+from pitloom.core._models_wheel_unlistable import warn_unlistable_dirs
 from pitloom.core.build_options import BuildOptions
 from pitloom.core.build_signals import TerminationGuard
 from pitloom.core.content_type_config import ContentTypeOverride
-from pitloom.core.project import ProjectFile
+from pitloom.core.file_hash import DigestHasher, digest_fields, sha256_digest
+from pitloom.core.internal_error import InternalError, reraise_internal
+from pitloom.core.lfs_pointer import parse_lfs_pointer
+from pitloom.core.path_probe import is_missing_errno, stat_if_present
+from pitloom.core.project import ProjectFile, project_relative_or_fallback
+from pitloom.core.unseen_payload import UnseenPayload, collecting
+from pitloom.core.walk_rules import RegistryCopy, SameFile, warn_registry_left_out
+from pitloom.messages.files import warn_file_unreadable, warn_payload_unreadable
 
 log = logging.getLogger(__name__)
-
-
-def _resolve_file_header_extras(
-    raw_bytes: bytes,
-    filename: str,
-    distribution_path: str,
-    scan_config: FileScanConfig,
-) -> FileHeaderExtras:
-    """Resolve the optional per-file header/content-type fields for *raw_bytes*."""
-    header = scan_config.parse_header(raw_bytes) if scan_config.parse_header else None
-    content_type: str | None = None
-    resolved_method: str | None = None
-    if scan_config.detect_content:
-        override = None
-        if scan_config.content_type_overrides:
-            # pylint: disable=import-outside-toplevel
-            from pitloom.extract._file_headers import resolve_content_type_override
-
-            override = resolve_content_type_override(
-                distribution_path, scan_config.content_type_overrides
-            )
-        if override is not None:
-            content_type = override.content_type
-            resolved_method = "config_override"
-        else:
-            content_type, resolved_method = scan_config.detect_content(
-                raw_bytes, filename, scan_config.content_type_method
-            )
-    return FileHeaderExtras(
-        copyright_text=header.copyright_text if header else None,
-        copyright_source=header.copyright_source if header else None,
-        file_contributors=header.file_contributors if header else [],
-        file_type=header.file_type if header else None,
-        spdx_license_identifier=(header.spdx_license_identifier if header else None),
-        content_type=content_type,
-        content_type_method=resolved_method,
-    )
 
 
 def _discovery_failure_result() -> tuple[
     str | None, list[ProjectFile], Callable[[], None]
 ]:
     """The shared ``(None, [], _noop_cleanup)`` :func:`get_wheel_files`
-    return value for every failure path (discovery raised, a per-file
-    read raised, or discovery produced zero files) -- one spelling
-    instead of three, so all three stay in sync if this contract ever
-    changes."""
+    return value for both failure paths (discovery raised, or no readable
+    file): one spelling, so both stay in sync."""
     return None, [], _noop_cleanup
+
+
+def _physical_path(source: Path, project_dir: Path, *, built: bool) -> str:
+    """*source*'s ``ProjectFile.physical_path``: project-relative, or
+    absolute when *source* lies outside *project_dir* or a build extracted
+    it (``IncludedFile.built``: a ``TMPDIR`` inside the project would
+    otherwise name the run's random extraction directory)."""
+    if built:
+        return source.as_posix()
+    try:
+        return source.relative_to(project_dir).as_posix()
+    except ValueError as exc:
+        reraise_internal(exc)
+        return source.as_posix()
 
 
 def _build_project_file_entry(
@@ -106,14 +95,19 @@ def _build_project_file_entry(
     """Build one *source*'s :class:`ProjectFile` entry (and its digest, if hashed).
 
     *source* must already be known to exist as a regular file (the
-    caller's ``source.is_file()`` check). When *need_bytes* is
-    ``False``, *source* is still opened and immediately closed (no
-    read) -- a genuine access failure (permissions, a TOCTOU race)
-    still raises here, same as a full read would, instead of silently
-    producing an entry for an unreadable file.
+    caller's ``stat()`` check).
+    When *need_bytes* is ``False``, *source* is still opened and
+    immediately closed (no read) -- a genuine access failure
+    (permissions, a TOCTOU race) still raises here, same as a full read
+    would, instead of silently producing an entry for an unreadable file.
 
-    Returns the built :class:`ProjectFile` and the raw SHA-256 digest
-    bytes (or ``None`` when *skip_merkle_root* left it uncomputed).
+    Returns the built :class:`ProjectFile` (its digests set from one pass
+    over the bytes, through
+    :func:`~pitloom.core.file_hash.digest_fields`) and the raw SHA-256 it
+    records, the Merkle leaf (or ``None``, both digests unset, when
+    *skip_merkle_root* left them uncomputed). A Git LFS pointer's leaf is
+    its ``oid`` unless a build extracted it or *scan_config* keeps bytes
+    as they are.
     """
     distribution_path = included_file.distribution_path
     if need_bytes:
@@ -123,49 +117,115 @@ def _build_project_file_entry(
             pass
         raw_bytes = b""
 
-    digest_bytes: bytes | None = None
-    digest_sha256: str | None = None
+    digests = None
     if not skip_merkle_root:
-        digest_bytes = hashlib.sha256(raw_bytes).digest()
-        digest_sha256 = digest_bytes.hex()
-
-    try:
-        rel_path = source.relative_to(project_dir).as_posix()
-    except ValueError:
-        rel_path = source.as_posix()
-
+        hasher = DigestHasher()
+        hasher.update(raw_bytes)
+        digests = hasher.digests()
+    # Unhashed, the header and content-type scans still read the bytes.
+    pointer = parse_lfs_pointer(raw_bytes) if digests is None else digests.lfs_pointer
+    rel_path = _physical_path(source, project_dir, built=included_file.built)
     extras = _resolve_file_header_extras(
-        raw_bytes, source.name, distribution_path, scan_config
+        raw_bytes,
+        rel_path,
+        distribution_path,
+        scan_config,
+        lfs_pointer=pointer is not None,
     )
     project_file = ProjectFile(
         physical_path=rel_path,
         distribution_path=distribution_path,
-        digest_sha256=digest_sha256,
+        built=included_file.built,
+        on_disk=not included_file.built,
         **extras,
     )
-    return project_file, digest_bytes
+    if digests is None:
+        return project_file, None
+    fields = digest_fields(
+        digests, bytes_as_is=included_file.built or scan_config.bytes_as_is
+    )
+    project_file = dataclasses.replace(project_file, **fields)
+    return project_file, bytes.fromhex(fields["digest_sha256"])
 
 
-# pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments
+class _DeclaredRegistry:
+    """The declared registry among discovered files: the file itself
+    (:class:`~pitloom.core.walk_rules.SameFile`, given the scan's own
+    ``stat()``), or one build-and-read copy of it -- a file a build
+    extracted (``IncludedFile.built``, wherever ``TMPDIR`` put it) whose
+    wheel path names the registry
+    (:meth:`~pitloom.core.walk_rules.RegistryCopy.pick`) and whose bytes
+    are the registry's (the build just read it)."""
+
+    def __init__(self, registry: Path, project_dir: Path) -> None:
+        self._same = SameFile(registry)
+        self._copy = RegistryCopy(registry, project_dir)
+        self.path = registry
+        #: Whether the registry, or its copy, was left out.
+        self.left_out = False
+
+    def is_registry(self, path: Path, path_stat: os.stat_result) -> bool:
+        """Whether the scanned *path* is the registry file itself."""
+        if self._same.matches(path, path_stat):
+            self.left_out = True
+            return True
+        return False
+
+    def without_copy(self, included_files: list[IncludedFile]) -> list[IncludedFile]:
+        """*included_files* minus the build-and-read copy of the registry."""
+        candidates = {
+            f.distribution_path: f
+            for f in included_files
+            if f.built and self._copy.matches(f.distribution_path)
+        }
+        if not candidates:
+            return included_files
+        try:
+            digest = sha256_digest(self.path)
+        except OSError:  # the registry was loaded; gone since: no copy
+            return included_files
+        same_bytes = [p for p, f in candidates.items() if _same_bytes(f, digest)]
+        chosen = self._copy.pick(same_bytes)
+        if chosen is None:
+            return included_files
+        self.left_out = True
+        return [f for f in included_files if f is not candidates[chosen]]
+
+
+def _same_bytes(included_file: IncludedFile, digest: bytes) -> bool:
+    """Whether *included_file* holds the bytes whose SHA-256 is *digest*."""
+    try:
+        return sha256_digest(included_file.path) == digest
+    except OSError:  # an unreadable copy is warned about by the scan
+        return False
+
+
+# pylint: disable-next=too-many-locals,too-many-arguments
 def get_wheel_files(
     project_dir: Path,
     *,
     scan_file_headers: bool = False,
     detect_content_type: bool = False,
-    content_type_method: str = "auto",
+    content_type_detector: str = "auto",
     content_type_overrides: tuple[ContentTypeOverride, ...] = (),
     assume_backend: str | None = None,
     skip_merkle_root: bool = False,
+    bytes_as_is: bool = False,
     build_options: BuildOptions = BuildOptions(),
+    exclude_path: Path | None = None,
+    on_left_out: Callable[[Path], None] = warn_registry_left_out,
+    unseen: UnseenPayload | None = None,
 ) -> tuple[str | None, list[ProjectFile], Callable[[], None]]:
     """Get all files included in the wheel and compute their SHA-256 Merkle root.
 
     Returns ``(merkle_root, project_files, cleanup)``. ``cleanup`` MUST be
     called once the caller is done reading any returned
-    :class:`~pitloom.core.project.ProjectFile`'s bytes from disk -- a
-    no-op for every static backend, but for a build-and-read-sourced
-    result (see *build_options* below) it removes the temporary extraction
-    directory those files physically live in. Call it only after every
+    :class:`~pitloom.core.project.ProjectFile`'s bytes from disk. It
+    removes the temporary directory files may physically live in: the
+    extraction directory of a build-and-read-sourced result (see
+    *build_options* below), or the build directory of a PDM discovery,
+    where a build hook may write files; a no-op for the other static
+    backends. Call it only after every
     downstream step that re-reads a file's bytes from
     ``physical_path`` finishes (e.g. AI-model scanning/enrichment) --
     calling it too early turns those re-reads into spurious "file not
@@ -198,6 +258,16 @@ def get_wheel_files(
     identity -- see :class:`~pitloom.core.project.ProjectFile`'s
     ``physical_path`` contract.
 
+    *exclude_path*, the declared Loom ID registry file, is left out of the
+    result (and so of the Merkle root) when the walk finds it, with one
+    ``WARNING:``: the registry is rewritten after the SBOM is built, so
+    counting it would change the root on every run. Matched by file
+    identity, or, for one build-and-read copy (a file the build extracted,
+    wherever it lies), by its wheel path and bytes (see
+    :class:`_DeclaredRegistry`). ``None``
+    excludes nothing. *on_left_out* gives that warning; a caller that warns
+    once for a batch passes its own.
+
     *skip_merkle_root* skips per-file SHA-256 hashing and the Merkle
     root computation: the returned root is always ``None`` and every
     returned :class:`~pitloom.core.project.ProjectFile` has
@@ -206,8 +276,30 @@ def get_wheel_files(
     file's bytes are already read for those scanners and hashing them
     on top is nearly free. A file that fails to open is still detected
     (a cheap open/close probe replaces the full read) so a genuine
-    access failure still degrades the whole call to ``(None, [])``,
-    same as when hashing is on.
+    access failure is still warned about and skipped, same as when
+    hashing is on.
+
+    A Git LFS pointer is flagged, its text never scanned, and recorded by
+    its ``oid`` (the root is the one after ``git lfs pull``); with
+    *bytes_as_is* (the hook: ``RECORD`` hashes the pointer text), or when
+    a build extracted it, by its own digests (see
+    :func:`~pitloom.core.file_hash.digest_fields`).
+
+    In a Git URL's clone a file outside the repository is left out unread
+    (:func:`~pitloom.core._models_wheel_clone.drop_outside_clone`).
+
+    A discovered file that exists but cannot be read (permissions, a
+    race) gets one ``WARNING:`` naming its project-relative path and is
+    left out; the other files are still returned, and the root is then over
+    those only. A directory the
+    backend's walk could not list gets one ``WARNING:`` too (see
+    :mod:`pitloom.core._models_wheel_unlistable`); nothing under it can
+    be in the result, though the backend may have excluded it anyway.
+
+    A caller that writes the root gives *unseen*, which gets these files and
+    directories and whether a clone's files were left out: with any, the
+    root is not to be written, and each ``WARNING:`` says so
+    (:attr:`~pitloom.core.project.ProjectMetadata.unseen_payload`).
 
     *build_options* (``allow`` on) opts into the build-and-read
     mechanism as a fallback when static discovery has no module for the
@@ -230,19 +322,19 @@ def get_wheel_files(
     parse_header = None
     if scan_file_headers:
         # pylint: disable-next=import-outside-toplevel
-        from pitloom.extract._file_headers import parse_file_header
+        from pitloom.extract._file_headers import read_file_header
 
-        parse_header = parse_file_header
+        parse_header = read_file_header
 
     detect_content = None
     if detect_content_type:
-        # pylint: disable=import-outside-toplevel
+        # pylint: disable-next=import-outside-toplevel
         from pitloom.extract._file_headers import (
             guess_content_type,
             require_magika_available,
         )
 
-        if content_type_method == "magika":
+        if content_type_detector == "magika":
             require_magika_available()
         detect_content = guess_content_type
 
@@ -250,78 +342,131 @@ def get_wheel_files(
         parse_header=parse_header,
         detect_content=detect_content,
         content_type_overrides=content_type_overrides,
-        content_type_method=content_type_method,
+        content_type_detector=content_type_detector,
+        bytes_as_is=bytes_as_is,
+        override_sources=override_sources(content_type_overrides, project_dir),
     )
 
     # Owns signal handling until this returns, unless the caller entered
     # its own guard first (see pitloom.core.build_signals).
     with TerminationGuard():
+        cleanup_discovery = _noop_cleanup
+        # Every exit but the last return runs the cleanup handed over: a
+        # caller's outer guard removes it only if the error reaches it.
         try:
-            included_files, cleanup_discovery = _discover_included_files(
-                project_dir,
-                assume_backend=assume_backend,
-                build=build_options.settings(),
+            try:
+                with collecting(unseen), warn_unlistable_dirs(project_dir, unseen):
+                    included_files, cleanup_discovery = _discover_included_files(
+                        project_dir,
+                        assume_backend=assume_backend,
+                        build=build_options.settings(),
+                    )
+            except InternalError:
+                raise
+            # pylint: disable-next=broad-exception-caught
+            except Exception:
+                cleanup_discovery()
+                return _discovery_failure_result()
+            included_files = drop_outside_clone(included_files, project_dir, unseen)
+            registry = (
+                None
+                if exclude_path is None
+                else _DeclaredRegistry(exclude_path, project_dir)
             )
-        # pylint: disable-next=broad-exception-caught
-        except Exception:
-            return _discovery_failure_result()
-
-        scanned: tuple[str | None, list[ProjectFile]] | None = None
-        try:
             scanned = _scan_included_files(
-                included_files,
-                project_dir,
-                need_bytes=(
-                    scan_file_headers or detect_content_type or not skip_merkle_root
+                (
+                    included_files
+                    if registry is None
+                    else registry.without_copy(included_files)
                 ),
+                project_dir,
                 skip_merkle_root=skip_merkle_root,
                 scan_config=scan_config,
+                registry=registry,
+                unseen=unseen,
             )
-        finally:
-            # Not handed over -- no readable file, an error, an interrupt
-            # (KeyboardInterrupt included) -- so the caller never gets it.
-            if scanned is None:
-                cleanup_discovery()
+            if registry is not None and registry.left_out:
+                on_left_out(registry.path)
+        except BaseException:
+            cleanup_discovery()
+            raise
         if scanned is None:
+            cleanup_discovery()
             return _discovery_failure_result()
         merkle_root, project_files = scanned
         return merkle_root, project_files, cleanup_discovery
+
+
+def _left_unread(
+    included_file: IncludedFile,
+    project_dir: Path,
+    exc: OSError,
+    said: set[str],
+    unseen: UnseenPayload | None,
+) -> None:
+    """Say, and add to *unseen*, that *exc* stopped the read of
+    *included_file*, once per scan (*said*): a file can ship at two paths."""
+    shown = project_relative_or_fallback(
+        _physical_path(
+            Path(included_file.path), project_dir, built=included_file.built
+        ),
+        included_file.distribution_path,
+    )
+    if shown in said:
+        return
+    said.add(shown)
+    if unseen is None:
+        warn_file_unreadable(log, exc, file=shown, use="for file scanning")
+        return
+    warn_payload_unreadable(log, exc, file=shown)
+    unseen.files.add(shown)
 
 
 def _scan_included_files(
     included_files: list[IncludedFile],
     project_dir: Path,
     *,
-    need_bytes: bool,
     skip_merkle_root: bool,
     scan_config: FileScanConfig,
+    registry: _DeclaredRegistry | None = None,
+    unseen: UnseenPayload | None = None,
 ) -> tuple[str | None, list[ProjectFile]] | None:
     """Hash and scan *included_files*: ``(merkle_root, project_files)``,
-    or ``None`` when a file fails to read or none of them is a regular
-    file. See :func:`get_wheel_files` for *need_bytes*/*skip_merkle_root*."""
+    or ``None`` when none of them is a readable regular file.
+
+    A missing or non-regular path is skipped silently (one gone between
+    its ``stat()`` and its read too), and so is the *registry* file,
+    matched by the same ``stat()``; a file that exists but cannot be read
+    gets one ``file-unreadable`` ``WARNING:`` and is skipped alone. See
+    :func:`get_wheel_files` for *skip_merkle_root*/*unseen*."""
     project_files: list[ProjectFile] = []
     file_entries: list[tuple[str, bytes]] = []
-    try:
-        for included_file in included_files:
-            source = Path(included_file.path)
-            if not source.is_file():
+    said: set[str] = set()
+    for included_file in included_files:
+        source = Path(included_file.path)
+        try:
+            source_stat = stat_if_present(source)
+            if source_stat is None or not stat.S_ISREG(source_stat.st_mode):
+                continue
+            if registry is not None and registry.is_registry(source, source_stat):
                 continue
             project_file, digest_bytes = _build_project_file_entry(
                 source,
                 included_file,
                 project_dir,
-                need_bytes=need_bytes,
+                need_bytes=not skip_merkle_root
+                or scan_config.parse_header is not None
+                or scan_config.detect_content is not None,
                 skip_merkle_root=skip_merkle_root,
                 scan_config=scan_config,
             )
-            project_files.append(project_file)
-            if digest_bytes is not None:
-                file_entries.append((project_file.distribution_path, digest_bytes))
-    # pylint: disable-next=broad-exception-caught
-    except Exception as exc:
-        # A genuine per-file read failure degrades to "no files".
-        log.debug("file scan failed for %s: %s", project_dir, exc)
-        return None
+        except OSError as exc:
+            if not is_missing_errno(exc):  # gone since the stat(): absent
+                _left_unread(included_file, project_dir, exc, said, unseen)
+            continue
+        project_files.append(project_file)
+        if digest_bytes is not None:
+            file_entries.append((project_file.distribution_path, digest_bytes))
     if not project_files:
         return None
 

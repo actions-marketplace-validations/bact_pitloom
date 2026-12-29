@@ -19,12 +19,29 @@ modules import these names directly from the matching topic module.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
+
+from pitloom.extract.remote._http_errors import remote_error, shown_url
+from pitloom.extract.remote._hub_files import HubFiles, file_url
+from pitloom.extract.remote._hub_outcomes import FileOutcomes
+from pitloom.extract.remote.errors import RemoteSourceError
+from pitloom.messages.files import Cap
+from pitloom.messages.network import (
+    DOWNLOAD_FAILED,
+    DOWNLOAD_FAILED_LINE,
+)
 
 
+# pylint: disable-next=too-many-arguments
 def _make_card_data(
-    license: str | None = "apache-2.0",
+    *,
+    # `license` mirrors the Hugging Face card key.
+    # pylint: disable-next=redefined-builtin
+    license: str | list[str] | None = "apache-2.0",
     pipeline_tag: str | None = "text-generation",
     tags: list[str] | None = None,
     language: Any = None,  # str scalar or list[str]
@@ -82,7 +99,33 @@ _MISTRAL_CARD_DATA = _make_card_data(
 )
 
 
-# pylint: disable=dangerous-default-value
+#: What the Hub serves for a dataset repository in :func:`_patch_hf_calls`:
+#: ``info`` (``author``, ``sha``), ``card_text`` and ``card_data``.
+HubDataset = Mapping[str, Any]
+
+
+def _patch_hub_datasets(datasets: Mapping[str, HubDataset] | None) -> Any:
+    """Patch the two Hub dataset requests to serve *datasets*, by id; any
+    other dataset is a repository that states nothing."""
+    served = datasets or {}
+
+    def info(dataset_id: str) -> dict[str, Any]:
+        return dict(served.get(dataset_id, {}).get("info", {}))
+
+    def card(hub: Any, dataset_id: str, revision: str | None) -> tuple[str | None, Any]:
+        _ = hub, revision
+        entry = served.get(dataset_id, {})
+        return entry.get("card_text"), dict(entry.get("card_data", {}))
+
+    return patch.multiple(
+        "pitloom.extract.remote.huggingface_dataset",
+        _load_dataset_info=MagicMock(side_effect=info),
+        _load_dataset_card=MagicMock(side_effect=card),
+    )
+
+
+# pylint: disable=dangerous-default-value,too-many-arguments
+@contextmanager
 def _patch_hf_calls(
     config: dict[str, Any] | None = _MISTRAL_CONFIG,
     tokenizer_config: dict[str, Any] | None = _MISTRAL_TOKENIZER_CONFIG,
@@ -90,14 +133,16 @@ def _patch_hf_calls(
     card_text: str | None = "---\nlicense: apache-2.0\n---\n\nA great model.",
     card_data: dict[str, Any] | None = None,
     hub_info: dict[str, Any] | None = None,
-) -> Any:
-    """Return a context manager that patches all HF I/O helpers."""
+    *,
+    datasets: Mapping[str, HubDataset] | None = None,
+) -> Generator[None, None, None]:
+    """Patch all HF I/O helpers; *datasets* is what the Hub serves for each
+    dataset repository (see :func:`_patch_hub_datasets`)."""
 
     def _json_side_effect(
-        model_id: str, filename: str, revision: str | None = None
+        hub: Any, model_id: str, filename: str, revision: str | None = None
     ) -> dict[str, Any] | None:
-        _ = model_id
-        _ = revision
+        _ = hub, model_id, revision
         if filename == "config.json":
             return config
         if filename == "tokenizer_config.json":
@@ -106,33 +151,93 @@ def _patch_hf_calls(
             return generation_config
         return None
 
-    return patch.multiple(
-        "pitloom.extract.remote.huggingface_fetch",
-        _safe_load_json=MagicMock(side_effect=_json_side_effect),
-        _load_model_card=MagicMock(
-            return_value=(
-                card_text,
-                _MISTRAL_CARD_DATA if card_data is None else card_data,
-            )
+    with (
+        _patch_hub_datasets(datasets),
+        patch.multiple(
+            "pitloom.extract.remote.huggingface_fetch",
+            load_hub_config=MagicMock(side_effect=_json_side_effect),
+            _load_model_card=MagicMock(
+                return_value=(
+                    card_text,
+                    _MISTRAL_CARD_DATA if card_data is None else card_data,
+                )
+            ),
+            _load_model_info=MagicMock(
+                return_value=hub_info
+                or {
+                    "author": "mistralai",
+                    "sha": "deadbeef",
+                    "created_at": "2023-09-20T13:03:50+00:00",
+                }
+            ),
+            # Prevent real network calls for licence file detection in tests.
+            # Override per-test via an extra patch when file detection is under test.
+            _detect_license_from_hf_files=MagicMock(return_value=(None, None)),
         ),
-        _load_model_info=MagicMock(
-            return_value=hub_info
-            or {
-                "author": "mistralai",
-                "sha": "deadbeef",
-                "created_at": "2023-09-20T13:03:50+00:00",
-            }
-        ),
-        # Prevent real network calls for license file detection in tests.
-        # Override per-test via an extra patch when file detection is under test.
-        _detect_license_from_hf_files=MagicMock(return_value=(None, None)),
+    ):
+        yield
+
+
+def fake_hub(path: Path | None = None) -> Any:
+    """A :class:`~pitloom.extract.remote._hub_files.HubFiles` whose every
+    read gives *path* (``None``: the repository does not hold the file)."""
+    hub = create_autospec(HubFiles, instance=True)
+    hub.outcomes = FileOutcomes()
+    hub.asks_hub = True
+    hub.read.return_value = path
+    return hub
+
+
+def patch_hub_fetch(serve: Callable[..., Path | None]) -> Any:
+    """Patch :meth:`HubFiles.fetch` (the download; :meth:`HubFiles.read`
+    and its warning still run): ``serve(repo_id, filename, revision=...,
+    repo_type=...)`` gives the local copy, ``None`` for a file the
+    repository does not hold, or raises (:func:`hub_failure`); the cap is
+    the real download's concern (tests/extract/remote/test_hub_files_caps.py)."""
+
+    def fetch(
+        _self: HubFiles,
+        repo_id: str,
+        filename: str,
+        *,
+        revision: str | None,
+        cap: Cap,
+        repo_type: str = "model",
+    ) -> Path | None:
+        _ = cap
+        return serve(repo_id, filename, revision=revision, repo_type=repo_type)
+
+    return patch.object(HubFiles, "fetch", autospec=True, side_effect=fetch)
+
+
+def hub_failure(
+    repo_id: str,
+    filename: str,
+    failure: BaseException,
+    *,
+    revision: str | None = None,
+    repo_type: str = "model",
+) -> RemoteSourceError:
+    """The error a failed download of *filename* raises."""
+    url = file_url(repo_id, filename, revision=revision, repo_type=repo_type)
+    return remote_error(
+        "huggingface.download-failed",
+        DOWNLOAD_FAILED,
+        DOWNLOAD_FAILED_LINE,
+        url=shown_url(url),
+        failure=failure,
     )
 
 
 __all__ = [
+    "HubDataset",
     "_MISTRAL_CARD_DATA",
     "_MISTRAL_CONFIG",
     "_MISTRAL_TOKENIZER_CONFIG",
     "_make_card_data",
     "_patch_hf_calls",
+    "_patch_hub_datasets",
+    "fake_hub",
+    "hub_failure",
+    "patch_hub_fetch",
 ]

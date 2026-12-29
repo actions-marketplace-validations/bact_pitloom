@@ -1,9 +1,17 @@
-# ruff: noqa: F403, F405
+# SPDX-FileContributor: Arthit Suriyawongkul
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for the generate() entry point dispatch and miscellaneous build() output."""
+
 from __future__ import annotations
 
 import functools
+import io
 import json
 import logging
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -17,17 +25,18 @@ from pitloom.assemble import (
     generate,
     generate_model_sbom,
 )
-from pitloom.assemble.spdx3.document import (
-    build,
-    build_model,
-)
 from pitloom.assemble.spdx3.fragments import merge_fragments
+from pitloom.core.ai_metadata import AiModelMetadata
 from pitloom.core.config import FragmentConfig, PitloomConfig
 from pitloom.core.creation import CreationMetadata
 from pitloom.core.document import DocumentModel
 from pitloom.core.project import ProjectFile, ProjectMetadata
 from pitloom.export.spdx3_json import Spdx3JsonExporter
 from pitloom.extract.ai_model import read_ai_model
+from pitloom.extract.remote.errors import RemoteSourceError
+from pitloom.messages.network import OFFLINE_UNUSABLE
+from tests._assembling import build, build_model
+from tests._enrichment import enriched_values
 
 from ..conftest import (
     _AI_MODEL_FIXTURES,
@@ -95,13 +104,7 @@ def test_enrich_then_merge_matches_one_shot_enrich() -> None:
             for e in one_shot["@graph"]
             if e.get("type") == "dataset_DatasetPackage"
         }
-        one_shot_ann_fields = {
-            c["field"]
-            for e in one_shot["@graph"]
-            if e.get("type") == "Annotation" and e.get("statement")
-            for c in json.loads(e["statement"]).get("changes", [])
-            if json.loads(e["statement"]).get("kind") == "enrichment"
-        }
+        one_shot_ann_fields = enriched_values(one_shot["@graph"])
 
         # Two-step: base without enrichment, then a separate fragment, merged.
         base_json = generate_model_sbom(model_path, enrich=False)
@@ -110,7 +113,7 @@ def test_enrich_then_merge_matches_one_shot_enrich() -> None:
         fragment_path.write_text(fragment_json)
 
         exporter = Spdx3JsonExporter()
-        # Re-deserialize the base doc into the exporter's object set, then merge.
+        # Re-deserialise the base doc into the exporter's object set, then merge.
         with tempfile.NamedTemporaryFile(
             suffix=".spdx3.json", mode="w", delete=False, dir=tmpdir
         ) as base_file:
@@ -127,22 +130,13 @@ def test_enrich_then_merge_matches_one_shot_enrich() -> None:
             for e in merged["@graph"]
             if e.get("type") == "dataset_DatasetPackage"
         }
-        merged_ann_fields = {
-            c["field"]
-            for e in merged["@graph"]
-            if e.get("type") == "Annotation" and e.get("statement")
-            for c in json.loads(e["statement"]).get("changes", [])
-            if json.loads(e["statement"]).get("kind") == "enrichment"
-        }
+        merged_ann_fields = enriched_values(merged["@graph"])
 
         assert merged_ds == one_shot_ds == {"tiny-imagenet"}
         assert (
             merged_ann_fields
             == one_shot_ann_fields
-            == {
-                "license",
-                "datasets:tiny-imagenet",
-            }
+            == {"license": "apache-2.0", "dataset.tiny-imagenet": "tiny-imagenet"}
         )
 
 
@@ -157,12 +151,13 @@ def test_fixture_license_export(fixture_path: Path) -> None:
     Skips when:
     - The fixture file is absent from the repository clone.
     - The required optional library is not installed.
-    - The model format does not embed a license (``meta.license is None``).
+    - The model format does not embed a licence (``meta.license is None``).
 
-    When a license is present, asserts that the assembled ``build_model()``
-    output contains both ``hasDeclaredLicense`` and ``hasConcludedLicense``
-    relationships pointing to a ``simplelicensing_SimpleLicensingText`` element
-    whose ``simplelicensing_licenseText`` matches the extracted license string.
+    When a licence is present, asserts that the assembled ``build_model()``
+    output contains one ``hasDeclaredLicense`` relationship (the model file's
+    own statement) pointing to a licence element (``LicenseExpression`` or
+    ``SimpleLicensingText``) whose value matches the extracted license string,
+    up to the case of an SPDX id.
     """
     if not fixture_path.exists():
         pytest.skip(f"Fixture not found: {fixture_path}")
@@ -206,7 +201,7 @@ def test_generate_smart_entrypoint(
 def test_generate_use_lockfile_warns_for_non_project_target(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Regression: an explicit use_lockfile has no effect for a non-project
+    """An explicit use_lockfile has no effect for a non-project
     target (env/wheel/model-file/Hugging-Face) -- generate() never forwards
     it to generate_env_sbom()/generate_wheel_sbom()/generate_model_sbom(),
     so passing it must log a WARNING: (matching the analogous sdist-archive
@@ -268,9 +263,8 @@ def test_generate_dispatches_local_ai_model_file_by_extension(
     """A local file whose extension matches a known AI-model format
     dispatches to generate_model_sbom(), even though it is a real file
     on disk (unlike the Hugging Face source string case above). ``.pt2``
-    is a regression case: it was missing from generate()'s extension
-    tuple, so a PyTorch PT2/ExecuTorch file silently fell through to
-    project-SBOM generation instead."""
+    is covered: a PyTorch PT2 (``torch.export``) file must not fall through to
+    project-SBOM generation."""
     model_path = tmp_path / f"weights{suffix}"
     model_path.write_bytes(b"\x00")
 
@@ -301,18 +295,20 @@ def test_generate_model_sbom_huggingface_offline_raises(
 ) -> None:
     """A Hugging Face source with offline=True (or an explicitly named
     config that sets it) is rejected before any network access is
-    attempted."""
-    with pytest.raises(ValueError, match="Offline mode enabled"):
+    attempted (``offline-unusable``)."""
+    with pytest.raises(RemoteSourceError) as info:
         generate_model_sbom(
             "hexgrad/Kokoro-82M", offline=offline, pitloom_config=pitloom_config
         )
+    assert info.value.code == "huggingface.offline"
+    assert info.value.pitloom_code == OFFLINE_UNUSABLE.code
 
 
 def test_generate_model_sbom_huggingface_ignores_cwd_offline_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The current directory's ``offline = true`` belongs to whatever project
-    that is, not to this model: it no longer blocks the fetch. The fetch is
+    that is, not to this model: it does not block the fetch. The fetch is
     stubbed, so reaching it is the proof."""
     (tmp_path / "pyproject.toml").write_text(
         "[tool.pitloom]\noffline = true\n", encoding="utf-8"
@@ -320,7 +316,7 @@ def test_generate_model_sbom_huggingface_ignores_cwd_offline_config(
     monkeypatch.chdir(tmp_path)
     fetched: list[str] = []
 
-    def _fake_read_huggingface(source: str) -> object:
+    def _fake_read_huggingface(source: str, **_kwargs: object) -> object:
         fetched.append(source)
         raise RuntimeError("stop after the fetch was attempted")
 
@@ -336,16 +332,18 @@ def test_generate_model_sbom_huggingface_source(
     """A Hugging Face source (offline=False) fetches the model via
     read_huggingface() and builds the SBOM without an entity id lookup."""
     monkeypatch.chdir(tmp_path)
-    fake_model = object()
+    fake_model = AiModelMetadata(name="kokoro")
 
-    def _fake_read_huggingface(source: str) -> object:
+    def _fake_read_huggingface(source: str, **_kwargs: object) -> object:
         assert source == "hexgrad/Kokoro-82M"
         return fake_model
 
+    # pylint: disable-next=too-few-public-methods
     class _FakeExporter:
-        def to_json(self, *, pretty: bool, describe_relationship: bool) -> str:
+        def to_json(self, **_options: object) -> str:
             return "{}"
 
+    # pylint: disable-next=unused-argument
     def _fake_build_model(model: object, *args: object, **kwargs: object) -> object:
         assert model is fake_model
         assert kwargs["entity_spdx_id"] is None
@@ -365,9 +363,6 @@ def test_generate_smart_entrypoint_sdist_file_target(tmp_path: Path) -> None:
     branch in generate()'s dispatch, and generate_project_sbom()'s
     target_path.is_file() branch (merkle_root=None, files taken from
     already-parsed project_metadata, no directory-only merge_fragments())."""
-    import io
-    import tarfile
-
     sdist_path = tmp_path / "smart-sdist-pkg-1.0.0.tar.gz"
     pkg_info = "Metadata-Version: 2.1\nName: smart-sdist-pkg\nVersion: 1.0.0\n"
     with tarfile.open(sdist_path, "w:gz") as tf:

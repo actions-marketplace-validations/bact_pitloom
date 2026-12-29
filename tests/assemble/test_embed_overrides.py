@@ -9,6 +9,8 @@ See also:
 - :mod:`tests.assemble.test_embed_cli` for CLI embed-wheel commands.
 - :mod:`tests.assemble.test_embed_core` for core embed logic.
 - :mod:`tests.assemble.test_embed_internals` for low-level ZIP manipulation.
+- :mod:`tests.assemble.test_embed_cleanup` for when the discovery cleanup
+  runs.
 - :mod:`tests.test_build_flag_warnings` for the "build flag has no effect"
   warnings (``ConfigOverrides.build_options``) on every embed path.
 """
@@ -17,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import sys
 import zipfile
 from pathlib import Path
@@ -27,14 +28,13 @@ import pytest
 from installer.sources import WheelFile
 
 from pitloom import __main__
-from pitloom._embed_build_sbom import _compute_wheel_merkle_root, _merge_file_extras
-from pitloom.core.models import _build_merkle_tree
-from pitloom.core.project import ProjectFile
+from pitloom.core.models import _build_merkle_tree, merkle_root_of_files
 from pitloom.embed import (
     ConfigOverrides,
     embed_wheel_sbom,
 )
-from pitloom.ids import DEFAULT_REGISTRY_FILENAME, FileEntry, IdRegistry
+from pitloom.id_registry import DEFAULT_ID_REGISTRY_FILENAME, FILE_TYPE, IdRegistry
+from tests.hash_helpers import file_hashes_json
 
 from .conftest import _make_dummy_wheel
 
@@ -93,10 +93,10 @@ type = "person"
 def test_embed_wheel_content_type_reaches_sbom_files(tmp_path: Path) -> None:
     """content-type detection must reach the Build SBOM's file list.
 
-    ``_build_sbom_from_project_and_wheel`` merges ``get_wheel_files()``'s
+    ``build_sbom_from_project_and_wheel`` merges ``get_wheel_files()``'s
     content-type/file-header data onto ``wheel_metadata``'s file records
-    (see ``_merge_file_extras``); this guards against a regression where
-    that data is computed but never reaches the assembled SBOM.
+    (see ``pitloom._embed_overlay.merge_file_extras``); guards against that
+    data being computed but never reaching the assembled SBOM.
     """
     (tmp_path / "pyproject.toml").write_text(
         """
@@ -129,185 +129,6 @@ packages = ["ctpkg"]
     )
 
 
-def _make_ctpkg_project_and_wheel(tmp_path: Path) -> Path:
-    """Shared fixture setup for the cleanup-timing tests below: a
-    minimal Hatchling project (``ctpkg``) plus its built wheel. Returns
-    the wheel path."""
-    (tmp_path / "pyproject.toml").write_text(
-        """
-[project]
-name = "ctpkg"
-version = "1.0.0"
-
-[tool.hatch.build.targets.wheel]
-packages = ["ctpkg"]
-""",
-        encoding="utf-8",
-    )
-    pkg_dir = tmp_path / "ctpkg"
-    pkg_dir.mkdir()
-    (pkg_dir / "__init__.py").write_text("x = 1\n", encoding="utf-8")
-    return _make_dummy_wheel(tmp_path / "dist", "ctpkg", "1.0.0")
-
-
-def test_embed_wheel_defers_cleanup_past_ai_model_scan(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Regression: ``embed.py``'s ``_build_sbom_from_project_and_wheel``
-    has the same cleanup-timing hazard as ``generate_project_sbom()``
-    (see ``tests/assemble/test_generate_project_sbom_allow_build.py``'s
-    sibling test) -- ``scan_project_for_ai_models()`` runs after
-    ``get_wheel_files()`` here too, and must still see a build-and-read-
-    sourced file's bytes before ``get_wheel_files()``'s cleanup callback
-    removes them."""
-    wheel_path = _make_ctpkg_project_and_wheel(tmp_path)
-
-    fake_extract_dir = tmp_path / "fake-extract"
-    fake_extract_dir.mkdir()
-    py_file = fake_extract_dir / "mod.py"
-    py_file.write_text("x = 1\n", encoding="utf-8")
-    project_file = ProjectFile(
-        physical_path=str(py_file),
-        distribution_path="ctpkg/mod.py",
-    )
-    cleanup_calls: list[str] = []
-
-    def _cleanup() -> None:
-        cleanup_calls.append("cleanup")
-        py_file.unlink()
-
-    monkeypatch.setattr(
-        "pitloom._embed_build_sbom.get_wheel_files",
-        lambda *a, **k: (None, [project_file], _cleanup),
-    )
-    with caplog.at_level(logging.WARNING):
-        embed_wheel_sbom(wheel_path, project_dir=tmp_path)
-
-    assert cleanup_calls == ["cleanup"]
-    assert "could not read for usage scanning" not in caplog.text
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        "pitloom._embed_build_sbom._merge_file_extras",
-        "pitloom.core.project.ProjectMetadata.replace_with_fresh_containers",
-        "pitloom._embed_build_sbom._compute_wheel_merkle_root",
-        "pitloom._embed_build_sbom.scan_project_for_ai_models",
-        "pitloom._embed_build_sbom.run_enrichers_for_models",
-    ],
-    ids=[
-        "merge_file_extras",
-        "fresh_containers",
-        "compute_merkle_root",
-        "ai_model_scan",
-        "enrichment",
-    ],
-)
-def test_embed_wheel_cleanup_runs_even_if_step_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
-) -> None:
-    """Regression, one case per step inside the ``EmbedFileCache`` block
-    of ``_build_sbom_from_project_and_wheel()`` (``_embed_build_sbom.py``),
-    whose exit runs the discovery cleanup: a build-and-read temp
-    directory must not leak whichever of the five steps after
-    ``get_wheel_files()`` returns (the file-extras merge, the
-    fresh-containers copy, Merkle-root recomputation, AI-model
-    scanning, enrichment) raises. Moving any one of them out of the
-    block must fail exactly its own parametrize case."""
-    wheel_path = _make_ctpkg_project_and_wheel(tmp_path)
-
-    cleanup_calls: list[str] = []
-
-    def _cleanup() -> None:
-        cleanup_calls.append("cleanup")
-
-    monkeypatch.setattr(
-        "pitloom._embed_build_sbom.get_wheel_files",
-        lambda *a, **k: (None, [], _cleanup),
-    )
-
-    def _raise(*_args: object, **_kwargs: object) -> object:
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(target, _raise)
-    with pytest.raises(RuntimeError, match="boom"):
-        embed_wheel_sbom(wheel_path, project_dir=tmp_path)
-
-    assert cleanup_calls == ["cleanup"]
-
-
-def test_embed_wheel_cleanup_runs_strictly_last_in_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Order-sensitivity guard, stronger than the parametrized
-    exception-based test above: that test only proves cleanup is called
-    at all when a step raises, which does NOT catch a step being moved
-    to run *after* cleanup instead of before it -- cleanup would still
-    end up called exactly once either way (confirmed via the sibling
-    check in test_generate_project_sbom_allow_build.py: the same class
-    of regression there left every parametrized exception case green).
-    This test instead records every step's own name into one shared
-    list and asserts the exact order, so a future refactor that
-    reorders or hoists any single step out of the ``EmbedFileCache``
-    block is caught precisely, regardless of whether that step happens
-    to raise."""
-    wheel_path = _make_ctpkg_project_and_wheel(tmp_path)
-
-    call_order: list[str] = []
-
-    def _cleanup() -> None:
-        call_order.append("cleanup")
-
-    monkeypatch.setattr(
-        "pitloom._embed_build_sbom.get_wheel_files",
-        lambda *a, **k: (None, [], _cleanup),
-    )
-
-    real_merge_file_extras = _merge_file_extras
-
-    def _fake_merge(*args: object, **kwargs: object) -> object:
-        call_order.append("merge_file_extras")
-        return real_merge_file_extras(*args, **kwargs)  # type: ignore[arg-type]
-
-    real_compute_merkle = _compute_wheel_merkle_root
-
-    def _fake_merkle(*args: object, **kwargs: object) -> object:
-        call_order.append("compute_merkle_root")
-        return real_compute_merkle(*args, **kwargs)  # type: ignore[arg-type]
-
-    def _fake_scan(*_args: object, **_kwargs: object) -> list[object]:
-        call_order.append("ai_model_scan")
-        return []
-
-    def _fake_enrich(*_args: object, **_kwargs: object) -> list[object]:
-        call_order.append("enrichment")
-        return []
-
-    monkeypatch.setattr("pitloom._embed_build_sbom._merge_file_extras", _fake_merge)
-    monkeypatch.setattr(
-        "pitloom._embed_build_sbom._compute_wheel_merkle_root", _fake_merkle
-    )
-    monkeypatch.setattr(
-        "pitloom._embed_build_sbom.scan_project_for_ai_models", _fake_scan
-    )
-    monkeypatch.setattr(
-        "pitloom._embed_build_sbom.run_enrichers_for_models", _fake_enrich
-    )
-
-    embed_wheel_sbom(wheel_path, project_dir=tmp_path)
-
-    assert call_order == [
-        "merge_file_extras",
-        "compute_merkle_root",
-        "ai_model_scan",
-        "enrichment",
-        "cleanup",
-    ]
-
-
 def _sbom_files_by_name(sbom_json: str) -> dict[str, dict[str, Any]]:
     """Map ``name`` -> node for every file-kind ``software_File`` in *sbom_json*."""
     doc = json.loads(sbom_json)
@@ -323,12 +144,13 @@ def test_embed_wheel_preserves_wheel_truth_and_merges_content_type(
 ) -> None:
     """Merging must keep the wheel's own file list and hashes intact.
 
-    ``_build_sbom_from_project_and_wheel`` must not replace
+    ``build_sbom_from_project_and_wheel`` must not replace
     ``wheel_metadata.files`` outright with a project-dir rescan: that would
-    drop ``.dist-info/*`` entries and report hashes of the *current*
-    source tree instead of the wheel's own already-built bytes. This
-    checks both are preserved while content-type still reaches the
-    matching file (see ``_merge_file_extras``).
+    report hashes of the *current* source tree instead of the wheel's own
+    already-built bytes. This checks the wheel's bytes are kept (and its
+    own ``.dist-info``, not payload, is not listed) while content-type
+    still reaches the matching file (see
+    ``pitloom._embed_overlay.merge_file_extras``).
     """
     (tmp_path / "pyproject.toml").write_text(
         """
@@ -357,20 +179,16 @@ packages = ["ctpkg"]
     )
 
     files_by_name = _sbom_files_by_name(sbom_json)
-    assert "ctpkg-1.0.0.dist-info/METADATA" in files_by_name
-    assert "ctpkg-1.0.0.dist-info/WHEEL" in files_by_name
-    assert "ctpkg-1.0.0.dist-info/RECORD" in files_by_name
+    assert not [n for n in files_by_name if ".dist-info/" in n]  # not payload
 
     init_file = files_by_name["ctpkg/__init__.py"]
-    (hash_obj,) = init_file["verifiedUsing"]
-    expected_digest = hashlib.sha256(b"__version__ = '1.0.0'\n").hexdigest()
-    assert hash_obj["hashValue"] == expected_digest
+    assert init_file["verifiedUsing"] == file_hashes_json(b"__version__ = '1.0.0'\n")
     assert init_file.get("contentType")
 
 
-def test_compute_wheel_merkle_root_empty_returns_none() -> None:
+def test_merkle_root_of_files_empty_returns_none() -> None:
     """No files means no Merkle root to assert, not a computed one over nothing."""
-    assert _compute_wheel_merkle_root([]) is None
+    assert merkle_root_of_files([]) is None
 
 
 def test_embed_wheel_merkle_root_reflects_wheel_not_rescan(
@@ -379,17 +197,13 @@ def test_embed_wheel_merkle_root_reflects_wheel_not_rescan(
     """The document's Merkle root must be computed from the wheel's own
     (post-merge) file hashes, not a fresh rescan of ``project_dir``.
 
-    Regression test: ``_build_sbom_from_project_and_wheel`` used to pass
-    through ``get_wheel_files()``'s own ``merkle_root`` -- computed by
-    hashing ``project_dir``'s on-disk bytes -- straight into the exported
-    document, even though ``_merge_file_extras`` had already fixed the
-    *per-file* hashes to prefer the wheel's own truth. Whenever
-    ``project_dir`` diverges from the already-built wheel (as it
-    deliberately does here, mirroring
-    ``test_embed_wheel_preserves_wheel_truth_and_merges_content_type``),
-    that left the package's ``verifiedUsing`` Merkle root -- and every
-    SPDX ID derived from it via ``compute_doc_uuid`` -- describing a
-    different file set than the one actually reported.
+    ``get_wheel_files()``'s own ``merkle_root`` hashes ``project_dir``'s
+    on-disk bytes, while ``pitloom._embed_overlay.merge_file_extras`` fixes the
+    *per-file* hashes to the wheel's own. When ``project_dir`` diverges from the
+    built wheel (deliberately so here, as in
+    ``test_embed_wheel_preserves_wheel_truth_and_merges_content_type``), the
+    package's ``verifiedUsing`` Merkle root, and every SPDX ID derived from
+    it via ``compute_doc_uuid``, must describe the file set reported.
     """
     (tmp_path / "pyproject.toml").write_text(
         """
@@ -413,9 +227,13 @@ packages = ["ctpkg"]
 
     # Capture the wheel's own bytes *before* embedding mutates it (adds the
     # SBOM entry and rewrites RECORD) -- this is the file set
-    # _compute_wheel_merkle_root should be reproducible from.
+    # merkle_root_of_files should be reproducible from.
     with zipfile.ZipFile(wheel_path, "r") as zf:
-        wheel_contents = {name: zf.read(name) for name in zf.namelist()}
+        wheel_contents = {
+            name: zf.read(name)
+            for name in zf.namelist()
+            if ".dist-info/" not in name  # not payload
+        }
 
     _, _, sbom_json, _, _ = embed_wheel_sbom(
         wheel_path,
@@ -440,7 +258,7 @@ packages = ["ctpkg"]
     # Sanity check that this fixture actually exercises divergence: a root
     # over the *rescanned* project_dir bytes (which differ only in
     # ctpkg/__init__.py) must NOT equal the wheel-derived root above, or
-    # this test would pass even with the old, buggy code.
+    # this test would pass even if the rescanned root were used.
     rescan_contents = dict(wheel_contents)
     rescan_contents["ctpkg/__init__.py"] = b"x = 1\n"
     rescan_root = _build_merkle_tree(
@@ -455,7 +273,7 @@ def test_embed_wheel_scan_failure_keeps_wheel_files(
     """A get_wheel_files() scan failure must not empty the SBOM's file list.
 
     ``get_wheel_files()`` returns ``(None, [], <no-op cleanup>)`` on any
-    scan failure; the merge in ``_build_sbom_from_project_and_wheel``
+    scan failure; the merge in ``build_sbom_from_project_and_wheel``
     must fall back to the wheel's own files rather than propagating
     that empty result.
     """
@@ -488,19 +306,14 @@ packages = ["ctpkg"]
     )
 
     files_by_name = _sbom_files_by_name(sbom_json)
-    assert files_by_name.keys() == {
-        "ctpkg/__init__.py",
-        "ctpkg-1.0.0.dist-info/METADATA",
-        "ctpkg-1.0.0.dist-info/WHEEL",
-        "ctpkg-1.0.0.dist-info/RECORD",
-    }
+    assert files_by_name.keys() == {"ctpkg/__init__.py"}
     assert not files_by_name["ctpkg/__init__.py"].get("contentType")
 
 
 def test_embed_standalone_wheel_uses_only_an_explicit_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With no project directory, a ``loom-ids.json`` near the current
+    """With no project directory, a ``loom-id-registry.json`` near the current
     directory belongs to whatever project that is: it is never adopted. An
     explicit registry is -- which also proves the seeded registry would
     have shown up in the SBOM."""
@@ -510,15 +323,13 @@ def test_embed_standalone_wheel_uses_only_an_explicit_registry(
     member = "standalonereg/__init__.py"
     with zipfile.ZipFile(wheel_path) as archive:
         digest = hashlib.sha256(archive.read(member)).hexdigest()
-    registry.files[member] = FileEntry(
-        spdx_id=f"{namespace}#File-seeded", sha256=digest
-    )
-    registry.save(tmp_path / DEFAULT_REGISTRY_FILENAME)
+    registry.register(FILE_TYPE, member, sha256=digest)
+    registry.save(tmp_path / DEFAULT_ID_REGISTRY_FILENAME)
     monkeypatch.chdir(tmp_path)
 
     *_, implicit, _, _ = embed_wheel_sbom(wheel_path)
     *_, explicit, _, _ = embed_wheel_sbom(
-        wheel_path, registry=tmp_path / DEFAULT_REGISTRY_FILENAME
+        wheel_path, id_registry=tmp_path / DEFAULT_ID_REGISTRY_FILENAME
     )
 
     assert namespace not in implicit
@@ -551,7 +362,7 @@ creation-comment = "from-cwd"
     assert __main__.main() == 0
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
+    assert captured.out.startswith("WHEEL=") and " SBOM=" in captured.out
 
     with WheelFile.open(wheel_path) as wf:
         wf.validate_record()

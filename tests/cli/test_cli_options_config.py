@@ -30,9 +30,11 @@ from pitloom.cli.options_resolve import config_file_display
 from pitloom.cli.parser import _build_parser
 from pitloom.core.config import PitloomConfig
 from pitloom.core.config_cascade import ConfigOverrides
+from pitloom.core.given_path import given_spelling
 from tests.assemble.conftest import _make_dummy_wheel, _make_sdist
 from tests.assemble.embed_surfaces_shared import demo_project
 from tests.cli.shared import SAFETENSORS_FIXTURE
+from tests.kv_helpers import info_options
 from tests.warning_helpers import count_naming, stderr_warnings
 
 
@@ -53,7 +55,7 @@ def test_omitted_flags_stay_none() -> None:
     [
         (["--no-pretty"], "pretty", False),
         (["--max-source-metadata-bytes", "0"], "max_source_metadata_bytes", 0),
-        (["--no-update-registry"], "update_registry", False),
+        (["--no-update-id-registry"], "update_id_registry", False),
     ],
 )
 def test_false_and_zero_are_given_values(
@@ -98,6 +100,20 @@ def test_overrides_carry_every_option_but_the_embed_api_arguments() -> None:
     assert overrides == ConfigOverrides()
 
 
+@pytest.mark.parametrize(
+    ("flag", "field"),
+    [
+        ("--max-source-metadata-bytes", "max_source_metadata_bytes"),
+        ("--max-model-extract-bytes", "max_model_extract_bytes"),
+    ],
+)
+def test_a_given_byte_cap_reaches_the_overrides(flag: str, field: str) -> None:
+    overrides = overrides_from_options(
+        run_options(_parse(flag, "4096"), PitloomConfig())
+    )
+    assert getattr(overrides, field) == 4096
+
+
 def test_load_explicit_config(tmp_path: Path) -> None:
     assert load_explicit_config(_parse()) is None
     path = tmp_path / "team.toml"
@@ -112,16 +128,18 @@ def test_load_explicit_config_missing_file_raises(tmp_path: Path) -> None:
         load_explicit_config(_parse("--config", str(tmp_path / "absent.toml")))
 
 
-def test_relative_registry_is_made_absolute_against_cwd(
+def test_relative_id_registry_is_made_absolute_against_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A path typed on the command line means the file under the current
     directory on every command -- the library would otherwise resolve a
-    relative one against the project directory on some of them."""
+    relative one against the project directory on some of them -- and a
+    message names it as typed."""
     monkeypatch.chdir(tmp_path)
-    options = run_options(_parse("--registry", "ids.json"), PitloomConfig())
-    assert options["registry"] == tmp_path / "ids.json"
-    assert options["registry"].is_absolute()
+    options = run_options(_parse("--id-registry", "ids.json"), PitloomConfig())
+    assert Path(options["id_registry"]) == tmp_path / "ids.json"
+    assert Path(options["id_registry"]).is_absolute()
+    assert given_spelling(options["id_registry"]) == "ids.json"
 
 
 def _loom(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> int:
@@ -146,27 +164,9 @@ def test_verbose_labels_values_from_a_config_by_its_file_name(
     )
     argv = ["project", str(project), "--config", str(config), "-v", "--offline"]
     assert _loom([*argv, "-o", str(tmp_path / "o.json")], monkeypatch) == 0
-    rows = {
-        line.split(":")[0].strip(): line
-        for line in capsys.readouterr().out.splitlines()
-        if ":" in line
-    }
+    rows = info_options(capsys.readouterr().err)
     for key in ("pretty", "creation_comment", "creation_datetime"):
-        assert rows[key].rstrip().endswith("[ci.toml]"), rows[key]
-
-
-def test_embed_batch_too_small_byte_cap_warns_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    wheels = [
-        str(_make_dummy_wheel(tmp_path / "w", name=name)) for name in ("alpha", "beta")
-    ]
-    argv = ["embed-wheel", *wheels, "--max-source-metadata-bytes", "5"]
-    assert _loom(argv, monkeypatch) == 0
-    err = capsys.readouterr().err
-    assert sum("too small" in line for line in err.splitlines()) == 1
+        assert rows[key]["SOURCE"] == "ci.toml", rows[key]
 
 
 def test_embed_with_config_does_not_read_the_replaced_project_config(
@@ -198,12 +198,8 @@ def test_verbose_labels_setup_cfg_values_by_its_name(
     )
     argv = ["project", str(project), "-v", "--offline", "-o", str(tmp_path / "o.json")]
     assert _loom(argv, monkeypatch) == 0
-    row = next(
-        line
-        for line in capsys.readouterr().out.splitlines()
-        if line.strip().startswith("creation_comment")
-    )
-    assert row.rstrip().endswith("[setup.cfg]"), row
+    row = info_options(capsys.readouterr().err)["creation_comment"]
+    assert row["SOURCE"] == "setup.cfg", row
 
 
 @pytest.mark.parametrize("command", ["project", "generate", "enrich"])
@@ -238,7 +234,7 @@ def test_config_fragment_path_resolves_beside_the_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every relative path in a ``--config`` file means the file beside it,
-    as ``ids-file`` does, and no machine-specific directory leaks into
+    as ``id-registry`` does, and no machine-specific directory leaks into
     the SBOM."""
     project = demo_project(tmp_path)
     config_dir = tmp_path / "ci"
@@ -271,11 +267,10 @@ def test_verbose_on_sdist_names_its_own_config_member(
     sdist = _make_sdist(tmp_path, '[tool.pitloom]\ncreation-comment = "from-sdist"\n')
     argv = ["project", str(sdist), "-v", "-o", str(tmp_path / "o.json")]
     assert _loom(argv, monkeypatch) == 0
-    out = capsys.readouterr().out.splitlines()
-    config_row = next(line for line in out if line.strip().startswith("Config file"))
-    assert f"{sdist}:pyproject.toml" in config_row
-    comment_row = next(line for line in out if "from-sdist" in line)
-    assert f"{sdist.name}:pyproject.toml" in comment_row
+    rows = info_options(capsys.readouterr().err)
+    assert rows["config_file"]["VALUE"] == f"{sdist}:pyproject.toml"
+    assert rows["creation_comment"]["VALUE"] == "'from-sdist'"
+    assert rows["creation_comment"]["SOURCE"] == f"{sdist.name}:pyproject.toml"
 
 
 def test_config_file_row_without_a_config_says_none() -> None:

@@ -5,7 +5,7 @@
 
 """Config values reach the SBOM assembler identically on every surface.
 
-``content_type_method`` and ``provenance.max_source_metadata_bytes`` are
+``content_type_detector`` and ``provenance.max_source_metadata_bytes`` are
 resolved from the CLI flag / library override / ``[tool.pitloom]`` cascade
 by each surface, then handed to ``build()`` or ``build_deployed()``. Each
 surface reaches that hand-off by its own route, so one can drop a value the
@@ -39,6 +39,7 @@ import pytest
 
 from pitloom.assemble.spdx3 import document as spdx3_document
 from pitloom.assemble.spdx3.deps import _finish_dependency_enrichment
+from pitloom.core import provenance as core_provenance
 from pitloom.core.config import AssembleOptions, PitloomConfig
 from pitloom.core.config_cascade import apply_overrides
 from pitloom.core.provenance import ProvenanceConfig
@@ -47,7 +48,6 @@ from tests.assemble.conftest import _make_dummy_wheel
 from tests.assemble.embed_surfaces_shared import (
     DEPENDENCY,
     RUNNERS,
-    cli_embed,
     config_toml,
     demo_project,
     demo_wheel,
@@ -66,7 +66,7 @@ class _Recorded:
         # A call site that omits the keyword leaves it to the leaf's own
         # "auto" default -- the silent drop under test -- so read it as
         # absent rather than letting it read back as a deliberate "auto".
-        methods = {c.get("content_type_method", "<not passed>") for c in self.calls}
+        methods = {c.get("content_type_detector", "<not passed>") for c in self.calls}
         assert len(methods) == 1, methods
         return str(methods.pop())
 
@@ -117,7 +117,7 @@ _METHOD_CASES = [
 
 @pytest.mark.parametrize("surface", sorted(RUNNERS))
 @pytest.mark.parametrize("case", _METHOD_CASES)
-def test_content_type_method_reaches_assembler(
+def test_content_type_detector_reaches_assembler(
     surface: str,
     case: tuple[str | None, str | None, str],
     tmp_path: Path,
@@ -202,11 +202,11 @@ def test_embed_rejects_invalid_method_before_assembling(
 ) -> None:
     project = demo_project(tmp_path)
     wheel = _make_dummy_wheel(tmp_path / "dist", "demo", "1.0.0")
-    with pytest.raises(ValueError, match="content_type_method must be one of"):
+    with pytest.raises(ValueError, match="^content_type_detector: must be one of"):
         embed_wheel_sbom(
             wheel,
             project_dir=project,
-            overrides=ConfigOverrides(content_type_method=method),
+            overrides=ConfigOverrides(content_type_detector=method),
         )
     assert not calls.calls
 
@@ -229,28 +229,8 @@ def test_embed_sbom_bytes_are_deterministic_with_method(
             overrides=ConfigOverrides(offline=True),
         )
         outputs.append(sbom_json)
-    assert {c["content_type_method"] for c in calls.calls} == {"extension"}
+    assert {c["content_type_detector"] for c in calls.calls} == {"extension"}
     assert outputs[0] == outputs[1]
-
-
-def test_too_small_byte_cap_warns_once_and_reaches_assembler_as_zero(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    calls: _Recorded,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """``embed-wheel --max-source-metadata-bytes 1`` goes through the same
-    normalisation as its siblings: one ``WARNING:``, then 0 (no cap). The
-    config carries a non-zero cap, so 0 can only come from the flag."""
-    cli_embed(tmp_path, monkeypatch, config_toml(None, 7000), None, 1)
-    warnings = [
-        line
-        for line in capsys.readouterr().err.splitlines()
-        if "max-source-metadata-bytes" in line
-    ]
-    assert len(warnings) == 1, warnings
-    assert warnings[0].startswith("WARNING: ")
-    assert calls.max_bytes() == 0
 
 
 def _every_field_non_default(prov: ProvenanceConfig) -> ProvenanceConfig:
@@ -258,15 +238,28 @@ def _every_field_non_default(prov: ProvenanceConfig) -> ProvenanceConfig:
     changed: dict[str, Any] = {}
     for f in dataclasses.fields(prov):
         value = getattr(prov, f.name)
-        changed[f.name] = value + 1 if isinstance(value, int) else f"{value}-x"
+        # +8: the smallest valid change of a byte budget from 0
+        changed[f.name] = value + 8 if isinstance(value, int) else f"{value}-x"
     return dataclasses.replace(prov, **changed)
 
 
-def test_apply_overrides_round_trips_every_provenance_field() -> None:
+def test_apply_overrides_round_trips_every_provenance_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A ``ProvenanceConfig`` field with no matching
     ``PitloomConfig.provenance_<name>`` (or not read back by
-    ``PitloomConfig.provenance``) fails here, whatever its name."""
-    prov = _every_field_non_default(ProvenanceConfig())
+    ``PitloomConfig.provenance``) fails here, whatever its name. The
+    choices it checks when built take the changed values too."""
+    default = ProvenanceConfig()
+    for name, choices in (
+        ("VALID_PROVENANCE_FORMATS", {default.format}),
+        ("KNOWN_PROVENANCE_SCHEMAS", {default.schema}),
+        ("VALID_PROVENANCE_DETAIL", {default.detail}),
+        ("VALID_PRESERVE_SOURCE_METADATA", {default.preserve_source_metadata}),
+    ):
+        known = getattr(core_provenance, name)
+        monkeypatch.setattr(core_provenance, name, known | {f"{c}-x" for c in choices})
+    prov = _every_field_non_default(default)
     assert all(
         getattr(prov, f.name) != getattr(ProvenanceConfig(), f.name)
         for f in dataclasses.fields(prov)
@@ -283,18 +276,26 @@ def test_assemble_options_mirror_the_config() -> None:
         provenance_detail="full",
         provenance_max_source_metadata_bytes=999,
         offline=True,
-        content_type_method="extension",
+        content_type_detector="extension",
     )
     options = cfg.assemble_options
     assert options["provenance"] == cfg.provenance
     assert options["provenance"] != ProvenanceConfig()
     assert options["offline"] is True
-    assert options["content_type_method"] == "extension"
+    assert options["content_type_detector"] == "extension"
 
 
 # build() parameters a caller supplies per call, not from [tool.pitloom].
 _PER_CALL_BUILD_PARAMS = frozenset(
-    {"doc", "merkle_root", "sbom_type", "registry", "enrichment_results_by_model"}
+    {
+        "doc",
+        "merkle_root",
+        "sbom_type",
+        "registry",
+        "enrichment_results_by_model",
+        "identity_info_due",
+        "run_settings",
+    }
 )
 
 
@@ -315,9 +316,9 @@ def test_provenance_override_replaces_the_config_provenance_whole() -> None:
         provenance_detail="full", provenance_max_source_metadata_bytes=8192
     )
     overridden = apply_overrides(
-        cfg, ConfigOverrides(provenance=ProvenanceConfig(format="fields"))
+        cfg, ConfigOverrides(provenance=ProvenanceConfig(format="comment"))
     )
-    assert overridden.provenance == ProvenanceConfig(format="fields")
+    assert overridden.provenance == ProvenanceConfig(format="comment")
     assert cfg.provenance != overridden.provenance
 
 

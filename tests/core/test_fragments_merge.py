@@ -1,4 +1,8 @@
-# ruff: noqa: F403, F405
+# SPDX-FileContributor: Arthit Suriyawongkul
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: Apache-2.0
+
 """See also: test_fragments_merge_required.py (merge_fragments()'s
 required=True enforcement -- split out to keep this file under the
 project's file-size soft limit)."""
@@ -19,7 +23,7 @@ from pitloom.assemble.spdx3.fragments import FragmentMergeError, merge_fragments
 from pitloom.core.config import FragmentConfig
 from pitloom.core.creation import CreationMetadata, Creator
 from pitloom.export.spdx3_json import Spdx3JsonExporter
-from pitloom.ids import IdRegistry
+from pitloom.id_registry import DEFAULT_ID_REGISTRY_FILENAME, IdRegistry
 
 from .conftest import (
     _AI_MODEL_FRAGMENT,
@@ -34,6 +38,8 @@ from .conftest import (
 
 
 class TestMultipleFragmentsMerge:
+    """Merging several fragments keeps every fragment's elements."""
+
     def test_ai_packages_from_all_fragments_present(self) -> None:
         """Both ai_AIPackage elements (one per AI fragment) must appear."""
         graph, _ = _merge_and_parse(
@@ -114,11 +120,12 @@ def test_duplicate_relationships_deduplicated(
 
     registry = IdRegistry.new("dedup")
     registry.generate([Path("data")], tmp_path)
-    registry.register_entity("m", "ai_AIPackage")
-    registry.save(tmp_path / "loom-ids.json")
+    registry.register("ai_AIPackage", "m")
+    registry.save(tmp_path / DEFAULT_ID_REGISTRY_FILENAME)
 
+    registry_path = tmp_path / DEFAULT_ID_REGISTRY_FILENAME
     for fragment_name in ("f1.spdx3.json", "f2.spdx3.json"):
-        with loom.run(tmp_path / fragment_name) as run:
+        with loom.run(tmp_path / fragment_name, id_registry=registry_path) as run:
             run.set_model("m", generated=False)
             run.add_dataset("data/train.txt")
 
@@ -129,8 +136,9 @@ def test_duplicate_relationships_deduplicated(
         exporter,
     )
     graph = json.loads(exporter.to_json(pretty=True)).get("@graph", [])
-    trained = [r for r in _relationships(graph) if r["relationshipType"] == "trainedOn"]
-    assert len(trained) == 1
+    # A used model (generated=False) is tested on its datasets.
+    tested = [r for r in _relationships(graph) if r["relationshipType"] == "testedOn"]
+    assert len(tested) == 1
 
 
 def test_fragment_envelope_is_dropped(tmp_path: Path) -> None:
@@ -212,9 +220,6 @@ def test_unification_annotation_records_sha256_merge() -> None:
     import hashlib
 
     # pylint: disable=import-outside-toplevel
-    from pitloom.assemble.spdx3.document import build
-
-    # pylint: disable=import-outside-toplevel
     from pitloom.core.document import DocumentModel
 
     # pylint: disable=import-outside-toplevel
@@ -222,6 +227,9 @@ def test_unification_annotation_records_sha256_merge() -> None:
         ProjectFile,
         ProjectMetadata,
     )
+
+    # pylint: disable=import-outside-toplevel
+    from tests._assembling import build
 
     model_bytes = b"MODELDATA" * 100
     sha = hashlib.sha256(model_bytes).hexdigest()
@@ -277,13 +285,14 @@ def test_unification_annotation_records_sha256_merge() -> None:
             a
             for a in graph
             if a.get("type") == "Annotation"
-            and "provenance/unification/1" in a.get("statement", "")
+            and "provenance/unification/2" in a.get("statement", "")
         ]
         assert len(unification) == 1
         statement = json.loads(unification[0]["statement"])
         assert statement["criterion"] == "sha256"
         assert statement["unified"] == ["https://frag/doc#File-99"]
-        assert statement["fragments"] == ["frag.spdx3.json"]
+        assert statement["fragment"] == ["frag.spdx3.json"]
+        assert "fragments" not in statement
 
 
 def test_merge_fragments_populates_spdx_document_imports(tmp_path: Path) -> None:
@@ -409,7 +418,10 @@ def test_merge_fragments_raises_on_dangling_reference(tmp_path: Path) -> None:
     exporter = Spdx3JsonExporter()
     exporter.add_document(main_doc)
 
-    with pytest.raises(FragmentMergeError, match="dangling reference"):
+    with pytest.raises(
+        FragmentMergeError,
+        match="2 reference\\(s\\) to elements not in the merged document",
+    ):
         merge_fragments(
             tmp_path, [FragmentConfig(path="dangling-frag.spdx3.json")], exporter
         )

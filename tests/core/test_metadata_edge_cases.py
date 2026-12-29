@@ -19,7 +19,13 @@ from unittest.mock import patch
 
 import pytest
 
+from pitloom.extract._license_root import read_root_licences
+from pitloom.extract._license_text_match import LicenseTextReading
+from pitloom.extract.project import read_project
 from pitloom.extract.project.pyproject import read_pyproject
+from pitloom.messages import code_of
+from tests._licence_route_readers import MIT
+from tests.fixtures.real_world import requests_license_bytes
 
 
 def test_extract_pitloom_creation_tool_missing_name_raises() -> None:
@@ -39,7 +45,11 @@ version = "1.0.0"
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="missing a valid 'name'"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[\[tool.pitloom.creation-tool\]\] entry 0 name: "
+            r"must be a non-empty string, got nothing",
+        ):
             read_pyproject(pyproject_path)
 
 
@@ -59,7 +69,11 @@ name = ""
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="missing a valid 'name'"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[\[tool.pitloom.creation-tool\]\] entry 0 name: "
+            r"must be a non-empty string, got a string ''",
+        ):
             read_pyproject(pyproject_path)
 
 
@@ -81,8 +95,13 @@ email = "nobody@example.com"
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="missing a valid 'name'"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[\[tool.pitloom.creator\]\] entry 0 name: "
+            r"must be a non-empty string, got nothing",
+        ) as exc:
             read_pyproject(pyproject_path)
+        assert str(exc.value).startswith(f"FILE={pyproject_path}: ")
 
 
 def test_extract_pitloom_creator_type_wrong_pytype_raises() -> None:
@@ -103,7 +122,11 @@ type = 123
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="'type' must be a string"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[\[tool.pitloom.creator\]\] entry 0 type: must be a string, "
+            r"got an integer 123",
+        ):
             read_pyproject(pyproject_path)
 
 
@@ -124,7 +147,11 @@ email = 123
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="'email' must be a string"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[\[tool.pitloom.creator\]\] entry 0 email: must be a string, "
+            r"got an integer 123",
+        ):
             read_pyproject(pyproject_path)
 
 
@@ -145,7 +172,11 @@ name = "Alice"
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="must be an array of tables"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[\[tool.pitloom.creator\]\]: must be an array of tables, "
+            r"got a table",
+        ):
             read_pyproject(pyproject_path)
 
 
@@ -165,7 +196,11 @@ creator = ["Alice"]
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="entry must be a table"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[\[tool.pitloom.creator\]\] entry 0: must be a table, "
+            r"got a string 'Alice'",
+        ):
             read_pyproject(pyproject_path)
 
 
@@ -189,8 +224,13 @@ name = "MyWrapper"
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="has moved to"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[tool.pitloom\] creation-tool: moved to "
+            r"\[\[tool.pitloom.creation-tool\]\] name",
+        ) as exc:
             read_pyproject(pyproject_path)
+        assert code_of(exc.value) == "config-moved"
 
 
 def test_extract_pitloom_creation_tool_list_of_strings_raises() -> None:
@@ -209,7 +249,11 @@ creation-tool = ["MyWrapper"]
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
 
-        with pytest.raises(ValueError, match="entry must be a table"):
+        with pytest.raises(
+            ValueError,
+            match=r"\[\[tool.pitloom.creation-tool\]\] entry 0: must be a table, "
+            r"got a string 'MyWrapper'",
+        ):
             read_pyproject(pyproject_path)
 
 
@@ -263,48 +307,43 @@ version = "1.0.0"
     return pyproject_path
 
 
-def test_license_concluded_populated_on_conflict() -> None:
-    """A declared MIT license and an independently-detected Apache-2.0
-    LICENSE file both surface -- declared value untouched, concluded value
-    is the independent detection, disagreement visible to the caller."""
+def test_license_conflict_declares_both_and_concludes_none() -> None:
+    """A declared MIT license and an Apache-2.0 LICENSE file are both
+    declared, the metadata's first, and the disagreement is visible to the
+    caller; readers never set ``license_concluded``."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         pyproject_path = _write_pyproject(tmppath)
-        (tmppath / "LICENSE").write_text("Apache License\nVersion 2.0" + "x" * 200)
+        (tmppath / "LICENSE").write_bytes(requests_license_bytes())
 
-        with patch(
-            "pitloom.extract._license.detect_license_from_text",
-            return_value="Apache-2.0",
-        ):
-            metadata, _ = read_pyproject(pyproject_path)
+        metadata = read_project(pyproject_path.parent)[0]
+        root = read_root_licences(metadata)
 
-        assert metadata.license_name == "MIT"
-        assert metadata.license_concluded == "Apache-2.0"
-        assert metadata.provenance["license"] == (
-            "Source: pyproject.toml | Field: project.license"
-        )
-        concluded_prov = metadata.provenance["license_concluded"]
-        assert "LICENSE" in concluded_prov
-        assert "Method: licenseid_detection" in concluded_prov
-        assert "Tool: licenseid==" in concluded_prov
+    assert (metadata.license_name, metadata.license_concluded) == ("MIT", None)
+    assert metadata.provenance["license"] == (
+        "Source: pyproject.toml | Field: project.license"
+    )
+    assert [x.value for x in root.declared] == ["MIT", "Apache-2.0"]
+    assert root.declared[1].entry.startswith(
+        "Source: LICENSE | Method: licenseid_detection | Tool: licenseid=="
+    )
+    assert root.concluded is None and root.record is not None
 
 
 def test_license_concluded_matches_declared_no_conflict() -> None:
-    """Declared and independently-detected agree -- concluded is still
-    populated (needed to build the second native relationship), just equal."""
+    """Declared and file agree -- one licence is concluded."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         pyproject_path = _write_pyproject(tmppath)
-        (tmppath / "LICENSE").write_text("MIT License\n\nPermission" + "x" * 200)
+        (tmppath / "LICENSE").write_bytes(MIT)
 
-        with patch(
-            "pitloom.extract._license.detect_license_from_text",
-            return_value="MIT",
-        ):
-            metadata, _ = read_pyproject(pyproject_path)
+        root = read_root_licences(read_project(pyproject_path.parent)[0])
 
-        assert metadata.license_name == "MIT"
-        assert metadata.license_concluded == "MIT"
+    assert [x.value for x in root.declared] == ["MIT", "MIT"]
+    assert root.concluded is not None
+    assert root.concluded.value == "MIT"
+    assert "| Rule: statements-agree |" in root.concluded.entry
+    assert root.record is None
 
 
 def test_license_concluded_none_when_no_license_file() -> None:
@@ -314,7 +353,7 @@ def test_license_concluded_none_when_no_license_file() -> None:
         tmppath = Path(tmpdir)
         pyproject_path = _write_pyproject(tmppath)
 
-        metadata, _ = read_pyproject(pyproject_path)
+        metadata = read_project(pyproject_path.parent)[0]
 
         assert metadata.license_name == "MIT"
         assert metadata.license_concluded is None
@@ -324,17 +363,17 @@ def test_license_concluded_none_when_no_license_file() -> None:
 def test_license_concluded_none_when_nothing_declared() -> None:
     """No project.license field at all -- G2's independent-scan gate never
     fires (license_name itself already comes from pure detection in this
-    case, existing pre-G2 behavior, unaffected)."""
+    case, existing pre-G2 behaviour, unaffected)."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         pyproject_path = _write_pyproject(tmppath, license_line="")
         (tmppath / "LICENSE").write_text("MIT License\n\nPermission" + "x" * 200)
 
         with patch(
-            "pitloom.extract._license.detect_license_from_text",
-            return_value="MIT",
+            "pitloom.extract._license.read_license_text",
+            return_value=LicenseTextReading("MIT"),
         ):
-            metadata, _ = read_pyproject(pyproject_path)
+            metadata = read_project(pyproject_path.parent)[0]
 
         assert metadata.license_name == "MIT"
         assert metadata.license_concluded is None

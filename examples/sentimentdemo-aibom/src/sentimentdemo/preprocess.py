@@ -59,7 +59,7 @@ def _read_labelled(path: Path, label: str) -> list[str]:
     return rows
 
 
-@loom.run(FRAGMENT_PATH, pretty=True)
+@loom.run(FRAGMENT_PATH, pretty=True, id_registry=ROOT / "loom-id-registry.json")
 def preprocess() -> tuple[Path, Path]:
     """Tokenise the raw corpus, write the train/test split, and record dataset lineage.
 
@@ -88,7 +88,7 @@ def preprocess() -> tuple[Path, Path]:
     train_path.write_text("\n".join(train_rows) + "\n", encoding="utf-8")
     test_path.write_text("\n".join(test_rows) + "\n", encoding="utf-8")
 
-    # Each output dataset gets a ``hasInput`` relationship to every input
+    # Each output dataset is ``descendantOf`` every input
     # dataset declared above (emitted by loom.Run.finalize).
     loom.add_output_dataset(
         "data/processed/train.txt",

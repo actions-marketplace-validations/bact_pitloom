@@ -6,36 +6,57 @@
 """SPDX 3 file-element assembly for :mod:`pitloom.assemble.spdx3.document`.
 
 See also: :mod:`pitloom.assemble.spdx3.document`, the public entry point
-that re-exports :func:`_add_package_files`.
+that re-exports :func:`_add_package_files`;
+:mod:`pitloom.assemble.spdx3._document_file_hits` (registry hits);
+:mod:`pitloom.assemble.spdx3._file_content_type` (``contentType``);
+:mod:`pitloom.assemble.spdx3._file_header_claims` (the header's claims).
 """
 
 from __future__ import annotations
 
-from functools import lru_cache
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _pkg_version
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
+from pitloom.assemble.spdx3._document_file_hits import FileHits
+from pitloom.assemble.spdx3._file_content_type import (
+    ModelMediaType,
+    file_content_type,
+    model_media_types,
+)
+from pitloom.assemble.spdx3._file_header_claims import LICENSE_TAG, file_header_entries
+from pitloom.assemble.spdx3._license_elements import LicenceDoc
+from pitloom.assemble.spdx3._license_package_claims import with_stated_licences
 from pitloom.assemble.spdx3.deps_license import build_file_declared_license
 from pitloom.assemble.spdx3.provenance import ProvenanceEncoder, emit_provenance
 from pitloom.core.document import DocumentModel
+from pitloom.core.evidence import VERIFIED_USING_FIELD
+from pitloom.core.file_hash import HexDigests
+from pitloom.core.lfs_pointer import pointer_entry
+from pitloom.core.model_media_type import CONTENT_TYPE_KEY
 from pitloom.core.models import build_relationship, generate_spdx_id
+from pitloom.core.path_below import nfc
 from pitloom.core.project import ProjectFile, project_relative_or_fallback
 from pitloom.core.provenance import ProvenanceConfig
-from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id, sha256_hash
-from pitloom.ids import IdRegistry
+from pitloom.export.spdx3_json import (
+    Spdx3JsonExporter,
+    file_hashes,
+    lfs_pointer_hashes,
+    require_spdx_id,
+)
+from pitloom.extract._license import warn_unless_expression
 
 # SPDX 2.x FileType -> SPDX 3 SoftwarePurpose: only the categories with a
 # clean, identity-shaped equivalent. BINARY/AUDIO/IMAGE/TEXT/VIDEO
-# (media-kind categories) and anything unrecognized have no
+# (media-kind categories) and anything unrecognised have no
 # SoftwarePurpose equivalent -- SPDX 3's own spec is explicit that
 # SoftwarePurpose is "intrinsic to how the Element is being used rather
 # than the content of the Element", a genuinely different axis from a
 # file's content/media kind. Never derive a mapping from `contentType`
-# for these -- see working-docs/design/file-headers.md.
+# for these -- see working-docs/implementation/file-headers.md.
 _FILE_TYPE_TO_SOFTWARE_PURPOSE: dict[str, str] = {
     "SOURCE": spdx3.software_SoftwarePurpose.source,
     "ARCHIVE": spdx3.software_SoftwarePurpose.archive,
@@ -46,23 +67,16 @@ _FILE_TYPE_TO_SOFTWARE_PURPOSE: dict[str, str] = {
 }
 
 
-@lru_cache(maxsize=1)
-def _magika_version() -> str:
-    """Best-effort ``magika`` package version for the ``detected``-role
-    provenance ``Tool:`` segment. Falls back to ``"unknown"`` if the
-    version can't be resolved -- shouldn't happen in practice, since
-    ``content_type_method == "magika"`` is only ever set after ``magika``
-    actually ran successfully earlier in this same process.
-
-    Cached for process lifetime -- the installed version can't change
-    mid-process, and this is called once per file whose content type was
-    magika-detected, same rationale as ``_get_magika()`` in
-    :mod:`pitloom.extract._file_headers`.
-    """
-    try:
-        return _pkg_version("magika")
-    except PackageNotFoundError:
-        return "unknown"
+def _verified_using(package_file: ProjectFile) -> list[spdx3.Hash]:
+    """*package_file*'s ``verifiedUsing``: the pointer's ``oid`` when it
+    stands in for the content, else the digests read."""
+    pointer = package_file.stand_in_pointer
+    if pointer is not None:
+        return lfs_pointer_hashes(pointer)
+    # Optional only for get_wheel_files(skip_merkle_root=True)
+    # (_embed_build_sbom.py's project-file metadata); a document's
+    # files are always hashed.
+    return file_hashes(cast(HexDigests, package_file.hex_digests()))
 
 
 # pylint: disable-next=too-many-arguments
@@ -74,62 +88,52 @@ def _emit_file_header_metadata(
     doc_uuid: str,
     exporter: Spdx3JsonExporter,
     *,
-    project_license_id: str | None = None,
     provenance_config: ProvenanceConfig | None,
     encoder: ProvenanceEncoder | None,
+    media_type: ModelMediaType | None = None,
 ) -> None:
     """Wire one file's SPDX-header-derived metadata onto *package_entry*.
 
     Native fields (``software_copyrightText``, ``software_primaryPurpose``,
     ``contentType``, a ``hasDeclaredLicense`` relationship) get their
     actual value set directly; the accompanying provenance Annotation
-    records only *where* each came from -- role ``declared`` for
-    everything read from the file's own header, ``detected`` for
-    ``content_type`` resolved by Pitloom's own magika/extension-guess
-    detection, or ``sbomAuthorSupplied`` when it instead came from a
-    matching ``[[tool.pitloom.content-type.override]]`` entry (the config
-    author's own assertion, not something Pitloom detected) -- see
-    ``working-docs/implementation/annotation-provenance.md``'s role
-    vocabulary. ``file_type``/``file_contributors`` values with no native
+    records only *where* each came from: a claim of
+    :mod:`pitloom.assemble.spdx3._file_header_claims` for everything read
+    from the file's own header; for ``contentType``, as
+    :mod:`pitloom.assemble.spdx3._file_content_type` chose it, given
+    *media_type*, the registered media type of the model *package_file* is
+    the file of. ``file_type``/``file_contributors`` values with no native
     SPDX 3 slot go into ``package_entry.summary`` instead, as one sorted
     ``"Key: value; Key: value"`` string -- never onto
     ``software_primaryPurpose``/``software_additionalPurpose``, which the
     SPDX 3 spec defines as being about usage, not content.
 
-    Nothing is emitted when *package_file* carries no header-derived data
+    Nothing is emitted when *package_file* carries no such data
     at all (every field checked here is falsy) -- a project can have
     thousands of files; only ones that actually said something get an
-    entry, unlike the dependency-completeness ``NOASSERTION`` policy in
+    entry, unlike the ``NOASSERTION`` copyright policy in
     :mod:`pitloom.assemble.spdx3.deps`, which applies to a handful of
     packages, not every source file.
-
-    *project_license_id* is forwarded to
-    :func:`_emit_file_license_relationship` for the
-    ``[project.license-files]`` (PEP 639) case -- see its docstring.
     """
     # physical_path is normally project-root-relative and therefore
     # already stable across runs; the one exception is a build-and-read
     # discovered file (see ProjectFile.physical_path's docstring), whose
     # physical_path is an absolute path into a fresh tempfile.mkdtemp()
     # directory that differs every run -- baking that into a "Source:"
-    # provenance string would break SBOM determinism (CLAUDE.md's "SBOM
+    # provenance string would break SBOM determinism (AGENTS.md's "SBOM
     # output" invariant) even though the file's own content is
     # unchanged. distribution_path is always deterministic, so use it
     # instead whenever physical_path isn't project-relative.
-    file_path = project_relative_or_fallback(
+    label = project_relative_or_fallback(
         package_file.physical_path, package_file.distribution_path
     )
-    field_provenance: dict[str, str] = {}
+    field_provenance = with_stated_licences(
+        file_header_entries(package_file, label), package_file.spdx_license_identifier
+    )
     summary_entries: list[tuple[str, str]] = []
 
     if package_file.copyright_text:
         package_entry.software_copyrightText = package_file.copyright_text
-        field = (
-            "SPDX-FileCopyrightText"
-            if package_file.copyright_source == "spdx_tag"
-            else "bare Copyright line"
-        )
-        field_provenance["copyright_text"] = f"Source: {file_path} | Field: {field}"
 
     if package_file.file_type:
         purpose = _FILE_TYPE_TO_SOFTWARE_PURPOSE.get(package_file.file_type)
@@ -137,30 +141,17 @@ def _emit_file_header_metadata(
             package_entry.software_primaryPurpose = purpose
         else:
             summary_entries.append(("FileType", package_file.file_type))
-        field_provenance["file_type"] = f"Source: {file_path} | Field: SPDX-FileType"
 
-    if package_file.content_type:
-        package_entry.contentType = package_file.content_type
-        if package_file.content_type_method == "config_override":
-            # A [[tool.pitloom.content-type.override]] match -- the
-            # config author asserted this value directly, Pitloom
-            # detected nothing, so role sbomAuthorSupplied rather than the
-            # detected shape below (see working-docs/design/file-headers.md).
-            segment = "Role: sbomAuthorSupplied"
-        elif package_file.content_type_method == "magika":
-            segment = (
-                f"Method: magika_content_detection | Tool: magika=={_magika_version()}"
-            )
-        else:
-            segment = "Method: extension_guess"
-        field_provenance["content_type"] = f"Source: {file_path} | {segment}"
+    content_type = file_content_type(package_file, label, media_type)
+    if content_type is not None:
+        package_entry.contentType, field_provenance[CONTENT_TYPE_KEY] = content_type
+
+    if package_file.stand_in_pointer is not None:
+        field_provenance[VERIFIED_USING_FIELD] = pointer_entry(label)
 
     if package_file.file_contributors:
         summary_entries.extend(
             ("Contributor", name) for name in package_file.file_contributors
-        )
-        field_provenance["file_contributors"] = (
-            f"Source: {file_path} | Field: SPDX-FileContributor"
         )
 
     if summary_entries:
@@ -182,98 +173,117 @@ def _emit_file_header_metadata(
         )
 
     _emit_file_license_relationship(
-        package_entry,
-        package_file,
-        file_path,
-        spdx_ci,
-        doc_name,
-        doc_uuid,
-        exporter,
-        project_license_id=project_license_id,
-        provenance_config=provenance_config,
-        encoder=encoder,
+        package_entry, package_file, (spdx_ci, doc_name, doc_uuid), exporter
     )
 
 
-# pylint: disable-next=too-many-arguments,too-many-positional-arguments
 def _emit_file_license_relationship(
     package_entry: spdx3.software_File,
     package_file: ProjectFile,
-    file_path: str,
-    spdx_ci: spdx3.CreationInfo,
-    doc_name: str,
-    doc_uuid: str,
+    doc: LicenceDoc,
     exporter: Spdx3JsonExporter,
-    *,
-    project_license_id: str | None,
-    provenance_config: ProvenanceConfig | None,
-    encoder: ProvenanceEncoder | None,
 ) -> None:
-    """Build *package_entry*'s ``hasDeclaredLicense`` relationship, if any.
-
-    Two, mutually exclusive sources, in priority order:
-
-    1. The file's own ``SPDX-License-Identifier:`` header tag
-       (``package_file.spdx_license_identifier``).
-    2. A ``[project.license-files]`` (PEP 639) entry
-       (``package_file.is_license_file``) -- unlike case 1, the file
-       carries no license tag of its own, it *is* the license text backing
-       the project's own declared license (*project_license_id*), so that's
-       the value asserted here instead. Only reached when case 1 doesn't
-       apply, to avoid asserting two different declared-license values for
-       the same file.
-    """
-    if package_file.spdx_license_identifier:
-        license_id = package_file.spdx_license_identifier
-        license_provenance = f"Source: {file_path} | Field: SPDX-License-Identifier"
-    elif package_file.is_license_file and project_license_id:
-        license_id = project_license_id
-        license_provenance = "Source: pyproject.toml | Field: project.license-files"
-    else:
+    """Build *package_entry*'s ``hasDeclaredLicense`` relationship from the
+    file's own ``SPDX-License-Identifier:`` header tag, if it has one; its
+    claim is one of the file's
+    (:func:`~pitloom.assemble.spdx3._file_header_claims.file_header_entries`)."""
+    license_id = package_file.spdx_license_identifier
+    if not license_id:
         return
+    warn_unless_expression(license_id, LICENSE_TAG)
+    file_id = require_spdx_id(package_entry)
+    relationship = build_file_declared_license(license_id, file_id, doc, exporter)
+    if relationship:
+        exporter.add_relationship(relationship)
 
-    exporter.add_relationship(
-        build_file_declared_license(
-            license_id,
-            require_spdx_id(package_entry),
-            license_provenance,
-            spdx_ci,
-            doc_name,
-            doc_uuid,
-            exporter,
-            provenance_config=provenance_config,
-            encoder=encoder,
+
+@dataclass(frozen=True)
+class _FileAssemblyContext:
+    """Shared, unchanging context threaded through directory/file
+    assembly for one document build -- bundled so
+    :func:`_ensure_directory_chain` takes it as a single argument instead
+    of five positional ones."""
+
+    main_package: spdx3.software_Package
+    spdx_ci: spdx3.CreationInfo
+    doc_name: str
+    doc_uuid: str
+    exporter: Spdx3JsonExporter
+
+
+def _ensure_directory_chain(
+    parent_paths: list[Path],
+    dir_spdx_ids: dict[str, str],
+    dir_hits: dict[str, str],
+    ctx: _FileAssemblyContext,
+    name_of: Callable[[str], str] = str,
+) -> None:
+    """Ensure a ``software_File``(directory) element and ``contains``
+    relationship exist for every not-yet-seen directory in *parent_paths*
+    (root-to-leaf order), updating *dir_spdx_ids* in place.
+
+    *dir_hits* is the pre-resolved, already-reserved map from
+    :func:`~pitloom.assemble.spdx3._document_file_hits.resolve_file_hits`
+    -- the single source of truth for what was reserved, so a hit here is
+    reused as-is, never looked up again.
+    """
+    for index, directory_path in enumerate(parent_paths):
+        directory_name = directory_path.as_posix()
+        if directory_name in dir_spdx_ids:
+            continue
+
+        directory_file = spdx3.software_File(
+            spdxId=dir_hits.get(directory_name)
+            or generate_spdx_id("File", doc_name=ctx.doc_name, doc_uuid=ctx.doc_uuid),
+            name=name_of(directory_name),
+            creationInfo=ctx.spdx_ci,
         )
-    )
+        directory_file.software_fileKind = spdx3.software_FileKindType.directory
+        ctx.exporter.add_file(directory_file)
+        dir_spdx_ids[directory_name] = require_spdx_id(directory_file)
+
+        parent_id = (
+            ctx.main_package.spdxId
+            if index == 0
+            else dir_spdx_ids[parent_paths[index - 1].as_posix()]
+        )
+        rel = build_relationship(
+            from_id=parent_id,
+            to_ids=[require_spdx_id(directory_file)],
+            rel_type=spdx3.RelationshipType.contains,
+            doc_name=ctx.doc_name,
+            doc_uuid=ctx.doc_uuid,
+            creation_info=ctx.spdx_ci,
+        )
+        if rel:
+            ctx.exporter.add_relationship(rel)
 
 
-# pylint: disable=too-many-locals
-# pylint: disable-next=too-many-arguments
+# pylint: disable-next=too-many-arguments,too-many-locals
 def _add_package_files(
     doc: DocumentModel,
     main_package: spdx3.software_Package,
     spdx_ci: spdx3.CreationInfo,
     doc_uuid: str,
     exporter: Spdx3JsonExporter,
-    registry: IdRegistry | None = None,
+    hits: FileHits,
     *,
     provenance_config: ProvenanceConfig | None = None,
     encoder: ProvenanceEncoder | None = None,
 ) -> dict[str, str]:
     """Add package files and directory containment relationships.
 
-    When *registry* is given, each wheel file's id is looked up by content
-    hash under its physical (project-root-relative) path first, then its
-    distribution (in-package) path (:meth:`~pitloom.ids.IdRegistry.lookup_file`,
-    tried twice -- the two paths differ for any src/-layout project, and
-    auto-harvested entries can only ever carry the distribution path); a
-    match reuses the registered ``spdxId`` instead of minting a fresh one,
-    so this element and the ``software_File`` a ``pitloom.loom`` fragment
-    emits for the same script become literally the same element once merged
-    (see :func:`pitloom.assemble.spdx3.fragments.merge_fragments`). A miss
-    (not registered under either path, or a stale/mismatched hash) falls
-    back to the existing deterministic minting -- unchanged behaviour when
-    no registry applies.
+    *hits* are the pre-resolved registry hits from
+    :func:`~pitloom.assemble.spdx3._document_file_hits.resolve_file_hits`
+    (already reserved by the caller before the first mint); a hit
+    reuses the registered ``spdxId`` instead of minting a fresh one, so
+    this element and the ``software_File`` a ``pitloom.loom`` fragment
+    emits for the same script become literally the same element once
+    merged (see :func:`pitloom.assemble.spdx3.fragments.merge_fragments`).
+    A miss (not in the dict) falls back to the existing deterministic
+    minting -- unchanged behaviour when no registry applies (both empty).
+    Every file's key is then recorded for the id it got
+    (:meth:`~pitloom.assemble.spdx3._document_file_hits.FileHits.record`).
 
     When a ``package_file`` carries SPDX-header-derived data (see
     :class:`pitloom.core.project.ProjectFile`), it's wired onto the
@@ -282,74 +292,28 @@ def _add_package_files(
     are forwarded there.
     """
     metadata = doc.project
+    media_types = model_media_types(doc.ai_models)
+    dir_hits, file_hits = hits.dirs, hits.files
     file_spdx_ids: dict[str, str] = {}
     dir_spdx_ids: dict[str, str] = {}
+    ctx = _FileAssemblyContext(main_package, spdx_ci, metadata.name, doc_uuid, exporter)
 
     for package_file in metadata.files:
         dist_path = Path(package_file.distribution_path)
         parent_paths = [p for p in list(dist_path.parents)[::-1] if p.name]
 
-        for index, directory_path in enumerate(parent_paths):
-            directory_name = directory_path.as_posix()
-            if directory_name in dir_spdx_ids:
-                continue
+        name_of = nfc if package_file.on_disk else str
+        _ensure_directory_chain(parent_paths, dir_spdx_ids, dir_hits, ctx, name_of)
 
-            directory_file = spdx3.software_File(
-                spdxId=generate_spdx_id(
-                    "File", doc_name=metadata.name, doc_uuid=doc_uuid
-                ),
-                name=directory_name,
-                creationInfo=spdx_ci,
-            )
-            directory_file.software_fileKind = spdx3.software_FileKindType.directory
-            exporter.add_file(directory_file)
-            dir_spdx_ids[directory_name] = require_spdx_id(directory_file)
-
-            parent_id = (
-                main_package.spdxId
-                if index == 0
-                else dir_spdx_ids[parent_paths[index - 1].as_posix()]
-            )
-            rel1 = build_relationship(
-                from_id=parent_id,
-                to_ids=[require_spdx_id(directory_file)],
-                rel_type=spdx3.RelationshipType.contains,
-                doc_name=metadata.name,
-                doc_uuid=doc_uuid,
-                creation_info=spdx_ci,
-            )
-            if rel1:
-                exporter.add_relationship(rel1)
-
-        # ProjectFile.digest_sha256 is typed Optional to accommodate
-        # get_wheel_files(skip_merkle_root=True) (see embed.py), but
-        # metadata.files here is always either the wheel's own
-        # post-merge files or a get_wheel_files() call with the default
-        # skip_merkle_root=False -- never the skip-hashing path -- so
-        # the digest is always populated in practice.
-        file_digest = cast(str, package_file.digest_sha256)
-
-        registered_id = None
-        if registry is not None:
-            # physical_path (project-root-relative, e.g. from `loom ids
-            # generate`'s filesystem scan) is tried first; distribution_path
-            # (the built package's internal path -- the only path a
-            # software_File element's `name` field actually carries, so
-            # it's what auto-harvest keys files by, see
-            # `pitloom.ids.IdRegistry.harvest`) is the fallback. The two
-            # differ for any src/-layout project, where auto-harvest's
-            # entries would otherwise never be found again.
-            registered_id = registry.lookup_file(
-                package_file.physical_path, file_digest
-            ) or registry.lookup_file(package_file.distribution_path, file_digest)
+        registered_id = file_hits.get(package_file.distribution_path)
         package_entry = spdx3.software_File(
             spdxId=registered_id
             or generate_spdx_id("File", doc_name=metadata.name, doc_uuid=doc_uuid),
-            name=package_file.distribution_path,
+            name=package_file.element_name,
             creationInfo=spdx_ci,
         )
         package_entry.software_fileKind = spdx3.software_FileKindType.file
-        package_entry.verifiedUsing = [sha256_hash(file_digest)]
+        package_entry.verifiedUsing = _verified_using(package_file)
         exporter.add_file(package_entry)
         _emit_file_header_metadata(
             package_entry,
@@ -358,9 +322,9 @@ def _add_package_files(
             metadata.name,
             doc_uuid,
             exporter,
-            project_license_id=metadata.license_name,
             provenance_config=provenance_config,
             encoder=encoder,
+            media_type=media_types.get(package_file.distribution_path),
         )
         file_spdx_ids[package_file.distribution_path] = require_spdx_id(package_entry)
 
@@ -380,4 +344,5 @@ def _add_package_files(
         if rel2:
             exporter.add_relationship(rel2)
 
+    hits.record(file_spdx_ids)
     return file_spdx_ids

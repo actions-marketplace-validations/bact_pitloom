@@ -1,6 +1,6 @@
 ---
 Created: 2026-04-13
-Last-Modified: 2026-08-29
+Last-Modified: 2026-12-21
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -32,7 +32,7 @@ lifecycles:
   their own SBOM fragment covering training data, hyperparameters, and
   evaluation results.
 - A binary executable or compiled library whose source code is not available
-  to the integrator; only a pre-built artifact and a partner-supplied SBOM.
+  to the integrator; only a pre-built artefact and a partner-supplied SBOM.
 - Datasets that are incrementally curated, filtered, and assembled inside
   interactive notebooks over weeks, with each session adding or refining
   documentation.
@@ -63,7 +63,7 @@ elements may in turn contain or relate to any number of other elements.
 The relevant composition mechanisms in SPDX 3 are:
 
 - **`software_Sbom`** -- a typed collection of SPDX elements describing a
-  specific artifact. Multiple `software_Sbom` objects can exist within
+  specific artefact. Multiple `software_Sbom` objects can exist within
   one `SpdxDocument`.
 - **`SpdxDocument.imports`** -- an `ExternalMap` allowing a document to
   formally declare dependencies on other SPDX documents by their namespace
@@ -83,7 +83,7 @@ CycloneDX addresses composition via:
 
 - **BOM-Link** -- a URI scheme (`urn:cdx:bomSerialNumber/version#componentRef`)
   that allows one BOM to reference a component or the entirety of another BOM
-  document, preserving organizational boundaries without embedding the full
+  document, preserving organisational boundaries without embedding the full
   content.
 - **Assemblies** -- nested `component` entries that describe sub-assemblies,
   mapping directly to the multi-team ownership scenario.
@@ -102,7 +102,7 @@ map directly to Pitloom's fragment use cases:
 | CISA role | Pitloom mapping |
 | :---- | :---- |
 | **Author** | Team that generates the fragment (e.g., model team, dataset team) |
-| **Distributor** | CI/CD pipeline or artifact registry that passes fragments downstream |
+| **Distributor** | CI/CD pipeline or artefact registry that passes fragments downstream |
 | **Consumer** | The final build (Pitloom's `merge_fragments`) that assembles the product SBOM |
 
 NTIA's **Minimum Elements for SBOM** (2021, updated 2025 by CISA) require
@@ -150,10 +150,12 @@ to declare:
 > SHA-256 content equality (`verifiedUsing`), and structural equality
 > modulo id for `Agent`/`Tool` -- never by name alone. Fragment
 > `SpdxDocument`/`software_Sbom` envelopes are dropped, references
-> remapped, duplicate relationships removed, `profileConformance` updated,
+> remapped, a relationship stated twice amended (see
+> [fragment-relationship-amend.md](../../implementation/fragment-relationship-amend.md)),
+> `profileConformance` updated,
 > and a second `software_Sbom` rooted at the merged `ai_AIPackage` added.
-> Cross-fragment id stability comes from the `loom-ids.json` registry
-> (`src/pitloom/ids.py`, `loom ids generate|import`), consulted by
+> Cross-fragment id stability comes from the `loom-id-registry.json` registry
+> (`src/pitloom/id_registry/`, `loom id generate|import`), consulted by
 > `pitloom.loom`, the build hook, and the CLI. `SpdxDocument.imports` is
 > now populated too (`_add_fragment_imports()`, one `ExternalMap` per
 > merged fragment's document id), and the merged graph's referential
@@ -203,7 +205,7 @@ reconstruct it from this file.
 
 ### Merge protocol
 
-Current shipped behavior (steps 1-2), plus still-open, unbuilt items
+Current shipped behaviour (steps 1-2), plus still-open, unbuilt items
 (steps 3-5, marked accordingly):
 
 1. **Pre-merge validation** -- for each configured fragment: check file

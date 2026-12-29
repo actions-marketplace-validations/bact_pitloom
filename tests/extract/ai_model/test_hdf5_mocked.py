@@ -25,8 +25,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from pitloom.core.ai_metadata import AiModelFormat
+from pitloom.core.ai_metadata import AiModelFormat, AiModelMetadata
 from pitloom.extract.ai_model.hdf5 import read_hdf5
+from tests.extract.ai_model.entry_text import stated
 
 # ---------------------------------------------------------------------------
 # HDF5 extractor (mocked) -- generic HDF5 with optional Keras legacy attrs
@@ -78,7 +79,7 @@ def test_read_hdf5_open_failure_logs_and_raises(
             with pytest.raises(ValueError, match="Failed to read HDF5 file"):
                 read_hdf5(model_file)
 
-    # Open failure is now logged at debug level before being re-raised.
+    # Open failure is logged at debug level before being re-raised.
     assert any("model.h5" in r.message for r in caplog.records)
 
 
@@ -119,30 +120,24 @@ def test_read_hdf5_keras_version_in_framework_version(tmp_path: Path) -> None:
         meta = read_hdf5(model_file)
     assert meta.format_info.framework_version == "2.15.0"
     assert meta.version is None
-    assert "framework_version" in meta.provenance
+    assert "framework_version" not in meta.provenance  # no value in the SBOM
 
 
-def test_read_hdf5_format_version_v1(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("keras_version", "generation"),
+    [("1.2.3", "v1"), ("1", "v1"), ("2.15.0", "v2"), ("10.0", "v2")],
+)
+def test_read_hdf5_format_version(
+    tmp_path: Path, keras_version: str, generation: str
+) -> None:
     model_file = tmp_path / "model.h5"
     model_file.write_bytes(b"fake")
-    mock_hf = _make_hdf5_file(keras_version="1.2.3")
+    mock_hf = _make_hdf5_file(keras_version=keras_version)
     mock_h5py = MagicMock()
     mock_h5py.File.return_value = mock_hf
     with patch.dict("sys.modules", {"h5py": mock_h5py}):
         meta = read_hdf5(model_file)
-    assert meta.format_info.format_version == "v1"
-    assert meta.format_info.framework == "keras"
-
-
-def test_read_hdf5_format_version_v2(tmp_path: Path) -> None:
-    model_file = tmp_path / "model.h5"
-    model_file.write_bytes(b"fake")
-    mock_hf = _make_hdf5_file(keras_version="2.15.0")
-    mock_h5py = MagicMock()
-    mock_h5py.File.return_value = mock_hf
-    with patch.dict("sys.modules", {"h5py": mock_h5py}):
-        meta = read_hdf5(model_file)
-    assert meta.format_info.format_version == "v2"
+    assert meta.format_info.format_version == generation
     assert meta.format_info.framework == "keras"
 
 
@@ -249,19 +244,28 @@ def test_read_hdf5_no_keras_attrs(tmp_path: Path) -> None:
     assert meta.hyperparameters == {}
 
 
-def test_read_hdf5_unparseable_keras_version_defaults_to_v2(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "keras_version",
+    # int() would take each after ".2": a sign, a space, a non-ASCII digit, "_".
+    ["unknown", "dev", ".2", "+1.0", " 1.0", "-3.0", "\uff11.0", "1_0.0"],
+    ids=["word", "dev", "no-major", "plus", "space", "minus", "full-width", "under"],
+)
+def test_read_hdf5_unparseable_keras_version_tells_no_format_version(
+    tmp_path: Path, keras_version: str
 ) -> None:
-    # A non-numeric keras_version (e.g. corrupted attribute) can't be split
-    # into a major version int -- ValueError is caught, defaulting to v2.
+    # A keras_version whose major part is not ASCII digits alone tells no
+    # format generation: no format version and no claim; the format stays Keras.
     model_file = tmp_path / "model.h5"
     model_file.write_bytes(b"fake")
-    mock_hf = _make_hdf5_file(keras_version="unknown")
+    mock_hf = _make_hdf5_file(keras_version=keras_version)
     mock_h5py = MagicMock()
     mock_h5py.File.return_value = mock_hf
     with patch.dict("sys.modules", {"h5py": mock_h5py}):
         meta = read_hdf5(model_file)
-    assert meta.format_info.format_version == "v2"
+    assert meta.format_info.format_version is None
+    assert meta.format_info.framework_version == keras_version
+    assert "format_version" not in meta.provenance
+    assert "model_format" in meta.provenance
 
 
 def test_read_hdf5_unparseable_model_config_stores_raw_text(
@@ -281,4 +285,94 @@ def test_read_hdf5_unparseable_model_config_stores_raw_text(
     assert meta.type_of_model is None
     assert meta.name is None
     assert meta.properties.get("model_config_raw") == "not valid json {{{"
-    assert "properties.model_config_raw" in meta.provenance
+    assert meta.provenance["property.model_config_raw"] == stated(
+        "model.h5", "/@model_config"
+    )
+
+
+_LAYERS_NOT_OBJECTS = _json.dumps(
+    {"class_name": "Sequential", "config": {"name": "m", "layers": ["x"]}}
+)
+_VALID = _json.dumps({"class_name": "Sequential", "config": {"name": "m"}})
+# Valid and read, though over the raw cap: nothing is kept raw, so no cut notice.
+_LONG_CLASS = _json.dumps({"class_name": "S" * 600, "config": {"name": "m"}})
+_UNRECOGNISED = _json.dumps({"x": "y" * 600})
+
+
+def _read_with(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, **attrs: str
+) -> tuple[AiModelMetadata, list[str]]:
+    model_file = tmp_path / "model.h5"
+    model_file.write_bytes(b"fake")
+    mock_hf = _make_hdf5_file()
+    mock_hf.attrs.update(attrs)
+    mock_h5py = MagicMock()
+    mock_h5py.File.return_value = mock_hf
+    with (
+        caplog.at_level(logging.WARNING),
+        patch.dict("sys.modules", {"h5py": mock_h5py}),
+    ):
+        meta = read_hdf5(model_file)
+    return meta, [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize(
+    ("config", "problem", "raw_kept", "cut"),
+    [
+        ("{" * 500, "not valid JSON", True, False),
+        ("{" * 501, "not valid JSON", True, True),  # the cut is on the same line
+        ("[1, 2]", "not a JSON object", True, False),
+        (_LAYERS_NOT_OBJECTS, "layers[0] is not an object", False, False),
+        (_UNRECOGNISED, None, True, True),  # valid: the cut notice only
+        (_VALID, None, False, False),
+        (_LONG_CLASS, None, False, False),
+    ],
+    ids=["short", "long", "list", "nested", "unrecognised-long", "valid", "long-valid"],
+)
+def test_read_hdf5_warns_once_for_a_model_config_it_cannot_read_whole(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    config: str,
+    problem: str | None,
+    raw_kept: bool,
+    cut: bool,
+) -> None:
+    """A ``model_config`` that is not JSON is kept raw and logged (not only a cut
+    raw config of over 500 characters)."""
+    meta, messages = _read_with(tmp_path, caplog, model_config=config)
+    assert len(messages) == (problem is not None or cut)
+    assert ("model_config_raw" in meta.properties) is raw_kept
+    if raw_kept:
+        assert meta.properties["model_config_raw"] == config[:500]
+    if problem is not None:
+        assert problem in messages[0]
+        assert ("the first 500 of 501 characters" in messages[0]) is cut
+    elif messages:
+        assert f"{len(config)} characters" in messages[0]
+    if problem == "layers[0] is not an object":
+        assert meta.type_of_model == "Sequential"  # what was read before is kept
+        assert meta.name == "m"
+        assert "layer_count" in meta.properties
+
+
+@pytest.mark.parametrize(
+    ("config", "warned"),
+    [
+        ("not json", True),
+        ("[1]", True),
+        ("5", True),  # a JSON scalar: once a TypeError on ``in``
+        (_json.dumps({"optimizer": {"class_name": "Adam"}, "loss": "mse"}), False),
+    ],
+)
+def test_read_hdf5_warns_once_for_a_training_config_that_is_not_an_object(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, config: str, warned: bool
+) -> None:
+    meta, messages = _read_with(tmp_path, caplog, training_config=config)
+    assert len(messages) == warned
+    assert ("optimizer" in meta.properties) is not warned
+    if warned:
+        assert "training_config is not" in messages[0]
+        assert (
+            "skipped): properties.optimizer, properties.loss, properties.metrics"
+            in messages[0]
+        )

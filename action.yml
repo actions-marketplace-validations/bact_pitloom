@@ -66,6 +66,30 @@ inputs:
       extract-file-header config, which is on by default.
     required: false
     default: ""
+  scan-model-usage:
+    description: >-
+      Record which Python files reference each AI model file
+      ("true"/"false"). Empty (default) defers to the [tool.pitloom]
+      scan-model-usage config in effect, which is off by default.
+    required: false
+    default: ""
+  id-registry:
+    description: >-
+      Loom ID registry file passed as --id-registry. Empty (default) uses
+      the config input file's id-registry, else the project's own
+      [tool.pitloom] id-registry, else none -- never auto-discovered.
+    required: false
+    default: ""
+  update-id-registry:
+    description: >-
+      After generating, harvest newly-minted ids back into the resolved
+      registry and save it ("true"/"false"). Empty (default) defers to
+      the project's [tool.pitloom] update-id-registry config, which is
+      on by default. No effect without a resolved registry, and only
+      consulted by project/wheel/env/generate -- model/enrich/embed-wheel/
+      wheel --embed log a WARNING: if given.
+    required: false
+    default: ""
   content-type:
     description: >-
       Detect each file's content type via magika/an extension guess ("true"/"false").
@@ -74,13 +98,13 @@ inputs:
       given the per-file cost.
     required: false
     default: ""
-  content-type-method:
+  content-type-detector:
     description: >-
       Which detector resolves content-type's values: "auto" (try magika,
       fall back to a filename-extension guess), "magika" (same, but error
       immediately if the magika package isn't installed), or "extension"
       (skip magika entirely, stdlib-only). Empty (default) defers to
-      [tool.pitloom.content-type] method, which is "auto" by default.
+      [tool.pitloom.content-type] detector, which is "auto" by default.
     required: false
     default: ""
   max-source-metadata-bytes:
@@ -89,13 +113,24 @@ inputs:
       to this many UTF-8 bytes; truncates the largest metadata entries
       first when exceeded. Empty (default) defers to
       [tool.pitloom.provenance] max-source-metadata-bytes, which is 0
-      (unbounded) by default.
+      (unbounded) by default. 0 or at least 8; anything else is an error.
+    required: false
+    default: ""
+  max-model-extract-bytes:
+    description: >-
+      With embed-wheel and an empty project-path, read an AI model file
+      inside the wheel only up to this many bytes (four times it for the
+      whole wheel); a larger one is listed without metadata. A positive
+      integer; anything else is an error. Empty (default) defers to
+      [tool.pitloom] max-model-extract-bytes in config, which is 512 MiB by
+      default. No effect outside embed-wheel mode, or with a project-path
+      (the models are then read from the project): Pitloom warns.
     required: false
     default: ""
   config:
     description: >-
       Path to a TOML file whose [tool.pitloom] table replaces the
-      project's own (passed as --config). A relative ids-file in it
+      project's own (passed as --config). A relative id-registry in it
       resolves against the file's directory. Empty (default) uses the
       project's own [tool.pitloom]; a model file reads no config
       otherwise.
@@ -141,14 +176,60 @@ inputs:
       default of 20m. No effect without allow-build.
     required: false
     default: ""
+  trust-model-files:
+    description: >-
+      SECURITY: read AI model files with every format reader, including
+      those that can crash or hang on a hostile file (fastText, GGUF, HDF5,
+      ONNX, PyTorch .pt/.pth) ("true"/"false"). It lifts the gate of the
+      models in the wheel with embed-wheel and an empty project-path, and of
+      a repository's models when project-path or model is a Git URL. Only for
+      files you trust: a hostile model file can crash or hang the step or
+      exhaust memory, and cancelling cannot interrupt it. Without it, such
+      models are listed without their own metadata. No [tool.pitloom]
+      equivalent; the default is "false". Pitloom warns when it has no effect (a local
+      project or model file, or embed-wheel with a project-path).
+    required: false
+    default: "false"
+  allow-signed-wheel:
+    description: >-
+      SECURITY: with embed-wheel, embed into a wheel that carries a RECORD
+      signature (RECORD.jws, RECORD.p7s) ("true"/"false"). The embed
+      rewrites RECORD, so the signature would no longer verify: it is
+      removed, and the wheel must be re-signed afterwards. Without it, a
+      signed wheel is refused and left untouched. No [tool.pitloom]
+      equivalent; the default is "false". No effect outside embed-wheel
+      mode.
+    required: false
+    default: "false"
+  url-credentials:
+    description: >-
+      "refuse" fails the step when a URL value of the SBOM holds a
+      credential (--refuse-url-credentials); "warn" (default) passes no
+      flag: the SBOM is written with a warning, unless the project's
+      [tool.pitloom] url-credentials is "refuse". Recommended in CI: refuse.
+    required: false
+    default: "warn"
+  accept-url-credentials:
+    description: >-
+      Fingerprints (sha256: and 16 to 64 lowercase hex digits), separated
+      by commas or line breaks, of URL values to accept, each passed as
+      --accept-url-credential. An entry of another shape fails the step
+      and is not printed.
+    required: false
+    default: ""
   args:
-    description: "Extra raw flags passed through to the loom command."
+    description: >-
+      Extra raw flags passed through to the loom command, e.g.
+      '--creator-name "CI Bot"'. The step masks (::add-mask::) the
+      credential-shaped parts of a URL in args, project-path, model and
+      accept-url-credentials in its later output only: GitHub prints step
+      inputs before the step runs, so give a credential as a secret.
     required: false
     default: ""
   pitloom-version:
     description: >-
-      Pitloom version or version specifier to install, e.g. "0.19.0" or
-      ">=0.19,<1.0". Empty (default) installs the version of the ref this
+      Pitloom version or version specifier to install, e.g. "0.25.2" or
+      ">=0.23,<1.0". Empty (default) installs the version of the ref this
       action is pinned to; fails if that version is not on PyPI.
     required: false
     default: ""
@@ -210,7 +291,7 @@ runs:
       if: >-
         inputs.install == 'true' &&
         (inputs.python-version != '' || steps.python.outputs.usable == 'false')
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 #v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 #v7.1.0
       with:
         python-version: ${{ inputs.python-version || '3.x' }}
 
@@ -233,18 +314,31 @@ runs:
         PL_PRETTY: ${{ inputs.pretty }}
         PL_ENRICH: ${{ inputs.enrich }}
         PL_EXTRACT_FILE_HEADER: ${{ inputs.extract-file-header }}
+        PL_SCAN_MODEL_USAGE: ${{ inputs.scan-model-usage }}
+        PL_ID_REGISTRY: ${{ inputs.id-registry }}
+        PL_UPDATE_ID_REGISTRY: ${{ inputs.update-id-registry }}
         PL_CONTENT_TYPE: ${{ inputs.content-type }}
-        PL_CONTENT_TYPE_METHOD: ${{ inputs.content-type-method }}
+        PL_CONTENT_TYPE_DETECTOR: ${{ inputs.content-type-detector }}
         PL_MAX_SOURCE_METADATA_BYTES: ${{ inputs.max-source-metadata-bytes }}
+        PL_MAX_MODEL_EXTRACT_BYTES: ${{ inputs.max-model-extract-bytes }}
         PL_CONFIG: ${{ inputs.config }}
         PL_OFFLINE: ${{ inputs.offline }}
         PL_USE_LOCKFILE: ${{ inputs.use-lockfile }}
         PL_ALLOW_BUILD: ${{ inputs.allow-build }}
         PL_NO_BUILD_ISOLATION: ${{ inputs.no-build-isolation }}
         PL_BUILD_TIMEOUT: ${{ inputs.build-timeout }}
+        PL_TRUST_MODEL_FILES: ${{ inputs.trust-model-files }}
+        PL_ALLOW_SIGNED_WHEEL: ${{ inputs.allow-signed-wheel }}
+        PL_URL_CREDENTIALS: ${{ inputs.url-credentials }}
+        PL_ACCEPT_URL_CREDENTIALS: ${{ inputs.accept-url-credentials }}
         PL_ARGS: ${{ inputs.args }}
       run: |
         set -euo pipefail
+
+        # First: a mask hides what is printed after it, not before.
+        . "${GITHUB_ACTION_PATH//\\//}/scripts/action/url-credentials.sh"
+        mask_url_secrets "${PL_PROJECT_PATH}" "${PL_MODEL}" "${PL_ARGS}" \
+          "${PL_ACCEPT_URL_CREDENTIALS}"
 
         # python_bin/python_text: used by the embed-wheel steps below and
         # the PL_ARGS shlex split; only those paths require a python.
@@ -261,7 +355,7 @@ runs:
         elif [ -n "${PL_MODEL}" ]; then
           loom_args+=("model" "${PL_MODEL}")
         else
-          loom_args+=("project" "${PL_PROJECT_PATH}")
+          loom_args+=("project" "${PL_PROJECT_PATH:-.}")
         fi
 
         # "loom embed-wheel" rejects --output when its pattern matches more
@@ -272,7 +366,7 @@ runs:
         if [ "${is_embed}" = true ]; then
           require_python
           wheel_count=$(
-            python_text -c 'import glob, sys; print(len(glob.glob(sys.argv[1])))' \
+            python_code 'import glob, sys; print(len(glob.glob(sys.argv[1])))' \
               "${PL_EMBED_WHEEL}"
           )
           if [ "${wheel_count}" -ne 1 ]; then
@@ -283,9 +377,11 @@ runs:
           fi
         fi
         # An explicit "output" input always wins. Otherwise leave -o off and
-        # let "loom" apply its own default-naming logic (packagename-version,
-        # falling back to packagename, then "sbom" as a last resort -- see
-        # pitloom.cli.options._resolve_output_path and
+        # let "loom" apply its own default-naming logic ([tool.pitloom]
+        # sbom-basename, else packagename-version, falling back to
+        # packagename, then "sbom" as a last resort -- see
+        # pitloom.cli.options_resolve._resolve_output_path,
+        # pitloom.core.file_names.default_sbom_basename and
         # pitloom._embed_wheel._derive_wheel_sbom_filename) rather than
         # forcing a generic "sbom.spdx3.json" here.
         if [ "${skip_output}" = false ] && [ -n "${PL_OUTPUT}" ]; then
@@ -305,16 +401,32 @@ runs:
         elif [ "${PL_EXTRACT_FILE_HEADER}" = "false" ]; then
           loom_args+=("--no-extract-file-header")
         fi
+        if [ "${PL_SCAN_MODEL_USAGE}" = "true" ]; then
+          loom_args+=("--scan-model-usage")
+        elif [ "${PL_SCAN_MODEL_USAGE}" = "false" ]; then
+          loom_args+=("--no-scan-model-usage")
+        fi
+        if [ -n "${PL_ID_REGISTRY}" ]; then
+          loom_args+=("--id-registry" "${PL_ID_REGISTRY}")
+        fi
+        if [ "${PL_UPDATE_ID_REGISTRY}" = "true" ]; then
+          loom_args+=("--update-id-registry")
+        elif [ "${PL_UPDATE_ID_REGISTRY}" = "false" ]; then
+          loom_args+=("--no-update-id-registry")
+        fi
         if [ "${PL_CONTENT_TYPE}" = "true" ]; then
           loom_args+=("--content-type")
         elif [ "${PL_CONTENT_TYPE}" = "false" ]; then
           loom_args+=("--no-content-type")
         fi
-        if [ -n "${PL_CONTENT_TYPE_METHOD}" ]; then
-          loom_args+=("--content-type-method" "${PL_CONTENT_TYPE_METHOD}")
+        if [ -n "${PL_CONTENT_TYPE_DETECTOR}" ]; then
+          loom_args+=("--content-type-detector" "${PL_CONTENT_TYPE_DETECTOR}")
         fi
         if [ -n "${PL_MAX_SOURCE_METADATA_BYTES}" ]; then
           loom_args+=("--max-source-metadata-bytes" "${PL_MAX_SOURCE_METADATA_BYTES}")
+        fi
+        if [ -n "${PL_MAX_MODEL_EXTRACT_BYTES}" ]; then
+          loom_args+=("--max-model-extract-bytes" "${PL_MAX_MODEL_EXTRACT_BYTES}")
         fi
         if [ -n "${PL_CONFIG}" ]; then
           loom_args+=("--config" "${PL_CONFIG}")
@@ -358,7 +470,7 @@ runs:
           # Model mode has no project-dir file discovery, so these three
           # inputs would silently do nothing -- warn once per
           # explicitly-set one instead of dropping it quietly ("no
-          # silent deviations", see CLAUDE.md), matching how Pitloom's
+          # silent deviations", see AGENTS.md), matching how Pitloom's
           # own BuildOptions warns for the same "given but has no
           # effect" case on every other surface. Never passed to
           # "loom model" itself. Duration parsing is still never done in
@@ -373,6 +485,24 @@ runs:
             echo "::warning::build-timeout has no effect in model mode (no project-directory file discovery there)"
           fi
         fi
+        # Passed whenever set: loom itself says, once, where it has no effect
+        # (a local project or model file, embed-wheel with --project-dir).
+        if [ "${PL_TRUST_MODEL_FILES}" = "true" ]; then
+          loom_args+=("--trust-model-files")
+        fi
+        # Rewriting a wheel's RECORD only happens in embed-wheel mode; set
+        # elsewhere the input would silently do nothing, so warn and never
+        # pass it.
+        if [ "${PL_ALLOW_SIGNED_WHEEL}" = "true" ]; then
+          if [ "${is_embed}" = true ]; then
+            loom_args+=("--allow-signed-wheel")
+          else
+            echo "::warning::allow-signed-wheel has no effect without embed-wheel (no wheel is rewritten here)"
+          fi
+        fi
+        if ! add_url_credential_args "${PL_URL_CREDENTIALS}" "${PL_ACCEPT_URL_CREDENTIALS}"; then
+          exit 1
+        fi
         if [ -n "${PL_ARGS//[[:space:]]/}" ]; then
           # Quote-aware split: PL_ARGS is a shell-like list of extra flags
           # (e.g. '--creator-name "CI Bot"'), not a single token. Plain bash
@@ -382,7 +512,7 @@ runs:
           # readarray, which macOS's bash 3.2 lacks.
           require_python
           if ! extra_args_text=$(
-            python_text -c 'import shlex, sys; print("".join(a + "\x1e" for a in shlex.split(sys.argv[1])))' \
+            python_code 'import shlex, sys; print("".join(a + "\x1e" for a in shlex.split(sys.argv[1])))' \
               "${PL_ARGS}"
           ); then
             echo "::error::Cannot parse args; check its quoting"
@@ -453,12 +583,12 @@ runs:
               echo "::notice::${line#INFO: }"
               ;;
             *)
-              # A continuation line of a multi-line LEVEL: message --
-              # the CLI output convention doesn't forbid one, even though
-              # loom doesn't currently emit any. Re-annotate at the same
-              # level rather than silently dropping it from the
-              # PR-facing summary (it's still visible above via "tee"
-              # either way).
+              # An untagged line: the CLI output convention forbids one.
+              # argparse's usage block on a bad argument is untagged, but
+              # it comes before its ERROR: line, so no level is set yet
+              # and it is skipped. Annotate any other at the last level
+              # rather than drop it from the PR-facing summary (the raw
+              # echo above shows it either way).
               if [ -n "${last_annotation_level}" ] && [ -n "${line}" ]; then
                 echo "::${last_annotation_level}::${line}"
               fi
@@ -477,21 +607,22 @@ runs:
             # "loom embed-wheel" doesn't write a standalone copy unless -o is
             # given (only the wheel's embedded copy, named via
             # _derive_wheel_sbom_filename); extract that copy to disk so the
-            # action can still surface a sbom-path and upload it.
+            # action can still surface a sbom-path and upload it (name from
+            # loom's "WHEEL=<wheel> SBOM=<arcname>" stdout line).
             embed_wheel_path=$(
-              python_text -c 'import glob, sys; print(glob.glob(sys.argv[1])[0])' \
+              python_code 'import glob, sys; print(glob.glob(sys.argv[1])[0])' \
                 "${PL_EMBED_WHEEL}"
             )
             arcname=$(
               printf '%s\n' "${loom_stdout}" \
-                | sed -n 's/^pitloom: embedded \(.*\) into .*$/\1/p' | head -n1
+                | sed -n 's/^WHEEL=[^ ]* SBOM=//p' | head -n1
             )
             if [ -z "${arcname}" ]; then
               echo "::error::Cannot find the embedded SBOM name in loom's output"
               exit 1
             fi
             sbom_path=$(basename "${arcname}")
-            "${python_bin}" -c 'import sys, zipfile; wp, an, op = sys.argv[1:4]; zf = zipfile.ZipFile(wp); data = zf.read(an); zf.close(); out = open(op, "wb"); out.write(data); out.close()' \
+            python_code 'import sys, zipfile; wp, an, op = sys.argv[1:4]; zf = zipfile.ZipFile(wp); data = zf.read(an); zf.close(); out = open(op, "wb"); out.write(data); out.close()' \
               "${embed_wheel_path}" "${arcname}" "${sbom_path}"
           else
             # "loom project"/"loom model" print their resolved default path
@@ -506,7 +637,7 @@ runs:
 
     - name: Upload SBOM artifact
       if: inputs.upload-artifact == 'true' && steps.generate.outputs.sbom-path != ''
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a #v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
       with:
         name: ${{ inputs.artifact-name }}
         path: ${{ steps.generate.outputs.sbom-path }}

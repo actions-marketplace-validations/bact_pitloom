@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-17
-Last-Modified: 2026-09-20
+Last-Modified: 2026-12-21
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -11,8 +11,13 @@ SPDX-License-Identifier: CC0-1.0
 See also: [CLAUDE.md](../../CLAUDE.md) ("Recurring bug patterns" section --
 short summary list; this doc holds the full detail),
 [recurring-bug-patterns-platform.md](recurring-bug-patterns-platform.md)
-(the same kind of list for platform, concurrency, test-harness and CI
-traps -- this file keeps the data-and-semantics ones).
+(the same kind of list for platform, concurrency and CI traps),
+[recurring-bug-patterns-test-harness.md](recurring-bug-patterns-test-harness.md)
+(test-harness traps; this file keeps the data-and-semantics ones),
+[recurring-bug-patterns-review-rounds.md](recurring-bug-patterns-review-rounds.md)
+(the patterns found in PR #300 and PR #305's review rounds),
+[recurring-bug-patterns-review-rounds-pr359-378.md](recurring-bug-patterns-review-rounds-pr359-378.md)
+(PR #359 to #378 review rounds).
 
 General-purpose failure modes that have recurred across more than one
 subsystem -- worth checking for by name in any code that resembles the
@@ -37,7 +42,7 @@ shape described, not just the module where each was first found.
     declared" check on presence of the raw source key, never on the
     resolved value's truthiness.** A metadata producer building a
     `provenance` dict for a container field (`keywords`, `urls`,
-    `dependencies`, `authors`, `license_files`, ...) with `if parsed_value:
+    `dependencies`, `authors`, ...) with `if parsed_value:
     provenance["field"] = ...` silently fails to record provenance for an
     explicitly-declared-but-empty value (`dependencies = []`,
     `install_requires =`) -- indistinguishable downstream from the field
@@ -67,6 +72,11 @@ shape described, not just the module where each was first found.
     exact ambiguity a presence check downstream is trying to eliminate --
     propagate "unresolvable" as its own outcome, distinct from both
     "absent" and "empty".
+  - **Whether an empty value is absent depends on the field.** A version
+    or licence stated empty is `absent` (value-strength.md, rule 1);
+    `dependencies = []` or `requires-python = ""` is empty-but-real.
+    `core/value_strength.py` classifies the first kind: `None` is absent
+    only, a source's "none" is `Strength.NONE` (step 8 Q16).
   - **The provenance dict's tri-state signal isn't container-specific --
     it's the same rule for a scalar that can legitimately resolve to
     `None`.** `merge_project_metadata()`'s "was this explicitly declared"
@@ -95,7 +105,7 @@ shape described, not just the module where each was first found.
     near-identical `if field_declared(...): metadata.x = msg.get(...) or
     None` blocks, all three in `_CONFLICT_CHECKED_FIELDS` and needing the
     same collapse (their reconciler compares via `SpecifierSet`/
-    `normalize_license_expression`/`is_same_version`, none of which
+    `classify_license`/`is_same_version`, none of which
     tolerate the raw uncollapsed value consistently). A fix for
     `requires_python`+`license_name` shipped without `version`, and it
     took two independent full-PR review passes (not the pass that made
@@ -103,18 +113,29 @@ shape described, not just the module where each was first found.
     on one field, immediately check every other field in the same
     frozenset/dict/match-arm for the identical pattern in the same
     change, rather than relying on a later review round to notice.
+- **A placeholder value is not a claim: keep it weak in a cascade.**
+  `UNKNOWN`/`NOASSERTION` from a source that has no idea (a legacy
+  `License: UNKNOWN`, a PyPI `license: UNKNOWN` next to a good classifier) must
+  not end a source cascade or be dropped as absent: skip it while a later
+  source may know better, remember the first one, and emit it (with that
+  source's provenance) only if nothing better turns up. A real "none" ends
+  the cascade; absent stays absent (no claim, SPDX 3 "no assumptions"). The
+  held state is per item, never shared across the items of one call. First
+  built without the weak step (commit 6, PR #276), the review caught that
+  an installed `UNKNOWN` blocked the PyPI lookup that used to find the licence.
+  ([license-typing.md](license-typing.md))
 - **Compare domain identifiers the way the ecosystem/spec does, not as
   raw strings.** A raw `==`/dict-key comparison silently fails to match
   values that a spec treats as equivalent (e.g. PEP 503 package-name
-  canonicalization: case-fold, `-`/`_`/`.` treated as interchangeable).
+  canonicalisation: case-fold, `-`/`_`/`.` treated as interchangeable).
   Whenever two identifiers of the same kind are compared or one is used
-  as a dict key, canonicalize both sides first per the format/spec that
+  as a dict key, canonicalise both sides first per the format/spec that
   defines them, rather than assuming byte-for-byte equality is enough.
   - **Version equality is PEP 440, never SemVer, and the two must not be
     conflated in an explanation or a docstring.** Pitloom's own
     `is_same_version()` compares two version strings via
     `packaging.version.Version` equality: `"1.0"` == `"1.0.0"` ==
-    `"1.0.0.0"` (trailing-zero-padded normalization), a fixed, narrow
+    `"1.0.0.0"` (trailing-zero-padded normalisation), a fixed, narrow
     notion of "the same release" -- not "the latest release compatible
     with 1.0" and not a caret/tilde-style range (`^1.0.0` accepting
     `1.0.1`). The two are easy to blur in prose (a reader's SemVer
@@ -167,7 +188,7 @@ shape described, not just the module where each was first found.
   Y" rules in CLAUDE.md -- the same failure mode recurs in any doc
   describing a cascade, fallback, or precedence order: re-read the
   current implementation before repeating or extending a prior
-  description of its behavior, rather than assuming an existing doc
+  description of its behaviour, rather than assuming an existing doc
   still matches it).
 - **Picking one candidate from an unordered collection needs an explicit,
   stable tie-break whenever the result must be deterministic** (see "SBOM
@@ -178,7 +199,7 @@ shape described, not just the module where each was first found.
   key (filename, name, version) before picking one; never rely on
   insertion/iteration order as the tie-break.
 - **Reusing a helper outside the contract it was actually built for
-  silently narrows behavior.** A helper written for one caller's specific
+  silently narrows behaviour.** A helper written for one caller's specific
   shape (`single_exact_pin()`: a lock file's `version` field, which is
   always *exactly one* PEP 440 specifier clause) can look like a
   reasonable fit for a superficially similar but looser case (a general
@@ -194,10 +215,20 @@ shape described, not just the module where each was first found.
   (now correctly deduplicated) and "everything else, passed through
   unfiltered" can silently reintroduce the exact double-emission bug it
   was meant to fix, via the passthrough bucket, the moment the same
-  identity (e.g. a canonicalized package name) can appear in *both*
+  identity (e.g. a canonicalised package name) can appear in *both*
   buckets. After adding conflict-exclusion logic for one shape of
   duplicate, ask whether the same identity could also reach the output
   through an entirely different, unfiltered code path.
+- **An identity key must carry every field that tells two releases apart**
+  (#407, Q-D). The ID registry keyed `software_Package` by its PEP 503 name
+  alone, so `foo` 1.0 and 2.0, a project's two releases, and a dependency
+  before and after an upgrade all shared one id, silently: the lookup hit, and
+  nothing looked wrong. Two versions in one document showed it only as an
+  "ambiguous name". The key became `name@version`, with one function building
+  it for the lookup and the harvest, and a drift test holding the recorded key
+  equal to the element-derived one. When adding an identity key, list what
+  makes two instances different things (version, revision, platform) and put
+  each in the key, or record why not.
 - **A test fixture/mock that models an external system's shape must be
   updated in lockstep with what the production code under test actually
   inspects.** A duck-typed stand-in (e.g. a fake Hatchling `core.config`)
@@ -231,7 +262,8 @@ shape described, not just the module where each was first found.
   these keys present at all") silently misfires the moment one key in
   the set is genuinely boolean-valued instead of presence-implies-true.**
   `Pipfile.lock`'s non-registry-source keys are almost all presence-only
-  (a `"git"`/`"path"`/`"url"` string means "non-registry, full stop"),
+  (a `"git"` (also `hg`/`bzr`/`svn`), `"path"` or `"file"` string means
+  "non-registry, full stop"),
   but `"editable"` is schema-legal as an explicit `false` -- a naive
   presence check would misread `"editable": false` as "editable source,
   exclude" instead of "not editable, no exemption needed here." Before
@@ -267,7 +299,7 @@ shape described, not just the module where each was first found.
   `skip_merkle_root` option (PR #213): the full read was replaced with
   a cheap access probe (`with source.open("rb"): pass`) that still
   triggers the same failure path without paying for the read. When an
-  optimization removes a read/computation, check whether anything
+  optimisation removes a read/computation, check whether anything
   downstream (an outer `except`, a caller's fail-loud contract) was
   implicitly relying on that operation's failure mode, not just its
   return value.
@@ -291,7 +323,7 @@ shape described, not just the module where each was first found.
   for the regression test.
 - **A log message inside a function with multiple exit branches must
   describe what that branch actually did, not the function's typical
-  behavior.** `_discover_with_no_static_module()` (PR #215)
+  behaviour.** `_discover_with_no_static_module()` (PR #215)
   unconditionally logged `"...using Hatchling-based heuristic, file
   list may be inaccurate"` even on the branch that returns `[]` without
   ever invoking Hatchling (no `[project]` table present) -- true only of
@@ -339,3 +371,91 @@ shape described, not just the module where each was first found.
   fragility finding, run the actual import in a fresh interpreter (both
   orders) -- it's faster and more conclusive than manually tracing which
   module's `__init__.py` reaches which line first.
+
+## An unvalidated relationship end, and a ref keyed on its spelling (#471)
+
+- **A schema check may not cover a relationship's end types.** Pitloom pointed
+  `hasDeclaredLicense` at a plain `Element`; its tests and `spdx3-validate`
+  (SHACL 3.0.1) passed. Test the end types from the specification's bindings,
+  and check them at the fragment merge, where graphs of any origin enter.
+- **Keying a merge on an identifier's spelling unifies what only the spelling
+  shares.** Two fragments each mapped `LicenseRef-custom` to a different text
+  and the merge kept one, so a package declared the wrong licence. Unify on a
+  ref only when its spelling proves it was derived from the content (the
+  `LicenseRef-loom-text-<16 hex>` prefix); keep any other ref apart.
+- **A fix added in a review round is itself reviewed in the next.** Round 3
+  found the shared-ref bug in code round 2 had added; review the delta of
+  each round, not only the original diff.
+
+## Arguments, surfaces and docs claims (0.25.0, #556 to #562)
+
+- **`Path("")` is `Path(".")`.** An empty-string path argument read the current
+  directory: 3 of the 5 pre-release blockers (`project_dir=""`,
+  `add_dataset("")`, empty `IdRegistry` paths). Check the raw `str` before
+  converting, with one shared helper at every entry point, before anything is
+  read (#557, #560).
+- **Check every argument's type at the entry, before any side effect.**
+  `embed_wheel_sbom(w, output_path=5)` embedded the SBOM and then raised a bare
+  `TypeError`; `generate_project_sbom(..., output_path=5,
+  update_id_registry=True)` rewrote the registry first. One
+  `require_path_argument()` fixed 14 probes (#557). A new emptiness guard on a
+  value of unchecked type adds its own bare exception (`os.fspath(5)`): type
+  first.
+- **A fallback retry under a guessed identity must not commit side effects
+  before it succeeds.** A one-part Hub retry named the output file and the
+  `INFO:` line after a model it then did not read (#561). Mirror of "a guard
+  before a side-effecting step drops that effect".
+- **A per-call context does not reach import-time text, new threads or inner
+  handlers called directly.** #556's surface ContextVar: module-constant
+  reason strings had to render when said; a `threading.Thread` does not
+  inherit the context (unless `sys.flags.thread_inherit_context`); 15 test
+  files calling CLI handlers directly got library wording. Coded errors
+  render at creation, so they survive the context.
+- **A drift test over one selection mechanism misses lines picked by
+  another.** #559's test scanned `Twins` and `set <field>=` only; credential
+  lines chosen by `current_surface()` branches still advised
+  `credentials=...` on the embed route. Every module branching on the
+  surface must be covered or listed with a reason.
+- **An earlier refusal makes cases of a later message unreachable.** After the
+  no-host Git URL check (#560, #561), `https://u:p@/o/r` is `git-url-invalid`,
+  yet the `credentials-unsafe/git-userinfo` summary still lists "an empty
+  host". Grep the later message's summary, docs and skill quotes.
+- **A docs sentence that puts several functions under one rule was wrong for
+  some, four times in #562** (`IdRegistry` empty paths: `ValueError` for
+  `load`/`new`/`save`, `FileNotFoundError` for `generate([""])`;
+  `read_wheel("")` is `NotAWheelError`; `sbom_kind=` only on
+  `generate_git_sbom`). Run every function x argument the sentence covers.
+
+## Dependency licences, copyright paths and a URL check (#569, #571, #572)
+
+- **A second source adds a relationship, never retypes the first.** In #569's
+  G2 change a dependency's stated licence text was `hasConcludedLicense` when
+  its licence file could not be read and `hasDeclaredLicense` when it could:
+  one metadata value, two types, decided by an unrelated file. A test pinned
+  the declared case and the docs said both. Type a value by its own source;
+  test it with and without the second source.
+- **A get-or-create helper that decides "noted" by provenance equality drops a
+  caller's pre-added note on reuse.** #569's option A tagged a matched
+  licence body with `Normalized-From` before calling
+  `get_or_create_license_element`, which set `noted = provenance !=
+  license_provenance`: equal, so a reused `MIT` element got no note and the
+  stated text was lost. The test built a new element only. Let the helper add
+  or recognise the note; test with the element already present.
+- **Filling a missing value from a second source must check the first does
+  not name several.** python-dateutil states `Dual License` with BSD and
+  Apache classifiers; its `LICENSE` read as `Apache-2.0` alone, narrowing a
+  dual licence to one (#569 review). Skip the second source when the first
+  names more than one.
+- **Resolve a declared path exactly, never by basename.** The copyright reader
+  matched `License-File` values to file basenames: `licenses/hdf5.txt` and
+  pip's vendored `src/pip/_vendor/*/LICENSE` matched nothing, and `LICENSE`
+  matched every `.dist-info` file of that name. Exact PEP 639 paths gave 2 of
+  174 installed packages more notices and none fewer (#572).
+- **A URL path check collapses dot segments as the client will.** A
+  host-only refusal tested the literal path; `https://github.com/./` and
+  `/..` passed and curl, removing dot segments, asked for the host root (#571
+  review). `posixpath.normpath(path or "/")` before the test.
+- **A docs quote of a catalogue line needs its drift-guard marker.** #571's
+  docs quoted the new `git-url-invalid` line; `tests/messages/test_drift_quotes.py`
+  failed until `_MARKERS` named it. Run `tests/messages` whole after a docs
+  edit that quotes a message.

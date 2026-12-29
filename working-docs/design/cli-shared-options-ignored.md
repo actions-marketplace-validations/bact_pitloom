@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-20
-Last-Modified: 2026-09-21
+Last-Modified: 2026-11-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -22,27 +22,16 @@ or superseded, with one exception carried forward:
 
 ## Still open
 
-- **`env`/`wheel`/`model` never scan for AI models.** Only
-  `project`/`generate` on a project directory and `embed-wheel
-  --project-dir` scan (`ai_models=` is `[]` in `generate_wheel_sbom`,
-  `generate_env_sbom` and the standalone-wheel embed), so a built wheel or
-  an installed package that carries a model file gets no `AIPackage`.
-  Undecided whether they should; the provenance settings are already
-  wired for when they do (see `config-sources.md`).
+- **`env` never scans for AI models** (`ai_models=` is `[]` in
+  `generate_env_sbom`), so an installed package that carries a model file
+  gets no `AIPackage`: no file list, no AIPackage path in
+  `build_deployed()`. Built wheels scan since PR D (see
+  [ai-model-scanning-wheels.md](../implementation/ai-model-scanning-wheels.md));
+  `model` targets are the model. The provenance settings are already wired (see
+  `config-sources.md`).
 
 ## Found while doing this, not fixed here
 
-- **Registry id minting does not reserve registry-supplied numbers.** When
-  a registry supplies ids for some elements, the counter that mints the
-  rest restarts at 1 and can hand out a number the registry already used,
-  so two `software_File` elements collide on one spdxId and a second run
-  of the same target is not byte-identical. Reproduced on `main` with a
-  default-named `loom-ids.json` in the current directory and three
-  consecutive `generate_wheel_sbom()` runs: run 1 differs from runs 2-3,
-  and runs 2-3 carry a duplicate `#File-2`. Now also reachable from
-  `wheel`/`env`/`model` via an explicit `--config`'s `ids-file` (see
-  `config-sources.md`'s "Found, not fixed here"). Fixing the minting is a
-  prerequisite for that path being safe.
 - **`read_pitloom_config` gates on `Path.exists()`**
   (`core/_config_parse.py`), which swallows a different errno set on
   Python 3.14 than on 3.10-3.13 (see AGENTS.md). An unreadable *parent*
@@ -52,6 +41,6 @@ or superseded, with one exception carried forward:
   `load_config_file()` (`--config`'s own reader); this one gates the
   target's own `pyproject.toml` read instead and is unchanged. Unverified
   on 3.14 -- only 3.10 was to hand.
-- **`file-map.md`'s per-directory test counts drift over time** --
-  updated in this pass for `cli/`/`core/`/`assemble/`; re-check before
-  trusting them again after a later change.
+- **`file-map-src.md` lists every source file by hand**, so it drifts as modules
+  are added or split; it carries no test counts. Re-check it against
+  `src/pitloom/` before trusting it.

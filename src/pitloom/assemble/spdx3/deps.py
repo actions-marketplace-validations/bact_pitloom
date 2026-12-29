@@ -8,30 +8,49 @@
 See also: :mod:`pitloom.assemble.spdx3.deps_installed` for local metadata parsing,
 :mod:`pitloom.assemble.spdx3.deps_pypi` for the PyPI JSON API fallback,
 :mod:`pitloom.assemble.spdx3.deps_license` for license element construction,
-and :mod:`pitloom.assemble.spdx3.deps_originator` for originator resolution.
+:mod:`pitloom.assemble.spdx3.deps_originator` for originator resolution,
+and :mod:`pitloom.assemble.spdx3.deps_phantom` for bundled phantom dependencies.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from packaging.utils import canonicalize_name
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom.assemble.spdx3.deps_installed import (
-    _DOWNLOAD_LABELS,
-    _HOMEPAGE_LABELS,
-    _VERSION_OPERATORS,
-    _enrich_from_installed,
-    _parse_dep_name,
-    _resolve_dependency_with_conflict,
-    _resolve_version,
-    merge_conflict_candidates,
+from pitloom.assemble.spdx3._dep_claims import (
+    dependency_entries,
+    lock_listing,
+    set_package_version,
 )
-from pitloom.assemble.spdx3.deps_license import _add_license_noassertion, _apply_license
+from pitloom.assemble.spdx3._dep_conflicts import attach_dependency_conflicts
+from pitloom.assemble.spdx3._dep_declared_pin import _VERSION_OPERATORS
+from pitloom.assemble.spdx3._dep_groups import DependencyGroups, group_dependencies
+from pitloom.assemble.spdx3._dep_hashes import (
+    index_hash_entry,
+    locked_hash_entry,
+    trusted_lock_hash,
+    write_hash,
+)
+from pitloom.assemble.spdx3._dep_version_record import version_conflict
+from pitloom.assemble.spdx3._package_ids import DependencyIdHits, dependency_package_id
+from pitloom.assemble.spdx3.deps_installed import (
+    _HOMEPAGE_LABELS,
+    _enrich_from_installed,
+    _resolve_version,
+    list_entry,
+)
+from pitloom.assemble.spdx3.deps_license import (
+    WeakLicense,
+    apply_dependency_license,
+    emit_weak_license,
+)
 from pitloom.assemble.spdx3.deps_originator import (
     _apply_originator,
     _resolve_metadata_url,
+    dependency_author_claim,
 )
 from pitloom.assemble.spdx3.deps_pypi import (
     _extract_pypi_license,
@@ -41,33 +60,41 @@ from pitloom.assemble.spdx3.deps_pypi import (
     _prefetch_pypi_release_infos,
 )
 from pitloom.assemble.spdx3.provenance import (
-    ConflictCandidate,
+    INSTALLED_DEPENDENCY_SOURCE,
     ProvenanceEncoder,
-    build_conflict_annotation,
     emit_provenance,
 )
-from pitloom.core.models import build_pypi_purl, build_relationship, generate_spdx_id
-from pitloom.core.project import PhantomDependency
+from pitloom.core.claim import SourceOutcome
+from pitloom.core.licence_settings import DEFAULT_LICENCE_SETTINGS, LicenceSettings
+from pitloom.core.lock_origin import LOCKED_DEPENDENCIES
+from pitloom.core.locked_hash import LockedHash
+from pitloom.core.models import (
+    build_pypi_purl,
+    build_relationship,
+    generate_spdx_id,
+    is_pypi_name,
+)
 from pitloom.core.provenance import ProvenanceConfig
-from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id, sha256_hash
-from pitloom.extract.lock._common import is_same_version
+from pitloom.core.stand_in_values import UNKNOWN_VERSION
+from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
+from pitloom.extract.copyright_notices import COPYRIGHT_NOASSERTION
+from pitloom.extract.remote.pypi_url import PYPI_JSON_API
+from pitloom.messages.dependencies import say_direct_reference
+
+log = logging.getLogger(__name__)
 
 __all__ = [
-    "_DOWNLOAD_LABELS",
     "_HOMEPAGE_LABELS",
     "_VERSION_OPERATORS",
     "_enrich_from_installed",
     "_enrich_from_pypi",
     "_finish_dependency_enrichment",
-    "_parse_dep_name",
     "_resolve_version",
     "add_dependencies",
-    "add_phantom_dependencies",
 ]
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
-# pylint: disable=too-many-locals
+# pylint: disable-next=too-many-arguments,too-many-locals,too-many-positional-arguments
 def _enrich_from_pypi(
     dep_name: str,
     dep_version: str,
@@ -83,13 +110,22 @@ def _enrich_from_pypi(
     provenance_config: ProvenanceConfig | None = None,
     encoder: ProvenanceEncoder | None = None,
     offline: bool = False,
-    content_type_method: str = "auto",
+    content_type_detector: str = "auto",
+    licence_settings: LicenceSettings = DEFAULT_LICENCE_SETTINGS,
+    weak: WeakLicense | None = None,
+    entries: dict[str, str] | None = None,
 ) -> set[str]:
-    """Best-effort PyPI JSON API fallback for originator, license, and hash."""
+    """Best-effort PyPI JSON API fallback for originator, license, and hash.
+
+    *weak* holds an ``UNKNOWN``/``NOASSERTION`` licence for the caller to emit
+    last (see :class:`~pitloom.assemble.spdx3.deps_license.WeakLicense`;
+    ``None``: it is left out);
+    *entries*, the package's own provenance entries, takes those of its
+    licences and of the hash."""
     if {"originator", "license", "hash"}.issubset(already_filled):
         return set()
 
-    version = dep_version if dep_version != "unknown" else None
+    version = dep_version if dep_version != UNKNOWN_VERSION else None
     release_info = (
         release_info_cache.get((canonicalize_name(dep_name), version))
         if release_info_cache is not None
@@ -113,7 +149,7 @@ def _enrich_from_pypi(
         repo_url = home_page
 
     if "originator" not in already_filled:
-        originators = _extract_pypi_originator(info)
+        originators = _extract_pypi_originator(info, dep_name)
         if _apply_originator(
             originators,
             dep_package,
@@ -124,37 +160,36 @@ def _enrich_from_pypi(
             repo_url=repo_url,
             provenance_config=provenance_config,
             encoder=encoder,
-            provenance_source=f"Source: PyPI JSON API | Package: {dep_name}",
+            author_claim=dependency_author_claim(PYPI_JSON_API, dep_name),
             offline=offline,
-            content_type_method=content_type_method,
+            content_type_detector=content_type_detector,
         ):
             filled.add("originator")
 
     if "license" not in already_filled:
-        license_id = _extract_pypi_license(info)
-        if _apply_license(
-            license_id,
-            f"Source: PyPI JSON API | Package: {dep_name}",
+        if apply_dependency_license(
+            _extract_pypi_license(info, dep_name),
+            (),
             dep_package,
-            creation_info,
-            doc_name,
-            doc_uuid,
+            (creation_info, doc_name, doc_uuid),
             exporter,
-            provenance_config=provenance_config,
-            encoder=encoder,
+            variant=licence_settings.variant,
+            weak=weak,
+            entries=entries,
         ):
             filled.add("license")
 
     if "hash" not in already_filled and version is not None:
-        digest = _extract_release_hash(release_info)
-        if digest:
-            dep_package.verifiedUsing = [sha256_hash(digest)]
+        found = _extract_release_hash(release_info)
+        if found is not None:
+            hash_entry = index_hash_entry(dep_name, found)
+            write_hash(dep_package, found.digest, hash_entry, entries)
             filled.add("hash")
 
     return filled
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+# pylint: disable-next=too-many-arguments,too-many-locals,too-many-positional-arguments
 def _finish_dependency_enrichment(
     dep_name: str,
     dep_version: str,
@@ -169,15 +204,31 @@ def _finish_dependency_enrichment(
     | None = None,
     provenance_config: ProvenanceConfig | None = None,
     encoder: ProvenanceEncoder | None = None,
-    content_type_method: str = "auto",
-    locked_hashes: dict[str, str] | None = None,
+    content_type_detector: str = "auto",
+    licence_settings: LicenceSettings = DEFAULT_LICENCE_SETTINGS,
+    locked_hashes: dict[str, LockedHash] | None = None,
     locked_versions: dict[str, str] | None = None,
-) -> None:
-    """Apply the shared dependency-package completeness policy."""
-    dep_package.software_packageUrl = build_pypi_purl(
-        dep_name, dep_version if dep_version != "unknown" else None
-    )
+    lock_entry: str = "",
+    entries: dict[str, str] | None = None,
+    installed_source: str = INSTALLED_DEPENDENCY_SOURCE,
+    pypi: bool = True,
+) -> tuple[SourceOutcome, ...]:
+    """Apply the shared dependency-package completeness policy; the source
+    outcomes of the package's licence, for its provenance.
 
+    *installed_source* names the installed-metadata record: a project's
+    dependency (default) or a deployed package's own (``loom env``).
+    *pypi* false reads no PyPI record, as *offline* does, for a package
+    PyPI's record of the name may not describe (a direct reference).
+    *entries*, the package's own provenance entries, takes those of the
+    package's licences and of the hash written, if any; *lock_entry* is that
+    of the lock *locked_hashes* are of."""
+    known = dep_version if dep_version != UNKNOWN_VERSION else None
+    purl = build_pypi_purl(dep_name, known)
+    if purl is not None:
+        dep_package.software_packageUrl = purl
+
+    weak, doc = WeakLicense(), (creation_info, doc_name, doc_uuid)
     filled = _enrich_from_installed(
         dep_name,
         dep_package,
@@ -189,34 +240,23 @@ def _finish_dependency_enrichment(
         provenance_config=provenance_config,
         encoder=encoder,
         offline=offline,
-        content_type_method=content_type_method,
+        content_type_detector=content_type_detector,
+        licence_settings=licence_settings,
+        weak=weak,
+        installed_source=installed_source,
+        entries=entries,
     )
 
     if "hash" not in filled and locked_hashes:
-        canon_name = canonicalize_name(dep_name)
-        # locked_versions is None for the lock-resolved-transitive-only
-        # call (dep_version there *is* the lock's own version already, by
-        # construction -- no separate declared pin can conflict with it),
-        # so the hash is trusted unconditionally. For the direct-dependency
-        # call, locked_versions is always a (possibly empty) dict: a
-        # canonical name absent from it means either the dependency isn't
-        # lock-resolved at all, or it was excluded there as a genuine
-        # name/version conflict (see _dedup_and_locked_versions) -- either
-        # way locked_hashes must not be trusted for it. And when it *is*
-        # present, dep_version (the "explicit pin beats lock" resolved
-        # version) must PEP 440-equal it, or the hash would describe a
-        # different artifact than the one this package claims to be.
-        version_ok = locked_versions is None or (
-            (locked_version := locked_versions.get(canon_name)) is not None
-            and is_same_version(dep_version, locked_version)
+        locked = trusted_lock_hash(
+            dep_name, dep_version, locked_hashes, locked_versions
         )
-        if version_ok:
-            digest = locked_hashes.get(canon_name)
-            if digest:
-                dep_package.verifiedUsing = [sha256_hash(digest)]
-                filled.add("hash")
+        if locked is not None:
+            hash_entry = locked_hash_entry(lock_entry, dep_name, locked)
+            write_hash(dep_package, locked.digest, hash_entry, entries)
+            filled.add("hash")
 
-    if not offline:
+    if pypi and not offline and is_pypi_name(dep_name):
         filled |= _enrich_from_pypi(
             dep_name,
             dep_version,
@@ -230,25 +270,33 @@ def _finish_dependency_enrichment(
             provenance_config=provenance_config,
             encoder=encoder,
             offline=offline,
-            content_type_method=content_type_method,
+            content_type_detector=content_type_detector,
+            licence_settings=licence_settings,
+            weak=weak,
+            entries=entries,
         )
 
-    if "copyright" not in filled:
-        dep_package.software_copyrightText = "NOASSERTION"
     if "license" not in filled:
-        _add_license_noassertion(
-            dep_package,
-            creation_info,
-            doc_name,
-            doc_uuid,
-            exporter,
-            provenance_config=provenance_config,
-            encoder=encoder,
-        )
+        emit_weak_license(weak, dep_package, doc, exporter, entries)
+    if "copyright" not in filled:
+        dep_package.software_copyrightText = COPYRIGHT_NOASSERTION
+    return weak.recorded()
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
-# pylint: disable=too-many-locals
+def _memo_of(memo: set[str] | None) -> set[str]:
+    """*memo* as given (shared by the caller), else a new one for this call."""
+    return set() if memo is None else memo
+
+
+def _say_direct_reference(name: str, silent: bool, said: set[str]) -> None:
+    """Say, as an ``INFO:`` line, that the direct reference *name* is not looked
+    up on PyPI, once per package in *said*; nothing when *silent* (the name is
+    on PyPI, or the run is offline)."""
+    if not silent:
+        say_direct_reference(log, name, said=said)
+
+
+# pylint: disable-next=too-many-arguments,too-many-locals,too-many-positional-arguments
 def add_dependencies(
     dependencies: list[str],
     dep_provenance: str,
@@ -261,39 +309,59 @@ def add_dependencies(
     offline: bool = False,
     provenance_config: ProvenanceConfig | None = None,
     encoder: ProvenanceEncoder | None = None,
-    content_type_method: str = "auto",
+    content_type_detector: str = "auto",
+    licence_settings: LicenceSettings = DEFAULT_LICENCE_SETTINGS,
     completeness: str | None = None,
     release_info_cache: dict[tuple[str, str | None], dict[str, Any] | None]
     | None = None,
     locked_versions: dict[str, str] | None = None,
     locked_provenance: str | None = None,
-    locked_hashes: dict[str, str] | None = None,
+    locked_hashes: dict[str, LockedHash] | None = None,
+    resolved_ids: DependencyIdHits | None = None,
+    project_name: str | None = None,
+    groups: DependencyGroups | None = None,
+    direct_references_said: set[str] | None = None,
 ) -> None:
     """Build SPDX ``software_Package`` and ``Relationship`` elements for
     dependencies.
+
+    A package declared as a direct reference (``name @ URL``) is not looked
+    up on PyPI, and an online run says so with one ``INFO:``
+    (:func:`~pitloom.messages.dependencies.say_direct_reference`): once per
+    package in *direct_references_said*, the memo of the document (a call
+    of its own when ``None``); an offline run says nothing.
+
+    *groups*, when given, is *dependencies* already resolved and grouped
+    (:func:`~pitloom.assemble.spdx3._dep_groups.group_dependencies`, with
+    *locked_versions*), those *resolved_ids* were looked up for.
+
+    Each edge's kind comes from
+    :class:`~pitloom.assemble.spdx3._dep_scope.DependencyScopes`, which also
+    drops a string naming *project_name* (default *doc_name*) itself.
 
     Multiple declared dependency strings that resolve to the same
     package -- same PEP 503-canonicalized name (``Django``/``django``) and
     the same PEP 440 version (``"1.0"``/``"1.0.0"``), e.g. the same
     package listed under more than one ``pyproject.toml`` extra, each
     split by a ``python_version`` marker -- collapse into a single
-    ``software_Package`` node, keeping the first-seen literal name for
-    display. Their raw declared strings are preserved together in that
-    node's provenance comment.
+    ``software_Package`` node, named by the first-seen string's name
+    (:func:`~pitloom.assemble.spdx3.document.build` gives every route's
+    strings one spelling first); their declared strings give its edge's
+    kind together. Its provenance is in the claim form
+    (:func:`~pitloom.assemble.spdx3._dep_claims.dependency_entries`); a
+    version no source gave is not written.
+
+    *dep_provenance* is the entry of the list, ``""`` for one with none: a
+    library caller's, claimed as the caller's own.
 
     *completeness*, when given (e.g. ``spdx3.RelationshipCompleteness.complete``
     for a lock-resolved transitive-dependency call), is set on every
-    ``dependsOn`` relationship this call creates. Omitted (the default)
-    leaves the relationship's ``completeness`` unset, unchanged from
-    before this parameter existed.
+    relationship this call creates. Omitted (the default) leaves it unset.
 
     *release_info_cache*, when given, is used as-is instead of prefetching
-    PyPI release info for this call's own *dependencies* -- callers that
-    invoke :func:`add_dependencies` more than once for the same document
-    (e.g. direct dependencies, then lock-resolved transitive-only ones)
-    can prefetch a single combined batch up front and share it across
-    every call, instead of paying for one PyPI network round-trip per
-    call.
+    PyPI release info for this call's own *dependencies*: a document that
+    takes several calls prefetches one batch and shares it.
+    *licence_settings* steers each package's concluded licence.
 
     *locked_versions*, when given, maps PEP 503-canonicalized package names
     to exact version strings resolved from a project lock file. A direct
@@ -301,18 +369,18 @@ def add_dependencies(
     resolves to this locked version rather than falling back to host
     environment introspection.
 
-    *locked_provenance*, when given, is the provenance string recorded as
-    the locked-side G2 candidate's ``source`` when a declared dependency's
-    version genuinely conflicts with its locked-resolved version (see
-    :func:`~pitloom.assemble.spdx3.deps_installed.build_dependency_version_conflict`).
+    *locked_provenance*, when given, is the lock's provenance entry: the
+    source of a version the lock gave, and of the lock's candidate when a
+    declared dependency's version genuinely conflicts with its
+    locked-resolved version (see
+    :mod:`pitloom.assemble.spdx3._dep_version_record`).
     Only meaningful when *locked_versions* is also given -- the
     transitive-only call passes neither. Defaults to
-    :data:`~pitloom.assemble.spdx3.deps_installed._DEFAULT_LOCKED_PROVENANCE`
-    when *locked_versions* resolves a version but no real provenance string
-    was supplied.
+    :func:`~pitloom.assemble.spdx3.deps_installed.caller_list_entry` when
+    *locked_versions* has a version but no provenance was supplied.
 
     *locked_hashes*, when given, maps PEP 503-canonicalized package names
-    to a hex SHA-256 digest parsed from a project lock file
+    to the SHA-256 digest a project lock file gives, and its place there
     (:attr:`~pitloom.core.project.ProjectMetadata.locked_dependency_hashes`).
     Always takes priority over a PyPI JSON API-looked-up hash when both are
     available -- the lock file names the exact resolved artifact, more
@@ -327,70 +395,49 @@ def add_dependencies(
     entirely as a genuine locked-version conflict. The transitive-only call
     passes no *locked_versions*, since its own *dependencies* strings already
     carry the lock's version verbatim.
+
+    *resolved_ids*, when given, holds the registry ids pre-resolved for
+    each package key (see
+    :func:`~pitloom.assemble.spdx3._package_ids.resolve_project_package_ids`);
+    a package with a hit uses it instead of minting an id. Ids are never
+    looked up here: they must be reserved before the first one is minted.
     """
-    resolved = [
-        _resolve_dependency_with_conflict(
-            dep, locked_versions, dep_provenance, locked_provenance
+    if groups is None:
+        groups = group_dependencies(
+            dependencies,
+            doc_name if project_name is None else project_name,
+            locked_versions=locked_versions,
         )
-        for dep in dependencies
-    ]
+    scopes = groups.scopes
+    lock_entry = list_entry(locked_provenance, LOCKED_DEPENDENCIES, locked_versions)
+    dep_provenance = list_entry(dep_provenance, "dependencies", groups.groups)
+    said = _memo_of(direct_references_said)
     if release_info_cache is None and not offline:
-        release_info_cache = _prefetch_pypi_release_infos(
-            (dep_name, dep_version)
-            for _dep, dep_name, dep_version, _note, _conflict in resolved
-        )
+        release_info_cache = _prefetch_pypi_release_infos(groups.release_pairs())
 
-    grouped: dict[
-        tuple[str, str],
-        list[tuple[str, str, str | None, list[ConflictCandidate] | None]],
-    ] = {}
-    for dep, dep_name, dep_version, version_note, conflict_candidates in resolved:
-        canon_name = canonicalize_name(dep_name)
-        matched_key = next(
-            (
-                (k_name, k_ver)
-                for k_name, k_ver in grouped
-                if k_name == canon_name and is_same_version(k_ver, dep_version)
-            ),
-            None,
-        )
-        canon_key = (
-            matched_key if matched_key is not None else (canon_name, dep_version)
-        )
-        grouped.setdefault(canon_key, []).append(
-            (dep, dep_name, version_note, conflict_candidates)
-        )
-
-    for (_canon_name, dep_version), declared in grouped.items():
-        display_dep_name = declared[0][1]
-        declared_constraints = [dep for dep, _raw_name, _note, _conflict in declared]
-        version_note = next(
-            (note for _dep, _raw_name, note, _conflict in declared if note), None
-        )
-        # Merge, not just take the first: >1 raw declared string can collapse
-        # into this group (e.g. two extras with different version ranges
-        # resolving to the same locked version), each with its own
-        # independently-conflicting declared value -- see
-        # multi-source-conflict.md.
-        group_conflict_candidates = merge_conflict_candidates(
-            c for _dep, _raw_name, _note, c in declared
-        )
-        dep_provenance_fields: dict[str, str] = {
-            "dependencies": dep_provenance,
-            "declared_constraint": " | ".join(declared_constraints),
-        }
-        if version_note:
-            dep_provenance_fields["version"] = version_note
+    for group in groups.groups:
+        display_dep_name = group.name
+        dep_version = group.version
+        declared_constraints = [declared.dep for declared in group.declared]
+        dep_provenance_fields = dependency_entries(group, dep_provenance, lock_entry)
 
         dep_package = spdx3.software_Package(
-            spdxId=generate_spdx_id("Package", doc_name=doc_name, doc_uuid=doc_uuid),
+            spdxId=dependency_package_id(
+                resolved_ids,
+                group,
+                lambda: generate_spdx_id(
+                    "Package", doc_name=doc_name, doc_uuid=doc_uuid
+                ),
+                exporter.registry_non_readers,
+            ),
             name=display_dep_name,
             creationInfo=creation_info,
         )
-        dep_package.software_packageVersion = dep_version
+        set_package_version(dep_package, dep_version)
         dep_package.software_primaryPurpose = spdx3.software_SoftwarePurpose.library
 
-        _finish_dependency_enrichment(
+        _say_direct_reference(display_dep_name, group.on_pypi or offline, said)
+        outcomes = _finish_dependency_enrichment(
             display_dep_name,
             dep_version,
             dep_package,
@@ -402,27 +449,26 @@ def add_dependencies(
             release_info_cache=release_info_cache,
             provenance_config=provenance_config,
             encoder=encoder,
-            content_type_method=content_type_method,
+            content_type_detector=content_type_detector,
+            licence_settings=licence_settings,
             locked_hashes=locked_hashes,
             locked_versions=locked_versions,
+            lock_entry=lock_listing(dep_provenance, lock_entry),
+            entries=dep_provenance_fields,
+            pypi=group.on_pypi,
         )
 
         exporter.add_package(dep_package)
-        if group_conflict_candidates is not None:
-            exporter.add_annotation(
-                build_conflict_annotation(
-                    subject_spdx_id=require_spdx_id(dep_package),
-                    field="dependency_version",
-                    candidates=group_conflict_candidates,
-                    creation_info=creation_info,
-                    annotation_spdx_id=generate_spdx_id(
-                        "Annotation", doc_name=doc_name, doc_uuid=doc_uuid
-                    ),
-                )
-            )
+        attach_dependency_conflicts(
+            dep_package,
+            [version_conflict(group, dep_provenance, lock_entry)],
+            (creation_info, doc_name, doc_uuid),
+            exporter,
+        )
         emit_provenance(
             subject=dep_package,
             provenance=dep_provenance_fields,
+            source_outcome=outcomes,
             creation_info=creation_info,
             doc_name=doc_name,
             doc_uuid=doc_uuid,
@@ -431,13 +477,18 @@ def add_dependencies(
             encoder=encoder,
         )
 
+        edge = scopes.edge(declared_constraints)
         rel_kwargs: dict[str, Any] = {}
+        if edge.scope is not None:
+            rel_kwargs["scope"] = edge.scope
+        if edge.comment is not None:
+            rel_kwargs["comment"] = edge.comment
         if completeness is not None:
             rel_kwargs["completeness"] = completeness
         dep_rel = build_relationship(
             from_id=main_package_spdx_id,
             to_ids=[require_spdx_id(dep_package)],
-            rel_type=spdx3.RelationshipType.dependsOn,
+            rel_type=edge.rel_type,
             doc_name=doc_name,
             doc_uuid=doc_uuid,
             creation_info=creation_info,
@@ -445,81 +496,3 @@ def add_dependencies(
         )
         if dep_rel:
             exporter.add_relationship(dep_rel)
-
-
-# pylint: disable=too-many-arguments,too-many-positional-arguments
-def add_phantom_dependencies(
-    phantom_deps: list[PhantomDependency],
-    main_package_spdx_id: str,
-    file_spdx_ids: dict[str, str],
-    creation_info: spdx3.CreationInfo,
-    doc_name: str,
-    doc_uuid: str,
-    exporter: Spdx3JsonExporter,
-    *,
-    provenance_config: ProvenanceConfig | None = None,
-    encoder: ProvenanceEncoder | None = None,
-) -> None:
-    """Build SPDX elements for bundled phantom binary dependencies."""
-    for dep in phantom_deps:
-        dep_package = spdx3.software_Package(
-            spdxId=generate_spdx_id("Package", doc_name=doc_name, doc_uuid=doc_uuid),
-            name=dep.name,
-            creationInfo=creation_info,
-        )
-        if dep.version:
-            dep_package.software_packageVersion = dep.version
-        else:
-            dep_package.software_packageVersion = "unknown"
-
-        dep_package.software_primaryPurpose = spdx3.software_SoftwarePurpose.library
-        dep_package.software_copyrightText = "NOASSERTION"
-        if dep.digest_sha256:
-            dep_package.verifiedUsing = [sha256_hash(dep.digest_sha256)]
-        _add_license_noassertion(
-            dep_package,
-            creation_info,
-            doc_name,
-            doc_uuid,
-            exporter,
-            provenance_config=provenance_config,
-            encoder=encoder,
-        )
-
-        exporter.add_package(dep_package)
-        emit_provenance(
-            subject=dep_package,
-            provenance={
-                "package": "Phantom dependency bundled in distribution artifact"
-            },
-            creation_info=creation_info,
-            doc_name=doc_name,
-            doc_uuid=doc_uuid,
-            exporter=exporter,
-            provenance_config=provenance_config,
-            encoder=encoder,
-        )
-
-        dep_rel = build_relationship(
-            from_id=main_package_spdx_id,
-            to_ids=[require_spdx_id(dep_package)],
-            rel_type=spdx3.RelationshipType.dependsOn,
-            doc_name=doc_name,
-            doc_uuid=doc_uuid,
-            creation_info=creation_info,
-        )
-        if dep_rel:
-            exporter.add_relationship(dep_rel)
-
-        file_spdx_id = file_spdx_ids.get(dep.file_path)
-        if file_spdx_id:
-            file_rel = build_relationship(
-                from_id=require_spdx_id(dep_package),
-                to_ids=[file_spdx_id],
-                rel_type=spdx3.RelationshipType.contains,
-                doc_name=doc_name,
-                doc_uuid=doc_uuid,
-                creation_info=creation_info,
-            )
-            if file_rel:
-                exporter.add_relationship(file_rel)

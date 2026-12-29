@@ -3,15 +3,20 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Command-line interface for Pitloom's SBOM generator."""
+"""The ``loom`` argument parser: the options every SBOM subcommand shares, and
+the subcommand registry."""
 
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
-from typing import Any
+import sys
+from typing import Final, NoReturn
 
 from pitloom.__about__ import __version__
+from pitloom.cli._parser_creation import add_creation_arguments
+from pitloom.cli._parser_credentials import add_credential_arguments
+from pitloom.cli._parser_licences import add_licence_arguments
+from pitloom.cli._path_args import non_empty_path
 from pitloom.cli.commands.embed_wheel import add_parser as add_embed_wheel
 from pitloom.cli.commands.enrich import add_parser as add_enrich
 from pitloom.cli.commands.env import add_parser as add_env
@@ -23,71 +28,63 @@ from pitloom.cli.commands.project import add_parser as add_project
 from pitloom.cli.commands.validate_wheel import add_parser as add_validate_wheel
 from pitloom.cli.commands.verify_wheel import add_parser as add_verify_wheel
 from pitloom.cli.commands.wheel import add_parser as add_wheel
-from pitloom.cli.ids import add_parser as add_ids
-from pitloom.cli.options import add_debug_argument
-from pitloom.cli.options_config import add_config_argument
-from pitloom.core.config import VALID_CONTENT_TYPE_METHODS
-from pitloom.core.creation import (
-    VALID_CREATOR_TYPES,
-    Creator,
+from pitloom.cli.id import add_parser as add_id
+from pitloom.cli.options import (
+    add_debug_argument,
+    byte_budget,
+    positive_byte_ceiling,
+    scan_timeout_seconds,
 )
+from pitloom.cli.options_config import add_config_argument
+from pitloom.core.config import VALID_CONTENT_TYPE_DETECTORS
+from pitloom.logging_config import print_error
+from pitloom.messages import (
+    COMMAND_FRAME,
+    TOP_FRAME,
+)
+from pitloom.messages.options import usage_code
+
+#: The ``dest`` of each level of sub-parsers, outermost first.
+COMMAND_DESTS: Final = ("command", "fragment_command", "id_command")
 
 
-class _CreatorNameAction(argparse.Action):
-    """``--creator-name`` starts a new :class:`Creator`, appended in order."""
-
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: Any,
-        option_string: str | None = None,
-    ) -> None:
-        creators: list[Creator] = getattr(namespace, self.dest) or []
-        creators.append(Creator(name=values))
-        setattr(namespace, self.dest, creators)
+def command_frame(path: str) -> str:
+    """The prefix of an ``ERROR:`` line of the command at *path* (``"id
+    generate"``; ``""`` for none known): ``loom id generate: ``, or ``loom: ``."""
+    if not path:
+        return TOP_FRAME.render({})
+    return COMMAND_FRAME.render({"subcommand": path})
 
 
-class _CreatorTypeAction(argparse.Action):
-    """``--creator-type`` sets the type of the most recently named creator."""
+def command_path(args: argparse.Namespace) -> str:
+    """The command path the parsed *args* name (``"fragment validate"``),
+    read from the sub-parsers' ``dest`` fields (what each sub-parser sets in
+    its defaults differs by Python version); ``""`` when none is named."""
+    parts = (getattr(args, dest, None) for dest in COMMAND_DESTS)
+    return " ".join(part for part in parts if isinstance(part, str))
 
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: Any,
-        option_string: str | None = None,
-    ) -> None:
-        creators: list[Creator] | None = getattr(namespace, self.dest)
-        if creators is None or len(creators) == 0:
-            parser.error(f"{option_string} must come after a --creator-name")
-            return  # type: ignore[unreachable]
-        creators[-1] = Creator(
-            name=creators[-1].name,
-            type=values,
-            email=creators[-1].email,
+
+class _LoomParser(argparse.ArgumentParser):
+    """``argparse`` with its error as one ``ERROR:`` line: the message may
+    quote a command-line value, so it is escaped, and the tag lets the
+    Action and every other reader find the reason. Sub-parsers are of this
+    class too (``add_subparsers`` uses its parent's). The line carries the
+    frame of the command whose parser refused (``loom generate: ``), also
+    before a subcommand is chosen (``loom: ``), and the code of the refusal
+    when its wording is catalogued (``option-invalid``, ``option-missing``;
+    :func:`~pitloom.messages.options.usage_code`)."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        command = self.prog.removeprefix("loom").strip()
+        # A URL typed where no argument takes it is named without its
+        # credentials: print_error masks it.
+        print_error(
+            message,
+            code=usage_code(message),
+            frame=command_frame(command),
         )
-
-
-class _CreatorEmailAction(argparse.Action):
-    """``--creator-email`` sets the email of the most recently named creator."""
-
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: Any,
-        option_string: str | None = None,
-    ) -> None:
-        creators: list[Creator] | None = getattr(namespace, self.dest)
-        if creators is None or len(creators) == 0:
-            parser.error(f"{option_string} must come after a --creator-name")
-            return  # type: ignore[unreachable]
-        creators[-1] = Creator(
-            name=creators[-1].name,
-            type=creators[-1].type,
-            email=values,
-        )
+        self.exit(2)
 
 
 def _build_parent_parser() -> argparse.ArgumentParser:
@@ -96,7 +93,7 @@ def _build_parent_parser() -> argparse.ArgumentParser:
     parent.add_argument(
         "-o",
         "--output",
-        type=Path,
+        type=non_empty_path,
         metavar="FILE",
         help="Write JSON-LD SBOM to FILE.",
     )
@@ -119,7 +116,7 @@ def _build_parent_parser() -> argparse.ArgumentParser:
         help=(
             "Run local README/model-card enrichment for discovered AI "
             "models. Defers to [tool.pitloom] enrich (off by default) "
-            "when omitted."
+            "when omitted; 'loom enrich' runs it unless --no-enrich is given."
         ),
     )
     parent.add_argument(
@@ -135,6 +132,108 @@ def _build_parent_parser() -> argparse.ArgumentParser:
         ),
     )
     parent.add_argument(
+        "--scan-model-usage",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Also record which Python files reference each discovered AI "
+            "model file (hasDataFile). Defers to [tool.pitloom] "
+            "scan-model-usage when omitted. Off by default, since it reads "
+            "every Python file."
+        ),
+    )
+    parent.add_argument(
+        "--trust-model-files",
+        action="store_true",
+        default=None,
+        help=(
+            "SECURITY: read AI model files in a built wheel or in a Git "
+            "URL's repository with every format reader, including those that "
+            "can crash or hang on a hostile file (fastText, GGUF, HDF5, ONNX, "
+            "PyTorch .pt/.pth). Only for files you trust: a hostile model "
+            "file can crash Pitloom, make it hang or use unbounded memory, "
+            "and Ctrl-C cannot interrupt it. Without it, those models are "
+            "listed without their own metadata. "
+            "Deliberately has no [tool.pitloom] equivalent."
+        ),
+    )
+    parent.add_argument(
+        "--provenance-scan",
+        action="store_true",
+        default=None,
+        help=(
+            "SECURITY: run Cisco's Model Provenance Kit (provenancekit, "
+            "installed separately) on each local AI model folder holding "
+            "config.json: one 'scan', and one 'compare' with a declared base "
+            "model's Hugging Face id, run from the local Hugging Face cache "
+            "only (with --offline too; never with a refused HF_ENDPOINT), and "
+            "record the models its weights match as claims. The kit loads "
+            "the model's weights and a scan may contact the Hugging Face "
+            "Hub. Only for models "
+            "you trust. Each run is bounded (--provenance-scan-timeout), in "
+            "a private temporary directory, with a minimal environment; "
+            "never --trust-remote-code. A kit that is not on PATH, is "
+            "refused or cannot be started stops the command (exit 1); a run "
+            "that fails is a WARNING:. Needs no --enrich. Deliberately has no "
+            "[tool.pitloom] equivalent."
+        ),
+    )
+    parent.add_argument(
+        "--provenance-kit-command",
+        type=non_empty_path,
+        default=None,
+        metavar="FILE",
+        help=(
+            "With --provenance-scan, the Model Provenance Kit executable to "
+            "run (an existing, executable file, run without a shell) instead "
+            "of provenancekit on PATH: a path with a directory (./kit for a "
+            "file of the current directory), or a bare name looked up on "
+            "PATH; one that is not is an error. No effect without "
+            "--provenance-scan."
+        ),
+    )
+    parent.add_argument(
+        "--provenance-scan-timeout",
+        type=scan_timeout_seconds,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "With --provenance-scan, stop one run of the kit after this many "
+            "seconds (1 to 604800; default 600) and record it as a source "
+            "that failed, with a WARNING: (the command goes on). No effect "
+            "without --provenance-scan."
+        ),
+    )
+    add_licence_arguments(parent)
+    add_credential_arguments(parent)
+    parent.add_argument(
+        "--max-model-extract-bytes",
+        type=positive_byte_ceiling,
+        default=None,
+        metavar="BYTES",
+        help=(
+            "Read an AI model file inside a wheel only up to this many bytes "
+            "(four times it per wheel); a larger one is listed without "
+            "metadata. A positive integer: 0 and negative values are errors. "
+            "Wheel targets only. Defers to [tool.pitloom] "
+            "max-model-extract-bytes (512 MiB by default) when omitted."
+        ),
+    )
+    parent.add_argument(
+        "--max-download-bytes",
+        type=positive_byte_ceiling,
+        default=None,
+        metavar="BYTES",
+        help=(
+            "Download at most this many bytes of a file a PyPI URL names, "
+            "of a Git URL's checkout, or of each metadata file of a Hugging "
+            "Face model; a larger one is refused. A positive integer: 0 and "
+            "negative values are errors. PyPI URL, Git URL and Hugging Face "
+            "targets only. Defers to [tool.pitloom] max-download-bytes "
+            "(512 MiB by default) when omitted."
+        ),
+    )
+    parent.add_argument(
         "--content-type",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -146,29 +245,30 @@ def _build_parent_parser() -> argparse.ArgumentParser:
         ),
     )
     parent.add_argument(
-        "--content-type-method",
-        choices=VALID_CONTENT_TYPE_METHODS,
+        "--content-type-detector",
+        dest="content_type_detector",
+        choices=sorted(VALID_CONTENT_TYPE_DETECTORS),
         default=None,
         help=(
             "Which detector resolves --content-type's contentType values: "
             "'auto' (try magika, fall back to a filename-extension guess), "
             "'magika' (same, but error immediately if the magika package "
             "isn't installed), or 'extension' (skip magika entirely, "
-            "stdlib-only). Defers to [tool.pitloom.content-type] method "
+            "stdlib-only). Defers to [tool.pitloom.content-type] detector "
             "('auto' by default) when omitted."
         ),
     )
     parent.add_argument(
         "--max-source-metadata-bytes",
-        type=int,
+        type=byte_budget,
         default=None,
         metavar="BYTES",
         help=(
             "Cap the artifact-metadata preservation Annotation's serialized "
             "size to this many UTF-8 bytes; truncates the largest metadata "
-            "entries first when exceeded. 0 (or any value too small to "
-            "hold data) disables the cap. Defers to "
-            "[tool.pitloom.provenance] max-source-metadata-bytes (0, "
+            "entries first when exceeded. 0 disables the cap; 1 to 7 "
+            "(too small to hold data) and negative values are errors. "
+            "Defers to [tool.pitloom.provenance] max-source-metadata-bytes (0, "
             "unbounded, by default) when omitted."
         ),
     )
@@ -180,20 +280,23 @@ def _build_parent_parser() -> argparse.ArgumentParser:
         help="Print verbose execution and option details.",
     )
     parent.add_argument(
-        "--registry",
-        type=Path,
+        "--id-registry",
+        type=non_empty_path,
         default=None,
         metavar="FILE",
-        help="Loom ID registry JSON file path.",
+        help=(
+            "Loom ID registry JSON file path. Used only when given here or "
+            "via [tool.pitloom] id-registry -- never searched for."
+        ),
     )
     parent.add_argument(
-        "--update-registry",
+        "--update-id-registry",
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
             "After generating, harvest newly-minted ids back into the "
             "resolved Loom ID registry and save it. Defers to "
-            "[tool.pitloom] update-registry (on by default) when omitted; "
+            "[tool.pitloom] update-id-registry (on by default) when omitted; "
             "no effect when no registry is resolved. Only consulted by "
             "'project'/'wheel'/'env'/'generate' -- 'model'/'enrich'/"
             "'embed-wheel'/'wheel --embed' never update the registry and "
@@ -201,57 +304,7 @@ def _build_parent_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    creator_group = parent.add_argument_group("Creator metadata")
-    creator_group.add_argument(
-        "--creator-name",
-        action=_CreatorNameAction,
-        dest="creators",
-        default=None,
-        metavar="NAME",
-        help="Name of creator.",
-    )
-    creator_group.add_argument(
-        "--creator-type",
-        action=_CreatorTypeAction,
-        dest="creators",
-        default=None,
-        choices=VALID_CREATOR_TYPES,
-        metavar="TYPE",
-        help=f"Type of creator ({', '.join(VALID_CREATOR_TYPES)}).",
-    )
-    creator_group.add_argument(
-        "--creator-email",
-        action=_CreatorEmailAction,
-        dest="creators",
-        default=None,
-        metavar="EMAIL",
-        help="Email of creator.",
-    )
-    creator_group.add_argument(
-        "--creation-tool",
-        action="append",
-        dest="creation_tools",
-        default=None,
-        metavar="NAME",
-        help="Tool name used to create SBOM.",
-    )
-    creator_group.add_argument(
-        "--no-creation-tool",
-        action="store_true",
-        help="Omit createdUsing tool list.",
-    )
-    creator_group.add_argument(
-        "--creation-datetime",
-        default=None,
-        metavar="ISO8601",
-        help="Creation timestamp in UTC ISO 8601 format.",
-    )
-    creator_group.add_argument(
-        "--creation-comment",
-        default=None,
-        metavar="TEXT",
-        help="Comment string for CreationInfo.",
-    )
+    add_creation_arguments(parent)
     return parent
 
 
@@ -259,7 +312,7 @@ def _build_parser() -> argparse.ArgumentParser:
     """Build the main CLI ArgumentParser."""
     parent_parser = _build_parent_parser()
 
-    parser = argparse.ArgumentParser(
+    parser = _LoomParser(
         prog="loom",
         description="Pitloom - Generate SPDX 3 SBOMs for Python projects and AI models",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -285,6 +338,6 @@ def _build_parser() -> argparse.ArgumentParser:
     add_env(subparsers, parent_parser)
     add_merge(subparsers, parent_parser)
     add_fragment(subparsers, parent_parser)
-    add_ids(subparsers, parent_parser)
+    add_id(subparsers, parent_parser)
 
     return parser

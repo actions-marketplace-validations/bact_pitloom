@@ -5,9 +5,9 @@
 """Run the manual CLI integration checks unattended.
 
 Real ``loom`` processes, fixture projects in a fresh temp dir (never the
-repo tree), stdlib only, Linux/macOS/Windows. Three kinds of check:
+repo tree), stdlib only, Linux/macOS/Windows. Four kinds of check:
 
-- ``1``-``11``, ``B1``-``B7``: the numbered checks of
+- ``1``-``22``, ``B1``-``B7``: the numbered checks of
   ``working-docs/implementation/manual-cli-checks.md`` (check 6, skills
   drift, needs judgement and stays manual);
 - ``M/<command>/<group>/<variant>``: the CLI matrix -- every subcommand
@@ -15,7 +15,10 @@ repo tree), stdlib only, Linux/macOS/Windows. Three kinds of check:
   ``_matrix_plan.py``; ``M/completeness`` fails on any subcommand or
   option the plan does not classify;
 - ``S1``-``S8``: commands run in order, where one's side effect is the
-  next one's input.
+  next one's input;
+- ``O1``-``O6``: the ID registry's order matrix -- operations in many
+  orders on several fixtures, each sequence a replayable shell script
+  (``_checks_order.py``, ``_checks_order_spelling.py``).
 
 Usage::
 
@@ -55,11 +58,23 @@ from pathlib import Path
 import _checks_build  # noqa: F401  # pylint: disable=unused-import
 import _checks_config  # noqa: F401  # pylint: disable=unused-import
 import _checks_core  # noqa: F401  # pylint: disable=unused-import
+import _checks_fragments  # noqa: F401  # pylint: disable=unused-import
+import _checks_lfs  # noqa: F401  # pylint: disable=unused-import
+import _checks_loom  # noqa: F401  # pylint: disable=unused-import
+import _checks_model  # noqa: F401  # pylint: disable=unused-import
+import _checks_order  # noqa: F401  # pylint: disable=unused-import
+import _checks_order_spelling  # noqa: F401  # pylint: disable=unused-import
+import _checks_registry_versions  # noqa: F401  # pylint: disable=unused-import
+import _checks_setuptools  # noqa: F401  # pylint: disable=unused-import
+import _checks_unreadable  # noqa: F401  # pylint: disable=unused-import
+import _checks_wheel  # noqa: F401  # pylint: disable=unused-import
 import _fixtures
 import _matrix
 import _sequences  # noqa: F401  # pylint: disable=unused-import
-from _harness import CHECKS, Check, CheckSkipped, Context
+from _harness import CHECKS, Check, CheckSkipped, Context, child_env
 from _known import known_issue
+
+import pitloom
 
 _PRINT_LOCK = threading.Lock()
 
@@ -117,6 +132,13 @@ def _selected(patterns: list[str]) -> list[Check]:
 
 
 def _pitloom_location() -> str:
+    """The ``pitloom`` a check's ``loom`` imports: probed, as every check
+    runs, with :func:`child_env` and a working directory other than ours.
+
+    Exits unless it is the one this runner imported: the matrix plan
+    derives expectations (e.g. which options warn) from our own copy, so
+    checks against another copy would fail or pass for the wrong reason.
+    """
     proc = subprocess.run(  # nosec B603
         [
             sys.executable,
@@ -126,10 +148,20 @@ def _pitloom_location() -> str:
         capture_output=True,
         text=True,
         check=False,
+        env=child_env(),
+        cwd=tempfile.gettempdir(),
     )
     if proc.returncode != 0:
         raise SystemExit(f"pitloom is not importable by {sys.executable}")
-    return proc.stdout.strip()
+    location = proc.stdout.strip()
+    theirs = Path(location.split(" ", 1)[-1]).resolve()
+    ours = Path(pitloom.__file__).resolve()
+    if theirs != ours:
+        raise SystemExit(
+            f"checks would run pitloom from {theirs}, not this runner's {ours}"
+            " -- check PYTHONPATH"
+        )
+    return location
 
 
 def _run_one(item: Check, root: Path, args: argparse.Namespace) -> tuple[str, str]:

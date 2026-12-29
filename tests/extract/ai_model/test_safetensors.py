@@ -12,13 +12,20 @@
 from __future__ import annotations
 
 import logging
+import struct
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from pitloom.core.ai_metadata import AiModelFormat, AiModelMetadata
-from pitloom.extract.ai_model.safetensors import read_safetensors
+from pitloom.extract.ai_model.limits import ModelLimitExceeded
+from pitloom.extract.ai_model.reader import read_ai_model
+from pitloom.extract.ai_model.safetensors import (
+    MAX_SAFETENSORS_HEADER_BYTES,
+    SAFETENSORS_FORMAT_MAX_HEADER_BYTES,
+    read_safetensors,
+)
 
 # ---------------------------------------------------------------------------
 # Safetensors extractor (mocked)
@@ -54,6 +61,7 @@ def test_safetensors_basic_extraction(tmp_path: Path) -> None:
     mock_file_ctx.__exit__ = MagicMock(return_value=False)
     mock_file_ctx.metadata.return_value = raw_metadata
     mock_file_ctx.keys.return_value = tensor_keys
+    mock_file_ctx.get_slice.return_value.get_shape.return_value = [1]
 
     mock_safetensors = MagicMock()
     mock_safetensors.safe_open.return_value = mock_file_ctx
@@ -69,10 +77,11 @@ def test_safetensors_basic_extraction(tmp_path: Path) -> None:
     assert meta.quantization == "fp16"
     assert "quantization" in meta.provenance
     assert meta.properties["custom_key"] == "custom_value"
-    assert len(meta.inputs) == 2
-    assert meta.inputs[0]["name"] == "model.embed_tokens.weight"
+    # Tensor keys are weights, not model inputs.
+    assert (meta.inputs, meta.outputs) == ([], [])
     assert "name" in meta.provenance
-    assert "inputs" in meta.provenance
+    assert "input" not in meta.provenance
+    assert meta.parameter_count == len(tensor_keys)  # one element per mocked key
 
 
 def test_safetensors_empty_metadata(tmp_path: Path) -> None:
@@ -84,6 +93,7 @@ def test_safetensors_empty_metadata(tmp_path: Path) -> None:
     mock_file_ctx.__exit__ = MagicMock(return_value=False)
     mock_file_ctx.metadata.return_value = {}
     mock_file_ctx.keys.return_value = []
+    mock_file_ctx.get_slice.return_value.get_shape.return_value = [1]
 
     mock_safetensors = MagicMock()
     mock_safetensors.safe_open.return_value = mock_file_ctx
@@ -115,6 +125,7 @@ def test_safetensors_fallback_keys(tmp_path: Path) -> None:
     mock_file_ctx.__exit__ = MagicMock(return_value=False)
     mock_file_ctx.metadata.return_value = raw_metadata
     mock_file_ctx.keys.return_value = []
+    mock_file_ctx.get_slice.return_value.get_shape.return_value = [1]
 
     mock_safetensors = MagicMock()
     mock_safetensors.safe_open.return_value = mock_file_ctx
@@ -144,7 +155,7 @@ def test_safetensors_read_failure(
             with pytest.raises(ValueError, match="Failed to read Safetensors"):
                 read_safetensors(model_file)
 
-    # Read failure is now logged at debug level before being re-raised.
+    # Read failure is logged at debug level before being re-raised.
     assert any("model.safetensors" in r.message for r in caplog.records)
 
 
@@ -184,22 +195,9 @@ def test_marian_format_property(marian_metadata: AiModelMetadata) -> None:
     assert marian_metadata.properties.get("format") == "pt"
 
 
-def test_marian_tensor_count(marian_metadata: AiModelMetadata) -> None:
-    # MarianMT encoder-decoder: embedding, 2 encoder + 2 decoder layers, bias
-    assert len(marian_metadata.inputs) == 86
-
-
-def test_marian_tensor_names(marian_metadata: AiModelMetadata) -> None:
-    names = {t["name"] for t in marian_metadata.inputs}
-    # MarianMT has both encoder and decoder sub-modules plus shared embedding
-    assert any(n.startswith("model.encoder.") for n in names)
-    assert any(n.startswith("model.decoder.") for n in names)
-    assert "model.shared.weight" in names
-
-
 def test_marian_provenance(marian_metadata: AiModelMetadata) -> None:
-    assert "inputs" in marian_metadata.provenance
-    assert any(k.startswith("properties.") for k in marian_metadata.provenance)
+    assert "input" not in marian_metadata.provenance
+    assert any(k.startswith("property.") for k in marian_metadata.provenance)
 
 
 # ---------------------------------------------------------------------------
@@ -238,22 +236,9 @@ def test_phi_format_property(phi_metadata: AiModelMetadata) -> None:
     assert phi_metadata.properties.get("format") == "pt"
 
 
-def test_phi_tensor_count(phi_metadata: AiModelMetadata) -> None:
-    # 2-layer Phi model: embeddings + 2 x attention blocks + head
-    assert len(phi_metadata.inputs) == 33
-
-
-def test_phi_tensor_names(phi_metadata: AiModelMetadata) -> None:
-    names = {t["name"] for t in phi_metadata.inputs}
-    # Phi uses standard transformer naming: embed_tokens, layers, lm_head
-    assert "model.embed_tokens.weight" in names
-    assert "lm_head.weight" in names
-    assert any(n.startswith("model.layers.") for n in names)
-
-
 def test_phi_provenance(phi_metadata: AiModelMetadata) -> None:
-    assert "inputs" in phi_metadata.provenance
-    assert any(k.startswith("properties.") for k in phi_metadata.provenance)
+    assert "input" not in phi_metadata.provenance
+    assert any(k.startswith("property.") for k in phi_metadata.provenance)
 
 
 # ---------------------------------------------------------------------------
@@ -293,21 +278,9 @@ def test_speech2text_format_property(speech2text_metadata: AiModelMetadata) -> N
     assert speech2text_metadata.properties.get("format") == "pt"
 
 
-def test_speech2text_tensor_count(speech2text_metadata: AiModelMetadata) -> None:
-    # Speech2Text encoder-decoder: conv layers + 2 encoder + 2 decoder layers
-    assert len(speech2text_metadata.inputs) == 93
-
-
-def test_speech2text_tensor_names(speech2text_metadata: AiModelMetadata) -> None:
-    names = {t["name"] for t in speech2text_metadata.inputs}
-    # Speech2Text has both encoder (with conv) and decoder sub-modules
-    assert any(n.startswith("model.encoder.") for n in names)
-    assert any(n.startswith("model.decoder.") for n in names)
-
-
 def test_speech2text_provenance(speech2text_metadata: AiModelMetadata) -> None:
-    assert "inputs" in speech2text_metadata.provenance
-    assert any(k.startswith("properties.") for k in speech2text_metadata.provenance)
+    assert "input" not in speech2text_metadata.provenance
+    assert any(k.startswith("property.") for k in speech2text_metadata.provenance)
 
 
 # ---------------------------------------------------------------------------
@@ -345,22 +318,9 @@ def test_vits_format_property(vits_metadata: AiModelMetadata) -> None:
     assert vits_metadata.properties.get("format") == "pt"
 
 
-def test_vits_tensor_count(vits_metadata: AiModelMetadata) -> None:
-    # VITS has many sub-networks (text encoder, decoder, flow, posterior encoder)
-    assert len(vits_metadata.inputs) == 438
-
-
-def test_vits_tensor_names(vits_metadata: AiModelMetadata) -> None:
-    names = {t["name"] for t in vits_metadata.inputs}
-    # Key sub-modules of a VITS TTS model
-    assert any(n.startswith("decoder.") for n in names)
-    assert any(n.startswith("text_encoder.") for n in names)
-    assert "text_encoder.project.weight" in names
-
-
 def test_vits_provenance(vits_metadata: AiModelMetadata) -> None:
-    assert "inputs" in vits_metadata.provenance
-    assert any(k.startswith("properties.") for k in vits_metadata.provenance)
+    assert "input" not in vits_metadata.provenance
+    assert any(k.startswith("property.") for k in vits_metadata.provenance)
 
 
 # ---------------------------------------------------------------------------
@@ -396,17 +356,66 @@ def test_whisper_st_format_property(whisper_st_metadata: AiModelMetadata) -> Non
     assert whisper_st_metadata.properties.get("format") == "pt"
 
 
-def test_whisper_st_tensor_count(whisper_st_metadata: AiModelMetadata) -> None:
-    assert len(whisper_st_metadata.inputs) == 50
-
-
-def test_whisper_st_tensor_names(whisper_st_metadata: AiModelMetadata) -> None:
-    names = {t["name"] for t in whisper_st_metadata.inputs}
-    # Whisper has both encoder and decoder sub-modules
-    assert any(n.startswith("model.encoder.") for n in names)
-    assert any(n.startswith("model.decoder.") for n in names)
-
-
 def test_whisper_st_provenance(whisper_st_metadata: AiModelMetadata) -> None:
-    assert "inputs" in whisper_st_metadata.provenance
-    assert any(k.startswith("properties.") for k in whisper_st_metadata.provenance)
+    assert "input" not in whisper_st_metadata.provenance
+    assert any(k.startswith("property.") for k in whisper_st_metadata.provenance)
+
+
+# ---------------------------------------------------------------------------
+# The header length is bounded before safetensors reads the header
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pad", [0, 1])
+def test_a_header_over_the_cap_is_refused_before_safe_open(
+    tmp_path: Path, pad: int
+) -> None:
+    """*pad* 1: a real file whose header is one byte over the cap; 0: a file
+    that only declares it."""
+    pytest.importorskip("safetensors")
+    length = MAX_SAFETENSORS_HEADER_BYTES + 1
+    model_file = tmp_path / "m.safetensors"
+    model_file.write_bytes(struct.pack("<Q", length) + b" " * length * pad)
+    with patch("safetensors.safe_open", side_effect=AssertionError):
+        with pytest.raises(ModelLimitExceeded, match="header"):
+            read_safetensors(model_file)
+
+
+@pytest.mark.parametrize(
+    "prefix", [struct.pack("<Q", MAX_SAFETENSORS_HEADER_BYTES), b"abc"]
+)
+def test_a_header_at_the_cap_or_a_short_file_is_left_to_safetensors(
+    tmp_path: Path, prefix: bytes
+) -> None:
+    pytest.importorskip("safetensors")
+    model_file = tmp_path / "m.safetensors"
+    model_file.write_bytes(prefix)
+    with pytest.raises(ValueError, match="Failed to read Safetensors"):
+        read_safetensors(model_file)
+
+
+def test_an_extensionless_header_over_the_cap_is_still_safetensors(
+    tmp_path: Path,
+) -> None:
+    """The read cap is below the format's limit: a header between the two is
+    detected and refused with its size, not called an unsupported format."""
+    pytest.importorskip("safetensors")
+    assert MAX_SAFETENSORS_HEADER_BYTES < SAFETENSORS_FORMAT_MAX_HEADER_BYTES
+    declared = 17 * 1024 * 1024
+    path = tmp_path / "model"
+    path.write_bytes(struct.pack("<Q", declared) + b"{")
+    match = "larger than the 16777216-byte Safetensors-header cap"
+    with pytest.raises(ModelLimitExceeded, match=match):
+        read_ai_model(path)
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    sorted(p.name for p in _ST.glob("*.safetensors")),
+)
+def test_a_safetensors_file_has_no_model_inputs_or_outputs(fixture: str) -> None:
+    """Tensor keys are weights, not a model's inputs: nothing is recorded."""
+    pytest.importorskip("safetensors")
+    meta = read_safetensors(_ST / fixture)
+    assert (meta.inputs, meta.outputs) == ([], [])
+    assert not {"input", "output"} & set(meta.provenance)

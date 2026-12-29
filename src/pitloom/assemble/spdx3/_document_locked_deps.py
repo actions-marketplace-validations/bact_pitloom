@@ -16,25 +16,38 @@ internal to this module -- ``document.py`` imports the former for its own
 use in :func:`build` but omits it from ``__all__``, and never imports the
 latter at all.
 
-See also: :mod:`pitloom.extract.lock._common` for the shared
+See also: :mod:`pitloom.extract.lock.common` for the shared
 canonical-name-grouping and version-equality helpers this module builds on.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from packaging.utils import canonicalize_name
 
-from pitloom.assemble.spdx3.deps import _parse_dep_name, _resolve_version
-from pitloom.assemble.spdx3.deps_installed import _extract_exact_pin
+from pitloom.assemble.spdx3._dep_declared_pin import _extract_exact_pin
+from pitloom.assemble.spdx3._dep_groups import ProjectDependencies
+from pitloom.assemble.spdx3._dep_name import dependency_name
 from pitloom.assemble.spdx3.deps_pypi import _prefetch_pypi_release_infos
+from pitloom.core.locked_conflict import SeveralVersions
 from pitloom.core.project import ProjectMetadata
-from pitloom.extract.lock._common import (
+from pitloom.extract.lock.common import (
+    distinct_versions,
     group_by_canonical_name,
     is_same_version,
-    warn_conflicting_versions,
 )
+from pitloom.messages.lock_files import LOCKED_VERSIONS_LINE, say_lock_entry
+
+log = logging.getLogger(__name__)
+
+
+def _canonical_name(dep: str) -> str:
+    """The PEP 503 name of the package *dep* names, ``""`` for none
+    (:func:`~pitloom.assemble.spdx3._dep_name.dependency_name`): no
+    package's name, so such text matches nothing."""
+    return canonicalize_name(dependency_name(dep) or "")
 
 
 def _canon_names_and_pins(
@@ -42,20 +55,20 @@ def _canon_names_and_pins(
 ) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
     """Parse every entry in *locked_dependencies* via ``Requirement()``
     at most once each (twice only for a dep string ``Requirement()``
-    itself can't parse, where :func:`_parse_dep_name`'s own fallback
-    re-attempts it before falling back further), returning each dep
-    string's PEP 503-canonicalized name (``canon_by_dep``, keyed by the
-    original dep string) alongside the ``(name, dep, pinned)`` triples
-    for entries that carry an exact pin.
+    itself can't parse, where
+    :func:`~pitloom.assemble.spdx3._dep_name.dependency_name` re-attempts
+    it), returning each dep string's PEP 503-canonicalized name
+    (``canon_by_dep``, keyed by the original dep string) alongside the
+    ``(name, dep, pinned)`` triples for entries that carry an exact pin.
     """
     canon_by_dep: dict[str, str] = {}
     pinned_triples: list[tuple[str, str, str]] = []
     for dep in locked_dependencies or []:
         req, pinned = _extract_exact_pin(dep)
         # req.name is already resolved by _extract_exact_pin's own parse --
-        # only fall back to re-parsing via _parse_dep_name for a dep string
+        # only fall back to dependency_name for a dep string
         # that Requirement() itself couldn't parse (req is None).
-        name = req.name if req is not None else _parse_dep_name(dep)
+        name = req.name if req is not None else dependency_name(dep) or ""
         canon_by_dep[dep] = canonicalize_name(name)
         if pinned is not None:
             pinned_triples.append((name, dep, pinned))
@@ -64,17 +77,20 @@ def _canon_names_and_pins(
 
 def _dedup_and_locked_versions(
     locked_dependencies: list[str] | None,
-) -> tuple[list[str], dict[str, str]]:
+) -> tuple[list[str], dict[str, str], tuple[SeveralVersions, ...]]:
     """Collapse *locked_dependencies* to one entry per PEP 503-canonicalized
-    name among its exact-pinned entries (preserving order), and map each
-    surviving canonical name to its pinned version -- computed together so
+    name among its exact-pinned entries (preserving order), map each
+    surviving canonical name to its pinned version, and list each name
+    excluded for several versions with them, one per release
+    (:func:`~pitloom.extract.lock.common.distinct_versions`; the facts of its
+    held conflict record) -- computed together so
     each entry is parsed via :func:`_extract_exact_pin` only once, and its
     canonical name derived from that same parse rather than re-parsed.
 
     A canonical name whose *pinned* entries disagree on PEP 440 version is
     a genuine conflict (e.g. two lock formats layered by hand into the
     same ``ProjectMetadata``, or a future extractor that forgets to
-    dedupe before returning) -- warned via :func:`warn_conflicting_versions`
+    dedupe before returning) -- warned (``lock-entry-conflict``)
     and excluded entirely, the same "skip the ambiguous name, don't guess"
     policy every extractor already applies to its own duplicate entries.
     Neither of this function's callers (:func:`_extract_locked_version_map`,
@@ -99,6 +115,7 @@ def _dedup_and_locked_versions(
     by_canonical = group_by_canonical_name(pinned_triples)
 
     excluded: set[str] = set()
+    several: list[SeveralVersions] = []
     resolved: dict[str, str] = {}
     resolved_versions: dict[str, str] = {}
     for group_canon, group in by_canonical.items():
@@ -107,10 +124,16 @@ def _dedup_and_locked_versions(
             v for _, _, v in group if not is_same_version(v, version)
         }
         if conflicting_versions:
-            warn_conflicting_versions(
-                "locked dependencies", name, {v for _, _, v in group}
+            say_lock_entry(
+                log,
+                LOCKED_VERSIONS_LINE,
+                package=name,
+                dropped=frozenset(v for _, _, v in group),
             )
             excluded.add(group_canon)
+            several.append(
+                SeveralVersions(name, distinct_versions((n, v) for n, _, v in group))
+            )
         else:
             resolved[group_canon] = dep
             resolved_versions[group_canon] = version
@@ -130,7 +153,7 @@ def _dedup_and_locked_versions(
         # No pinned entry anywhere for this canonical name -- pass
         # through as-is, at its own original position.
         deduplicated.append(dep)
-    return deduplicated, resolved_versions
+    return deduplicated, resolved_versions, tuple(several)
 
 
 def _deduplicated_locked_dependencies(
@@ -150,12 +173,15 @@ def _locked_transitive_only_dependencies(
 ) -> list[str]:
     """Return *metadata*'s locked (e.g. ``poetry.lock``-resolved) dependencies
     that aren't already a direct dependency, so a package declared both
-    directly and in the lock gets one ``dependsOn`` edge, not two.
+    directly and in the lock gets one edge, not two: the direct one. An
+    extras-only package so keeps its ``hasOptionalDependency`` edge when
+    locked: a flat ``name==version`` lock list does not show a package is
+    required (``poetry.lock`` puts extras-only packages in ``main``).
 
     Names are compared PEP 503-canonicalized (lowercased, ``-``/``_``/``.``
     folded to ``-``) since a lock file's resolved package names are
-    normalized while the author's ``pyproject.toml`` spelling (e.g.
-    ``"Django"``) may not be -- comparing raw, unnormalized names would
+    normalised while the author's ``pyproject.toml`` spelling (e.g.
+    ``"Django"``) may not be -- comparing raw, unnormalised names would
     treat those as different packages and double-emit the edge this
     function exists to avoid. See ``_try_read_poetry()`` in
     ``pitloom.extract.project.pyproject`` for why this is source-stage-only.
@@ -164,25 +190,19 @@ def _locked_transitive_only_dependencies(
     :func:`_deduplicated_locked_dependencies` again -- :func:`build` computes
     both it and the locked version map once via :func:`_dedup_and_locked_versions`
     so a genuine name/version conflict in ``locked_dependencies`` only logs
-    :func:`warn_conflicting_versions`'s warning once per document, not once
+    its ``lock-entry-conflict`` warning once per document, not once
     per caller.
     """
-    direct_names = {
-        canonicalize_name(_parse_dep_name(dep)) for dep in metadata.dependencies
-    }
+    direct_names = {_canonical_name(dep) for dep in metadata.dependencies}
     locked = (
         deduplicated_locked
         if deduplicated_locked is not None
         else _deduplicated_locked_dependencies(metadata.locked_dependencies)
     )
-    return [
-        dep
-        for dep in locked
-        if canonicalize_name(_parse_dep_name(dep)) not in direct_names
-    ]
+    return [dep for dep in locked if _canonical_name(dep) not in direct_names]
 
 
-# pylint: disable=useless-return
+# pylint: disable-next=useless-return
 def _locked_dependencies_completeness(metadata: ProjectMetadata) -> str | None:
     """Return the `RelationshipCompleteness` value for the locked-only
     `dependsOn` edges :func:`_locked_transitive_only_dependencies`
@@ -215,29 +235,15 @@ def _extract_locked_version_map(
 
 
 def _prefetch_combined_release_info(
-    dependencies: list[str],
-    transitive_only: list[str],
-    locked_versions: dict[str, str] | None = None,
+    groups: ProjectDependencies,
 ) -> dict[tuple[str, str | None], dict[str, Any] | None]:
     """Prefetch PyPI release info once for every dependency a document will
     emit -- direct and lock-resolved-transitive alike -- so the result can
     be shared across both :func:`add_dependencies` calls in :func:`build`
-    instead of each call paying for its own network round-trip."""
-    name_version_pairs = []
-    for dep in dependencies:
-        dep_name = _parse_dep_name(dep)
-        locked_ver = (
-            locked_versions.get(canonicalize_name(dep_name))
-            if locked_versions is not None
-            else None
-        )
-        dep_version, _version_note = _resolve_version(
-            dep_name, dep, locked_version=locked_ver, warn=False
-        )
-        name_version_pairs.append((dep_name, dep_version))
-    for dep in transitive_only:
-        dep_name = _parse_dep_name(dep)
-        dep_version, _version_note = _resolve_version(dep_name, dep, warn=False)
-        name_version_pairs.append((dep_name, dep_version))
+    instead of each call paying for its own network round-trip.
 
-    return _prefetch_pypi_release_infos(name_version_pairs)
+    Fetches the versions *groups* resolved
+    (:func:`~pitloom.assemble.spdx3._dep_groups.project_dependencies`), so
+    a version is resolved, and a conflict warned of, once; a direct
+    reference (``name @ URL``) is not fetched."""
+    return _prefetch_pypi_release_infos(groups.release_pairs())

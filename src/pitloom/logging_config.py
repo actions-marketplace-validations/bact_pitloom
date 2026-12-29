@@ -15,14 +15,54 @@ point invoked Pitloom.
 
 from __future__ import annotations
 
+import io
 import logging
 import os
+import re
 import sys
 import threading
+import traceback
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, TextIO, cast
+
+# Re-exported (``as``): callers import the log-text writers from here.
+# pylint: disable-next=useless-import-alias,unused-import
+from pitloom._log_text import EXCERPT_CHARS as EXCERPT_CHARS  # noqa: F401
+
+# pylint: disable-next=useless-import-alias,unused-import
+from pitloom._log_text import collapsed as collapsed  # noqa: F401
+
+# pylint: disable-next=useless-import-alias,unused-import
+from pitloom._log_text import cut_text as cut_text  # noqa: F401
+
+# pylint: disable-next=useless-import-alias,unused-import
+from pitloom._log_text import escaped_literal as escaped_literal  # noqa: F401
+
+# pylint: disable-next=useless-import-alias,unused-import
+from pitloom._log_text import excerpt as excerpt  # noqa: F401
+
+# pylint: disable-next=useless-import-alias,unused-import
+from pitloom._log_text import failure_reason as failure_reason  # noqa: F401
+
+# pylint: disable-next=useless-import-alias,unused-import
+from pitloom._log_text import loggable as loggable  # noqa: F401
+
+# pylint: disable-next=useless-import-alias,unused-import
+from pitloom._log_text import one_line as one_line  # noqa: F401
+from pitloom.core.untrusted_text import DISPLAY_CONTROLS
+from pitloom.core.url_masking import mask_checkout, masked_given_path
+from pitloom.log_masking import (
+    install_record_factory,
+    mask_record,
+    masked_lines,
+    masked_text,
+)
 
 # Guards the handlers.clear()/addHandler() swap below (see
 # configure_logging()'s docstring) and the _WARNED_ONCE read-then-write in
-# warn_once() -- one lock for all shared mutable state in this module.
+# log_once() -- one lock for all shared mutable state in this module.
 _CONFIG_LOCK = threading.Lock()
 
 # The environment variable a bare configure_logging() (debug=None)
@@ -34,10 +74,248 @@ PITLOOM_DEBUG_ENV_VAR = "PITLOOM_DEBUG"
 # (including unset) leaves DEBUG suppressed.
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-#: Keys already surfaced once via :func:`warn_once` in this process.
+#: The LogRecord (and exception) attribute holding a catalogued message's
+#: code (:mod:`pitloom.messages`), printed as a trailing `` [code]``.
+CODE_ATTR = "pitloom_code"
+#: The LogRecord attribute saying why a record at ``INFO`` or above has no
+#: :data:`CODE_ATTR`: one of :data:`SUMMARY_KIND`, :data:`DETAIL_KIND` and
+#: :data:`RELAY_KIND` (:func:`pitloom.messages.line_kind` reads the same kinds
+#: back from a printed line). A record never has both.
+KIND_ATTR = "pitloom_kind"
+#: A summary (:func:`pitloom.messages.say_summary`): no condition to name.
+SUMMARY_KIND = "summary"
+#: A ``-v`` ``KEY=VALUE`` detail (:func:`pitloom.cli.kv_output.log_kv`).
+DETAIL_KIND = "detail"
+#: Another tool's own words after its name
+#: (:data:`pitloom.messages.RELAY_PREFIXES`).
+RELAY_KIND = "relay"
+#: What a reader takes for a code; one that does not match whole is never
+#: printed. :data:`pitloom.messages.CODE_GRAMMAR` is stricter.
+CODE_PATTERN = r"[a-z][a-z0-9/-]*"
+_CODE_RE = re.compile(CODE_PATTERN)
+#: A `` [x]`` ending a text that would read as a code.
+CODE_LIKE_END = re.compile(rf" \[({CODE_PATTERN})\]\Z")
+
+#: Keys already surfaced once via :func:`log_once` (and :func:`warn_once`)
+#: in this process.
 #: Keyed by ``(logger.name, key)`` so two independent call sites can't
 #: collide by picking the same short key string.
 _WARNED_ONCE: set[tuple[str, str]] = set()
+
+
+def escape_controls(text: str) -> str:
+    """*text* with each URL's credentials
+    (:func:`~pitloom.core.url_masking.masked_given_path`) and each temporary
+    checkout or download directory
+    (:func:`~pitloom.core.url_masking.mask_checkout`) masked, each character
+    that is not printable, and each code point of
+    :data:`~pitloom.core.untrusted_text.DISPLAY_CONTROLS`, written as its ASCII
+    escape (``\\n``, ``\\x1b``, ``\\u202e``); anything else, non-ASCII
+    letters included, is kept. Unlike :func:`loggable` it never quotes, so a
+    message already built stays readable."""
+    text = masked_given_path(mask_checkout(text), line=True)
+    if text.isprintable() and DISPLAY_CONTROLS.isdisjoint(text):
+        return text
+    return "".join(
+        ascii(char)[1:-1]
+        if not char.isprintable() or char in DISPLAY_CONTROLS
+        else char
+        for char in text
+    )
+
+
+def _code_suffix(code: object) -> str:
+    """`` [code]`` for a *code* :data:`CODE_PATTERN` matches whole, else
+    ``""``: a code is printed only as Pitloom's own token."""
+    return f" [{code}]" if isinstance(code, str) and _CODE_RE.fullmatch(code) else ""
+
+
+def _with_code(text: str, code: object) -> str:
+    """*text* (escaped already) ending in `` [code]`` when *code* is one
+    (:func:`_code_suffix`); else with the ``[`` of a code-like `` [x]`` ending
+    written ``\\x5b``, so a line's last `` [code]`` is always Pitloom's, never
+    a value it printed (a file named ``m [lfs-pointer]``)."""
+    suffix = _code_suffix(code)
+    return text + suffix if suffix else CODE_LIKE_END.sub(r" \\x5b\1]", text)
+
+
+class _OneLineFormatter(logging.Formatter):
+    """``LEVEL: message`` with the message escaped by :func:`escape_controls`:
+    whatever a call site interpolated, one record is one tagged line on
+    stderr, then its :data:`CODE_ATTR` (:func:`_with_code`; none on ``DEBUG``).
+    An ``ERROR`` (or worse) record starts with the open :func:`error_frame`,
+    as :func:`print_error` does, so a command's error is framed whichever way
+    it is written. A traceback (``exc_info``) is appended as it is."""
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        code = (
+            getattr(record, CODE_ATTR, None) if record.levelno > logging.DEBUG else None
+        )
+        frame = _ERROR_FRAME.get() if record.levelno >= logging.ERROR else ""
+        record.message = frame + _with_code(escape_controls(record.message), code)
+        return super().formatMessage(record)
+
+
+def line_formatter() -> logging.Formatter:
+    """The formatter of :func:`configure_logging`: a record as the command
+    line prints it (``LEVEL: message``, escaped, framed, with its code)."""
+    return _OneLineFormatter("%(levelname)s: %(message)s")
+
+
+# pylint: disable-next=too-few-public-methods
+class _MaskRecord(logging.Filter):
+    """Masks (:func:`mask_record`) each record the handler of
+    :func:`configure_logging` handles, for that handler and the handlers
+    after it: a record
+    :class:`~pitloom.log_masking.MaskingRecordFactory` did not make. A
+    record it made is masked again, which changes nothing. None is written
+    within :func:`unsaid_lines`."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        mask_record(record)
+        return not _UNSAID.get()
+
+
+if TYPE_CHECKING:
+    _StreamHandler = logging.StreamHandler[TextIO]
+else:
+    _StreamHandler = logging.StreamHandler
+
+
+class _MaskedStreamHandler(_StreamHandler):
+    """The handler of :func:`configure_logging`: :class:`_MaskRecord` masks
+    each record first, and a failure to write one is reported without the
+    message and its arguments, which ``logging.Handler.handleError`` prints
+    as given."""
+
+    def __init__(self, stream: TextIO) -> None:
+        super().__init__(stream)
+        self.addFilter(_MaskRecord())
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        if not logging.raiseExceptions or sys.stderr is None:
+            return
+        failure = type(sys.exc_info()[1]).__name__
+        try:
+            sys.stderr.write(
+                f"--- Logging error: {failure} in a record of {record.name};"
+                " its message and arguments are not shown ---\n"
+            )
+        except OSError:
+            pass
+
+
+def print_traceback() -> None:
+    """Print the traceback of the exception being handled to stderr, each
+    line indented and escaped by :func:`escape_controls`: a line of an
+    exception message that reads ``WARNING: forged`` is not a tagged line.
+    The traceback is masked whole before it is split
+    (:func:`~pitloom.log_masking.masked_lines`), so a password holding a
+    line break is not left in pieces on two lines."""
+    for line in masked_lines(traceback.format_exc()):
+        print(f"  {escape_controls(line)}", file=sys.stderr)
+
+
+#: The prefix :func:`print_error` puts before a message while a command runs
+#: (``loom generate: ``); empty where nothing sets one: the library and
+#: a unit test (the Hatchling hook opens one around its work). Its text is the
+#: catalogue's (:data:`pitloom.messages.COMMAND_FRAME`), built by the caller,
+#: since the catalogue imports this module.
+_ERROR_FRAME: ContextVar[str] = ContextVar("pitloom_error_frame", default="")
+
+
+@contextmanager
+def error_frame(prefix: str) -> Iterator[None]:
+    """Within the block, :func:`print_error` puts *prefix* before a message
+    (until :func:`set_error_frame` changes it); the previous prefix returns
+    on exit, also on an exception.
+
+    The CLI's entry points open it, so a Ctrl-C before a subcommand is known
+    is framed too. It is per context: a worker thread does not inherit it, so
+    an ``ERROR`` record logged from a worker would be unframed (none is).
+    The Hatchling hook opens one around its work; its failure line, said
+    once the block has closed, passes the frame to :func:`print_error`.
+
+    :func:`print_error` and the formatter of :func:`configure_logging` read it
+    when the line is written."""
+    token = _ERROR_FRAME.set(prefix)
+    try:
+        yield
+    finally:
+        _ERROR_FRAME.reset(token)
+
+
+def set_error_frame(prefix: str) -> None:
+    """Change the prefix of the open :func:`error_frame` (the CLI knows its
+    subcommand only once the arguments parsed)."""
+    _ERROR_FRAME.set(prefix)
+
+
+#: Whether the run asked for details (``-v``); off for the library and hook.
+_DETAILS: ContextVar[bool] = ContextVar("pitloom_details", default=False)
+
+
+#: Whether the lines logged are kept off stderr (:func:`unsaid_lines`).
+_UNSAID: ContextVar[bool] = ContextVar("pitloom_unsaid", default=False)
+
+
+@contextmanager
+def unsaid_lines() -> Iterator[None]:
+    """Within the block, the handler of :func:`configure_logging` writes no
+    record: for work another run says all there is to say of. A handler of the
+    program that uses Pitloom gets the records, also of a harvest tried on a
+    copy of a registry with no file (``model ... not recorded``), which
+    changes nothing. It is per context: what a worker thread logs is
+    written."""
+    token = _UNSAID.set(True)
+    try:
+        yield
+    finally:
+        _UNSAID.reset(token)
+
+
+@contextmanager
+def detail_lines(wanted: bool) -> Iterator[None]:
+    """Within the block, :func:`details_wanted` is *wanted* (the command
+    line's ``-v``); the previous answer returns on exit. It is per context: a
+    worker thread does not inherit it."""
+    token = _DETAILS.set(wanted)
+    try:
+        yield
+    finally:
+        _DETAILS.reset(token)
+
+
+def details_wanted() -> bool:
+    """Whether a line is said that only ``-v`` asks for
+    (:func:`detail_lines`)."""
+    return _DETAILS.get()
+
+
+def print_error(
+    message: str, *, code: str | None = None, frame: str | None = None
+) -> None:
+    """Print one ``ERROR: <frame><message>`` line to stderr, the message
+    escaped by :func:`escape_controls`: the one way the CLI writes an error,
+    so a newline in a path or an exception text cannot start a second, forged
+    line. A URL in the message is named without its credentials
+    (:func:`~pitloom.log_masking.masked_text`), so an exception
+    quoting a typed value (``[Errno 2] ... 'ftp:/user:pw@h/o.json'``) or an
+    argparse refusal shows none. A catalogued *code* follows as `` [code]``;
+    without one, nothing at the end reads as a code (:func:`_with_code`).
+
+    The *frame* is the line's prefix (``loom generate: ``, ending in
+    ``": "``); ``None`` takes the one :func:`error_frame` set, ``""`` none."""
+    prefix = _ERROR_FRAME.get() if frame is None else frame
+    shown = escape_controls(masked_text(message))
+    _write_error_line(f"ERROR: {prefix}{_with_code(shown, code)}")
+
+
+def _write_error_line(line: str) -> None:
+    """Write *line*, one finished ``ERROR:`` line, to stderr: the one place
+    :func:`print_error` writes, looked up as a module global at each call, so
+    a test wrapping it sees every caller's line."""
+    print(line, file=sys.stderr)
 
 
 def _debug_requested(debug: bool | None) -> bool:
@@ -51,130 +329,141 @@ def _debug_requested(debug: bool | None) -> bool:
     return os.environ.get(PITLOOM_DEBUG_ENV_VAR, "").strip().lower() in _TRUTHY
 
 
+def debug_enabled() -> bool:
+    """Whether ``DEBUG`` diagnostics are on for this process: the
+    effective ``PITLOOM_DEBUG``, which the CLI's ``--debug``/``--no-debug``
+    set through :func:`apply_debug_override`."""
+    return _debug_requested(None)
+
+
 def apply_debug_override(debug: bool | None) -> None:
-    """Normalize an explicit debug choice (the CLI's ``--debug``/
-    ``--no-debug``) into the ``PITLOOM_DEBUG`` environment variable, so
-    it stays the effective choice for the rest of the process.
+    """Set the CLI's explicit ``--debug``/``--no-debug`` choice in the
+    ``PITLOOM_DEBUG`` environment variable, so every later bare
+    :func:`configure_logging` call (each public generator and the build hook
+    makes one) resolves the same level instead of reverting to ``INFO``.
 
-    Every public generator (``generate_project_sbom()`` and friends, the
-    Hatchling build hook, ``merge_fragments()``) calls bare
-    ``configure_logging()`` internally -- ``debug=None`` -- to (re)apply
-    the shared ``INFO:``/``WARNING:``/``ERROR:`` formatting before doing
-    its own work. Each of those calls independently falls back to
-    ``PITLOOM_DEBUG`` (see :func:`_debug_requested`); without this
-    function, a CLI-only ``debug=True`` passed to the *first*
-    ``configure_logging()`` call (in ``__main__.main()``) would be
-    silently discarded by the *next* one, reverting to ``INFO`` unless
-    ``PITLOOM_DEBUG`` also happened to be set -- ``loom --debug
-    project .`` would look like it worked (the top-level logger briefly
-    goes to ``DEBUG``) but produce no ``DEBUG:`` output once
-    ``generate_project_sbom()`` reconfigures it. Routing the CLI's
-    choice through the same environment variable every call site already
-    consults makes every subsequent bare ``configure_logging()`` agree,
-    with no signature changes needed at any of those call sites.
-    ``debug=None`` (``--debug`` omitted) leaves ``PITLOOM_DEBUG`` as the
-    caller found it -- an ambient environment setting is respected, not
-    overwritten with an implicit "off". ``debug=False`` (``--no-debug``)
-    sets the variable to ``"0"`` rather than unsetting it, so it stays
-    distinguishable from "never configured" for anything downstream (a
-    subprocess pitloom shells out to, another `PITLOOM_DEBUG` reader) that
-    treats the two states differently.
+    ``debug=None`` (flag omitted) leaves the variable as found, so an ambient
+    ``PITLOOM_DEBUG`` is respected. ``debug=False`` sets it to ``"0"``, not
+    unset, so "off by choice" stays distinct from "never configured".
 
-    This mutates ``os.environ`` for the remaining lifetime of the current
-    process -- correct for the CLI, which runs once per process and exits.
-    A caller that invokes :func:`pitloom.__main__.main` or a public
-    generator more than once in one long-lived process (a wrapper script,
-    a test harness) and wants one invocation's ``--debug``/``--no-debug``
-    choice to not leak into the next must save
-    ``os.environ.get(PITLOOM_DEBUG_ENV_VAR)`` before calling this and
-    restore it (or delete the key if it was absent) afterward.
-    ``apply_debug_override(False)`` does **not** do this for you -- it
-    sets an explicit, equally permanent ``"0"``, it does not restore
-    whatever ambient value was there before."""
+    The change lasts for the rest of the process. A caller running
+    :func:`pitloom.__main__.main` or a generator repeatedly in one process
+    saves ``os.environ.get(PITLOOM_DEBUG_ENV_VAR)`` before and restores it
+    after; ``apply_debug_override(False)`` does not restore it.
+    """
     if debug is None:
         return
     os.environ[PITLOOM_DEBUG_ENV_VAR] = "1" if debug else "0"
 
 
 def configure_logging(*, debug: bool | None = None) -> None:
-    """Prefix internal ``log.info(...)``/``log.warning(...)`` output with
-    ``INFO: ``/``WARNING: ``.
+    """Prefix ``pitloom`` log records with their level, on stderr.
 
-    Without this, Python's last-resort handler either drops ``INFO``
-    records entirely (the root logger's default effective level is
-    ``WARNING``) or, for ``WARNING``, prints them to stderr with no
-    prefix at all -- both break the shared grep-able ``LEVEL:
-    <description>`` convention (see ``ERROR:``, used by the CLI's own
-    ``print()`` calls) documented in ``CLAUDE.md``'s "CLI output"
-    section. ``DEBUG`` stays suppressed unless opted into: pass
-    ``debug=True``/``debug=False`` for an explicit choice made by the
-    caller itself, or leave ``debug`` at its default ``None`` to fall
-    back to the ``PITLOOM_DEBUG`` environment variable
-    (``1``/``true``/``yes``/``on``, case-insensitive). The CLI itself
-    always calls this with no arguments; see :func:`apply_debug_override`'s
-    docstring for how ``--debug``/``--no-debug`` reach it (and every other
-    bare ``configure_logging()`` call downstream) via ``PITLOOM_DEBUG``
-    instead of a direct ``debug=`` argument. When enabled,
-    ``log.debug(...)`` records get the same ``%(levelname)s: `` prefix as
-    ``INFO``/``WARNING``, i.e. ``DEBUG: <message>`` -- still a developer
-    diagnostic, not one of ``CLAUDE.md``'s three normal-invocation
-    levels, but consistently formatted when a caller asks to see it.
-    Reconfigures on every call rather than guarding with a "configured
-    once" flag, so repeated calls in the same process (e.g. across
-    tests, or a build tool invoking the Hatchling hook more than once)
-    don't stack duplicate handlers. The new handler is built first and
-    ``logger.handlers`` is replaced with a whole new list in one
-    assignment (never cleared-then-appended in place), so a concurrent
-    ``log.warning(...)``/``log.info(...)`` call on another thread always
-    sees either the fully-old or fully-new handler list -- never an
-    empty one mid-swap -- without needing to lock log emission itself.
-    A module-level lock still serializes the reconfiguration itself, so
-    two threads each calling this at once can't race on ``setLevel()``
-    or leave the logger in a state neither call intended. Propagation to
-    the root logger is left untouched, so ``pytest``'s ``caplog``
-    fixture still captures these records; a host application that
-    already configures its own root logging may then see pitloom's
-    ``INFO:``/``WARNING:`` lines twice (once via this handler, once via
-    its own root handler) -- disabling propagation would fix that but
-    silently break every test in this suite that captures pitloom's log
-    output via bare ``caplog.at_level(...)`` (implicitly root-scoped),
-    so it stays as a documented tradeoff rather than a silent one.
+    ``log.info(...)`` and ``log.warning(...)`` records become ``INFO: ...``
+    and ``WARNING: ...``, the grep-able ``LEVEL: <description>`` convention of
+    AGENTS.md's "CLI output" section (without a handler, ``INFO`` is dropped
+    and ``WARNING`` has no prefix). ``DEBUG`` is suppressed unless *debug* is
+    ``True``, or *debug* is ``None`` and ``PITLOOM_DEBUG`` is one of
+    ``1``/``true``/``yes``/``on`` (case-insensitive); the CLI passes no
+    argument and sets ``PITLOOM_DEBUG`` through :func:`apply_debug_override`.
+    Enabled ``DEBUG`` records are prefixed ``DEBUG: ``.
+
+    Each call replaces the logger's handlers with a new list, so repeated
+    calls do not stack handlers and a concurrent log call sees a complete
+    list; a lock serialises the reconfiguration. Propagation to the root
+    logger stays on (``caplog`` captures the records), so a host that
+    configures root logging itself may see each line twice. Every
+    ``pitloom.*`` record is masked as it is made, for every handler
+    (:class:`~pitloom.log_masking.MaskingRecordFactory`, installed once per
+    process, process wide); the handler masks a record made otherwise
+    (:class:`_MaskRecord`), and reports a failure to write one without its
+    message and arguments.
     """
     level = logging.DEBUG if _debug_requested(debug) else logging.INFO
     logger = logging.getLogger("pitloom")
-    handler = logging.StreamHandler(sys.stderr)
+    handler = _MaskedStreamHandler(_uncaptured_stderr())
     handler.setLevel(level)
-    handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    handler.setFormatter(line_formatter())
     with _CONFIG_LOCK:
+        install_record_factory()
         logger.setLevel(level)
         logger.handlers = [handler]
 
 
-def warn_once(log: logging.Logger, key: str, msg: str, *args: object) -> None:
+def _stream_behind(proxy: Any) -> TextIO | None:
+    """The ``uncaptured_stderr`` of *proxy*, a stream whose type has one."""
+    return cast("TextIO | None", proxy.uncaptured_stderr)
+
+
+def _uncaptured_stderr() -> TextIO:
+    """``sys.stderr``, or the stream behind it while a thread captures it
+    (:func:`pitloom.extract.stderr_capture.capture_stderr` swaps in a proxy
+    that sends each capturing thread's writes to that thread's sink). A handler
+    bound to the proxy would hand a Pitloom record logged in a capturing
+    thread to the sink, to be logged again as the captured tool's own text.
+    Read by attribute name, not by import: ``pitloom.extract`` imports this
+    module."""
+    stream: TextIO = sys.stderr
+    while hasattr(type(stream), "uncaptured_stderr"):  # a proxy, maybe of a proxy
+        behind = _stream_behind(stream)
+        if behind is None:  # there is no stderr to write to
+            return io.StringIO()
+        stream = behind
+    return stream
+
+
+def warn_once(
+    log: logging.Logger,
+    key: str,
+    msg: str,
+    *args: object,
+    extra: Mapping[str, object] | None = None,
+) -> None:
     """Log *msg* at WARNING the first time *key* fires on *log* in this
-    process, DEBUG on every later occurrence.
+    process, at DEBUG on every later occurrence.
 
-    Protects a caller that runs the same fallible check on every
-    iteration of a loop (e.g. once per :mod:`pitloom.loom` call in a
-    training run) from flooding stderr when the underlying condition is
-    persistent rather than one-off. Every occurrence after the first is
-    a real, separate instance of the same problem -- demoting it to
-    ``DEBUG`` (silent in a normal invocation, per ``CLAUDE.md``'s "CLI
-    output" section) trades "no silent deviations" for "no unbounded
-    spam" on purpose: a user who wants to know it is *still* failing on
-    call #10,000 can rerun with ``--debug``, but a default run isn't
-    flooded by a condition that, once known, adds nothing by repeating.
-    A documented tradeoff, not a silent one.
+    For a check run in a loop (e.g. once per :mod:`pitloom.loom` call) whose
+    failure persists: the first occurrence is reported, the rest are visible
+    with ``--debug`` only.
 
-    *key* is scoped by ``log.name`` internally, so two unrelated call
-    sites picking the same short key string (e.g. ``"version"``) can't
-    silently suppress each other's first occurrence.
+    *key* is scoped by ``log.name``, so call sites on different loggers may
+    reuse a key. *extra* is set on the record, as :meth:`logging.Logger.log`
+    sets it.
     """
+    log_once(log, logging.WARNING, key, msg, *args, extra=extra)
+
+
+def log_once(
+    log: logging.Logger,
+    level: int,
+    key: str,
+    msg: str,
+    *args: object,
+    extra: Mapping[str, object] | None = None,
+) -> None:
+    """Log *msg* at *level* the first time *key* fires on *log* in this
+    process, at DEBUG on every later occurrence (see :func:`warn_once`, which
+    shares the keys: a value said once at one level is not said at another).
+    Within :func:`unsaid_lines` it is logged at DEBUG and stays unsaid."""
+    if _UNSAID.get():
+        log.log(logging.DEBUG, msg, *args, extra=extra)
+        return
     dedup_key = (log.name, key)
     with _CONFIG_LOCK:
         first_occurrence = dedup_key not in _WARNED_ONCE
         _WARNED_ONCE.add(dedup_key)
-    log.log(logging.WARNING if first_occurrence else logging.DEBUG, msg, *args)
+    log.log(level if first_occurrence else logging.DEBUG, msg, *args, extra=extra)
+
+
+def once_path(path: str | os.PathLike[str]) -> str:
+    """*path*, a file as a line names it, as the part of a :func:`log_once`
+    key that tells files apart: absolute, so a process that changes its
+    directory does not take another file of the same relative path for it. No
+    link is followed: two paths of one file are two."""
+    try:
+        return os.path.abspath(path)
+    except OSError:  # the current directory is gone
+        return os.fspath(path)
 
 
 def field_loss_suffix(status: str, *fields: str) -> str:

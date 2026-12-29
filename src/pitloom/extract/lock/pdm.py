@@ -29,11 +29,11 @@ different versions" case. The same package name *can* still appear more
 than once, but only to record separate per-extra variants (e.g. a bare
 ``httpx`` entry alongside an ``httpx`` entry with ``extras = ["socks"]``)
 that always agree on ``version`` -- collapsed here via
-:func:`pitloom.extract.lock._common.group_versions_by_canonical_name`,
+:func:`pitloom.extract.lock.common.resolve_pinned_dependencies`,
 also shared with :mod:`pitloom.extract.lock.poetry` and
 :mod:`pitloom.extract.lock.pylock`. Only a name whose entries actually
 *disagree* on version (compared via
-:func:`pitloom.extract.lock._common.is_same_version`'s PEP 440
+:func:`pitloom.extract.lock.common.is_same_version`'s PEP 440
 equality, not raw string equality) is treated as ambiguous and skipped,
 matching ``uv.lock``'s "don't guess" policy for that case.
 """
@@ -44,10 +44,14 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from pitloom.extract.lock._common import (
+from packaging.utils import canonicalize_name
+
+from pitloom.extract.lock._extra_pins import extra_pairs, packages_named
+from pitloom.extract.lock.common import (
     default_group_included,
     find_first_present_key,
     has_required_top_level_table,
+    is_usable_version,
     load_lock_toml,
     resolve_pinned_dependencies,
     shape_validated_package,
@@ -55,10 +59,14 @@ from pitloom.extract.lock._common import (
     warn_not_genuine_lock_file,
     warn_top_level_key_wrong_type,
 )
+from pitloom.messages.lock_files import Said
 
 log = logging.getLogger(__name__)
 
-__all__ = ["extract_pdm_lock_dependencies"]
+#: How a line names this lock.
+_LOCK_NAME = "pdm.lock"
+
+__all__ = ["extract_pdm_lock_dependencies", "extract_pdm_lock_extra_pins"]
 
 #: The default (main/runtime) group name in a ``pdm.lock``'s per-package
 #: ``groups`` list -- PDM's equivalent of ``poetry.lock``'s ``"main"``.
@@ -75,29 +83,38 @@ _DEFAULT_GROUP = "default"
 _NON_REGISTRY_KEYS = ("git", "hg", "svn", "bzr", "url", "path")
 
 
-def _default_group_package_or_none(pkg: object) -> dict[str, Any] | None:
+def _default_group_package_or_none(
+    pkg: object, said: Said | None
+) -> dict[str, Any] | None:
     """Return *pkg* itself when it's a well-formed, default-group,
     registry-sourced, versioned ``[[package]]`` entry -- ``None``
     otherwise (with a ``WARNING:`` for anything malformed or
     non-registry-sourced; silent for a package that's simply not in the
     default group, the same "expected filtering" as ``poetry.lock``'s
     non-``main`` group exclusion)."""
-    validated = shape_validated_package(pkg, "pdm.lock")
+    validated = shape_validated_package(pkg, _LOCK_NAME, said)
     if validated is None:
         return None
-    name = validated["name"]
-
-    if not default_group_included(validated, "pdm.lock", _DEFAULT_GROUP, name):
+    if not default_group_included(validated, _LOCK_NAME, _DEFAULT_GROUP, said):
         return None
+    return _registry_package_or_none(validated, said)
 
+
+def _registry_package_or_none(
+    validated: dict[str, Any], said: Said | None
+) -> dict[str, Any] | None:
+    """*validated*, or ``None`` with a ``WARNING:`` when it is not
+    registry-sourced."""
     non_registry_key = find_first_present_key(validated, _NON_REGISTRY_KEYS)
     if non_registry_key is not None:
-        warn_non_registry_source("pdm.lock", name, non_registry_key)
+        warn_non_registry_source(_LOCK_NAME, validated["name"], non_registry_key, said)
         return None
     return validated
 
 
-def extract_pdm_lock_dependencies(project_dir: Path) -> list[str] | None:
+def extract_pdm_lock_dependencies(
+    project_dir: Path, said: Said | None = None
+) -> list[str] | None:
     """Read ``pdm.lock`` next to ``pyproject.toml`` and return its
     resolved ``default``-group packages as exact-pin PEP 508 strings.
 
@@ -106,27 +123,81 @@ def extract_pdm_lock_dependencies(project_dir: Path) -> list[str] | None:
     (as opposed to a valid-but-empty ``[]``) distinguishes an
     absent/unusable lock from a real one that simply resolves to zero
     ``default``-group packages.
+
+    *said*: the memo of the run, so a line about a package is said once
+    between this pass and :func:`extract_pdm_lock_extra_pins`.
     """
-    lock_path = project_dir / "pdm.lock"
+    lock_path = project_dir / _LOCK_NAME
     data = load_lock_toml(lock_path)
     if data is None:
         return None
     if not has_required_top_level_table(data, "metadata", "lock_version", str):
-        warn_not_genuine_lock_file(lock_path, "metadata", "lock_version", "pdm.lock")
+        warn_not_genuine_lock_file(lock_path, "metadata.lock_version")
         return None
 
     packages = data.get("package", [])
     if not isinstance(packages, list):
-        warn_top_level_key_wrong_type(
-            lock_path, "package", packages, "a list", "pdm.lock"
-        )
+        warn_top_level_key_wrong_type(lock_path, "package", packages, "list")
         return None
 
     default_group_packages = [
         pkg
-        for pkg in (_default_group_package_or_none(raw) for raw in packages)
+        for pkg in (_default_group_package_or_none(raw, said) for raw in packages)
         if pkg is not None
     ]
 
     pairs = [(pkg["name"], pkg["version"]) for pkg in default_group_packages]
-    return resolve_pinned_dependencies(pairs, "pdm.lock")
+    extras = _declared_extras(project_dir)
+    pairs += extra_pairs(packages, pairs, lambda raw: _in_groups(raw, extras))
+    return resolve_pinned_dependencies(pairs, _LOCK_NAME, said=said)
+
+
+def _declared_extras(project_dir: Path) -> frozenset[str]:
+    """PEP 503 names of the extras ``pyproject.toml`` declares statically
+    (``[project.optional-dependencies]``); PDM records an extra and a
+    development group alike as a lock group, so only this tells them
+    apart."""
+    data = load_lock_toml(project_dir / "pyproject.toml") or {}
+    project = data.get("project")
+    optional = (
+        project.get("optional-dependencies") if isinstance(project, dict) else None
+    )
+    return frozenset(
+        canonicalize_name(extra)
+        for extra in (optional if isinstance(optional, dict) else {})
+    )
+
+
+def extract_pdm_lock_extra_pins(
+    project_dir: Path, wanted: frozenset[str], said: Said | None = None
+) -> list[str]:
+    """Exact pins for the packages ``pdm.lock`` resolved for one of the
+    project's own extras (a lock group named as an extra in
+    ``pyproject.toml``), limited to the PEP 503 names in *wanted*.
+
+    A lock group holds an extra's whole closure, so *wanted* (the extras'
+    direct requirement names) is what keeps this to direct entries. An
+    extra PDM did not lock pins nothing. *said*: as for the runtime pass.
+    """
+    # Read after the runtime pass accepted this same file.
+    data = load_lock_toml(project_dir / _LOCK_NAME) or {}
+    extras = _declared_extras(project_dir)
+    pairs: list[tuple[str, str]] = []
+    for raw in packages_named(data.get("package"), wanted):
+        if (
+            is_usable_version(raw.get("version"))
+            and _in_groups(raw, extras)
+            and _registry_package_or_none(raw, said) is not None
+        ):
+            pairs.append((raw["name"], raw["version"]))
+    return resolve_pinned_dependencies(pairs, _LOCK_NAME, said=said) or []
+
+
+def _in_groups(validated: dict[str, Any], groups: frozenset[str]) -> bool:
+    """Whether *validated*'s ``groups`` list names one of *groups* (PEP 503
+    names); a missing or malformed list names none."""
+    listed = validated.get("groups")
+    return isinstance(listed, list) and any(
+        isinstance(group, str) and canonicalize_name(group) in groups
+        for group in listed
+    )

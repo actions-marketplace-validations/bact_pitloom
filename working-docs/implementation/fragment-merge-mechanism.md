@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-17
-Last-Modified: 2026-09-18
+Last-Modified: 2026-11-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -12,7 +12,9 @@ See also: [roadmap.md](../design/roadmap.md) (Near-term -- "SBOM
 fragments (merge system)"),
 [fragment-merge-design.md](../design/sbom-fragments/fragment-merge-design.md)
 (the original, mostly-superseded design this documents the shipped
-version of -- read this file, not that one, for current behaviour).
+version of -- read this file, not that one, for current behaviour),
+[fragment-merge-unification.md](fragment-merge-unification.md) (references
+by id, licence unification, the `loom merge` envelope).
 
 Split out of `roadmap.md` (2026-09-17) once this item's detail grew
 past a summary.
@@ -74,7 +76,7 @@ who then had CLAUDE.md's own wording clarified so the same
 misreading doesn't recur.
 
 Known, deliberately deferred gaps (not bugs, tracked in
-[roadmap.md](../design/roadmap.md#sbom-fragments-merge-system)): the two
+[roadmap-backlog.md](../design/roadmap-backlog.md#to-design)): the two
 per-fragment read/parse paths (`fragment list`'s own vs.
 `merge_fragments()`'s own) are independently written and could drift;
 `merge_fragments()`'s required-fragment check intentionally short-circuits
@@ -86,7 +88,7 @@ codebase, not introduced here).
 
 ## Reading the code vs. this doc
 
-This document summarizes shape and intent. For exact current behavior
+This document summarises shape and intent. For exact current behaviour
 (which properties are merged vs. skipped, the unification priority
 order, error conditions), read `fragments.py` and
 `_fragments_unify.py` directly -- this doc is not kept in lockstep with

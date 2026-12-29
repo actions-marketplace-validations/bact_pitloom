@@ -63,19 +63,24 @@ dependencies = [
     "auditwheel>=6.8.2; sys_platform == 'linux'",
     "flit_core>=3.9",
     "hatchling>=1.29.0",
-    "licenseid>=0.3.7",
+    # Rebuild the licence database after an upgrade:
+    # `licenseid update --source packaged`.
+    "licenseid>=0.10.5,<0.11",
     # 25.0 floor: `packaging.markers.Marker` only accepts the PEP 751
     # `extras`/`dependency_groups` pseudo-environment variable names
     # starting at this release (24.x raises InvalidMarker for them) --
     # required by pitloom.extract.lock.pylock's default-groups filtering.
     "packaging>=25.0",
     "pdm-backend>=2.4.1",
-    "pipdeptree>=4.2.3",
+    # 4.2.10 has no macOS arm64 wheel for cp311-abi3 (uploaded 2026-10-27);
+    # the source build needs meson-python, which it does not declare.
+    "pipdeptree>=4.2.3,!=4.2.10",
     "poetry-core>=2.4.1",
-    "py-spdx-license>=0.0.1,<1",
     "pyproject-metadata>=0.12.1",
     "pyyaml>=6.0.3,<7",
     "rfc8785>=0.1.4",
+    # No ceiling: a Git URL's clone uses private setuptools pieces; one gone
+    # fails that discovery, said (pitloom.core._models_wheel_setuptools_clone).
     "setuptools>=84.0.0",
     "spdx-python-model==0.0.6",
     "tomli>=2.4.1; python_version<'3.11'",
@@ -104,7 +109,7 @@ ai = [
 # (pitloom.core._models_wheel_build_and_read). Optional -- the mechanism
 # executes third-party build-time code, and is a categorically heavier,
 # opt-in mechanism, unlike the mandatory Track A backend libs above. See
-# working-docs/design/non-hatchling-file-discovery.md's "Dependency
+# working-docs/implementation/non-hatchling-file-discovery.md's "Dependency
 # packaging strategy". pyproject_hooks comes in transitively via build.
 build = ["build>=1.2.2"]
 content-type = ["magika>=1.0.3"]
@@ -127,8 +132,8 @@ safetensors = ["safetensors[numpy]>=0.8.0"]
 validate = ["spdx3-validate>=0.0.7"]
 
 [project.scripts]
-loom = "pitloom.__main__:main"    # default command-line entry point
-pitloom = "pitloom.__main__:main"
+loom = "pitloom.__main__:console_main"    # default command-line entry point
+pitloom = "pitloom.__main__:console_main"
 
 [project.urls]
 homepage = "https://bact.github.io/pitloom/"
@@ -148,20 +153,32 @@ lint = [
     "pylint>=4.0.8",
     "ruff>=0.16.7",
 ]
+# Git pins: neither build is on PyPI. spdx3-validate needs the `model_dir`
+# (offline) build, which still reports 0.0.7; tests/test_conformance_pins.py
+# checks the installed commits equal these.
+conformance = [
+    "ntia-conformance-checker @ git+https://github.com/bact/ntia-conformance-checker.git@2355afcd7ec9af732f80680928849db6008e6e9a",
+    "spdx3-validate @ git+https://github.com/bact/spdx3-validate.git@0e2e3562c4843a46d96eb49ed15de8e672d6ebe7",
+]
 test = [
+    { include-group = "conformance" },
     "build>=1.2.2",                # for the uv_build build-and-read integration test
     "check-wheel-contents>=0.6.3",
     "installer>=1.0.1",
+    "jsonschema>=4.21.1",           # tests validate claim records with it
+    "pyshacl>=0.25.0",              # the SPDX 3.1 draft's relationship rules
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
-    "spdx3-validate>=0.0.7",
+    "rdflib>=7.6.0",                # reads that model
+    "referencing>=0.37.0",          # the $ref registry of jsonschema
     "stav>=0.4.1",
 ]
 typecheck = [
     "mypy>=2.3.1",
     "pyrefly>=1.3.0",
     "pyright>=1.1.414",
+    "types-jsonschema>=4.26.0.20261224",
     "types-PyYAML>=6.0.12.20260906",
     "types-setuptools>=84.0.0.20260812",
 ]
@@ -199,30 +216,50 @@ exclude = [
     ".editorconfig",
     ".gitignore",
     ".markdownlint.json",
+    ".markdownlintignore",
     "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "tests/fixtures/spdx-model",
+    "tests/fixtures/aimodels/coreml/*.mlmodel",
+    "tests/fixtures/aimodels/coreml_compiled/",
+    "tests/fixtures/aimodels/coreml_package/",
+    "tests/fixtures/aimodels/crfsuite/*.crfsuite",
+    "tests/fixtures/aimodels/crfsuite/*.model",
     "tests/fixtures/aimodels/fasttext/*.bin",
     "tests/fixtures/aimodels/fasttext/*.ftz",
+    "tests/fixtures/aimodels/flax/*.msgpack",
     "tests/fixtures/aimodels/gguf/*.gguf",
     "tests/fixtures/aimodels/hdf5/*.h5",
     "tests/fixtures/aimodels/hdf5/*.hdf5",
+    "tests/fixtures/aimodels/hostile/*.h5",
     "tests/fixtures/aimodels/keras/*.keras",
     "tests/fixtures/aimodels/numpy/*.npy",
     "tests/fixtures/aimodels/numpy/*.npz",
     "tests/fixtures/aimodels/onnx/*.onnx",
+    "tests/fixtures/aimodels/openvino/*.bin",
+    "tests/fixtures/aimodels/openvino/*.xml",
+    "tests/fixtures/aimodels/orbax/",
     "tests/fixtures/aimodels/pytorch/*.pt",
     "tests/fixtures/aimodels/pytorch/*.pth",
     "tests/fixtures/aimodels/pytorch_pt2/*.pt2",
+    "tests/fixtures/aimodels/rust_ot/*.ot",
     "tests/fixtures/aimodels/safetensors/*.safetensors",
+    "tests/fixtures/aimodels/tf_savedmodel/",
+    "tests/fixtures/aimodels/tflite/*.tflite",
     "tests/fixtures/croissant/*.json",
     "tests/fixtures/fragments/*.json",
     "tests/fixtures/huggingface-hub/*.txt",
+    "tests/fixtures/lfs-pointers/",
     "tests/fixtures/real-world-projects/",
     "tests/fixtures/real-world-locks/",
+    "tests/fixtures/real-world-extras/",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pitloom"]
-exclude = ["tests/fixtures/"]
+# The agent instruction files stay out of the wheel too, whatever the layout.
+exclude = ["tests/fixtures/", "AGENTS.md", "CLAUDE.md", "GEMINI.md"]
 
 [tool.hatch.version]
 path = "src/pitloom/__about__.py"
@@ -263,10 +300,6 @@ module = "h5py.*"
 ignore_missing_imports = true
 module = "magika.*"
 
-[[tool.mypy.overrides]]
-ignore_missing_imports = true
-module = "py_spdx_license.*"
-
 # safetensors safe_open and sys.modules typing changed across library versions.
 # These modules carry type: ignore comments that may be needed on older versions
 # but become unused on newer ones; suppress the churn.
@@ -288,7 +321,12 @@ type = "person"
 [tool.pylint.main]
 ignore-paths = ["^tests/fixtures/.*$"]
 init-hook = "import sys; sys.path.insert(0, 'src'); sys.path.insert(0, 'examples/sentimentdemo-aibom/src')"
-source-roots = ["src", "examples/sentimentdemo-aibom/src"]
+# "." names test modules in tests/ subfolders (no __init__.py) by dotted path,
+# so their relative imports resolve -- for directory arguments only; a single
+# file argument still gets a bare name (false E0402). Pylint does not descend
+# from the tests/ package into those subfolders: pass them too
+# (`pylint ... tests/ tests/*/`).
+source-roots = ["src", "examples/sentimentdemo-aibom/src", "."]
 
 [tool.pylint.design]
 max-args = 6                 # Target: 5
@@ -309,14 +347,18 @@ addopts = [
     "--import-mode=importlib",
     "-n",
     "auto",
-    "--dist=loadscope",
+    "--dist=worksteal",
     "--strict-markers",
     "--strict-config",
 ]
 pythonpath = ["src"]
 testpaths = ["tests"]
 markers = [
-    "pypi_network: exercises a real network path (opts out of conftest's default socket block)",
+    "network: reaches a real remote host, directly or via a subprocess/library; skips on a network failure (opts out of conftest's default socket block); not run in the default CI job",
+    "platform: the test file depends on the operating system (tests/_platform.py); CI runs only these on Windows and macOS in a pull request",
+    "loopback: talks only to a server the test starts on this machine; runs everywhere (an in-process connection to any other host is refused)",
+    "handed_in_bad_data: the test hands Pitloom a claim or source outcome that breaks a rule, as a library caller or fragment can (tests/conftest.py)",
+    "uncoded_output(*patterns): the test says these lines without a code on purpose (regular expressions searched in each line, tests/_strict_uncoded.py); a pattern matching no line fails",
 ]
 # OpenSSF Best Practices "warnings_strict": promote every runtime warning
 # (DeprecationWarning, ResourceWarning, pytest's own internal warnings,
@@ -329,20 +371,6 @@ filterwarnings = [
     # `loom fragment validate`'s tests) instantiates the deprecated
     # ConjunctiveGraph internally; nothing Pitloom-side to fix.
     "ignore:ConjunctiveGraph is deprecated:DeprecationWarning:rdflib.plugins.parsers.jsonld",
-    # setuptools' own pyproject.toml applier (invoked by
-    # _models_wheel_setuptools.discover(), a real-library-delegation
-    # module that reads a target *project's* pyproject.toml, not
-    # Pitloom's own) warns -- never raises outside pytest -- on legacy
-    # pre-PEP-639 metadata forms a real-world project may still use
-    # (`project.license` as a TOML table, `tool.setuptools.license-files`,
-    # `License ::` trove classifiers). Nothing Pitloom-side to fix: this
-    # is the *target* project's own metadata style, not something
-    # discover() emits. No message component -- multiple distinct
-    # deprecation messages come from this one module for this one class
-    # of legacy metadata, and pinning to setuptools' verbose, multi-line
-    # message text would be far more brittle than scoping to the
-    # category+module setuptools itself uses for exactly this warning.
-    "ignore::setuptools.warnings.SetuptoolsDeprecationWarning:setuptools.config._apply_pyprojecttoml",
 ]
 
 [tool.pylint.messages_control]
@@ -359,7 +387,21 @@ ignored-modules = ["gguf", "magika"]
 
 [tool.pyrefly]
 project-excludes = ["**/tests/fixtures/"]
-search-path = [".", "src", "examples/sentimentdemo-aibom/src"]
+# "src" before ".": a module under src/ must resolve as pitloom.x, never also
+# as src.pitloom.x (two identities for one class -> false bad-argument-type).
+# scripts/manual_cli_checks, scripts/licence_sweep, scripts/content_sweep,
+# scripts/release_sweep and scripts/message_review hold bare sibling imports
+# (`import _harness`).
+search-path = [
+    "src",
+    ".",
+    "examples/sentimentdemo-aibom/src",
+    "scripts/manual_cli_checks",
+    "scripts/licence_sweep",
+    "scripts/content_sweep",
+    "scripts/release_sweep",
+    "scripts/message_review",
+]
 python-version = "3.10.0"
 
 # spdx-python-model uses SHACL-based dynamic class generation: its enum-like
@@ -393,6 +435,9 @@ ignore-missing-imports = [
 # spdx-python-model uses SHACL-based dynamic class generation whose
 # attributes (enum values, spdxId type) are invisible to static analysis.
 # mypy (strict) is the primary type checker; pyright serves as a second opinion.
+# extraPaths replaces the default root, so src stays; scripts/licence_sweep holds
+# the bare-name helpers that scripts/content_sweep imports.
+extraPaths = ["src", "scripts/licence_sweep"]
 reportAttributeAccessIssue = "none"
 reportArgumentType = "none"
 reportAssignmentType = "none"
@@ -420,11 +465,14 @@ known-first-party = ["pitloom"]
 
 [tool.ruff.lint.flake8-bugbear]
 # Frozen dataclass: safe as a shared default argument (B008).
-extend-immutable-calls = ["pitloom.core.build_options.BuildOptions"]
+extend-immutable-calls = [
+    "pitloom.core.build_options.BuildOptions",
+    "pitloom.core.fetch_policy.RemoteFetchPolicy",
+]
 
 [tool.ruff.lint.mccabe]
-# Ratchet ceiling lowered to 14. AGENTS.md target is 10.
-max-complexity = 14
+# Ratchet ceiling lowered to 13. AGENTS.md target is 10.
+max-complexity = 13
 
 [tool.coverage.run]
 branch = true

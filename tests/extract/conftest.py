@@ -1,33 +1,64 @@
+# SPDX-FileContributor: Arthit Suriyawongkul
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: Apache-2.0
+
+"""Shared helpers for the extract tests, including a Hatchling build hook
+factory (pitloom.plugins.hatch)."""
+
+# pylint: disable=protected-access
+
 from __future__ import annotations
 
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
-import hatchling.metadata.core as hatchling_metadata_core  # noqa: E402
+import hatchling.metadata.core as hatchling_metadata_core
 import pytest
-from hatchling.plugin.manager import PluginManager  # noqa: E402
+from hatchling.plugin.manager import PluginManager
 
+from pitloom.core import claim as cm
+from pitloom.core.claim.entry import LegacyEntry
+from pitloom.core.legacy_licence_entry import LicenceForm, legacy_licence_entry
 from pitloom.core.project import ProjectMetadata
-from pitloom.plugins.hatch import (  # noqa: E402
+from pitloom.extract import _license_entries as entries_mod
+from pitloom.plugins.hatch import (
     PitloomBuildHook,
 )
 
-"""Tests for the Pitloom Hatchling build hook (pitloom.plugins.hatch)."""
+#: Each claim and form a licence writer handed to the printer, in order.
+Printed = list[tuple[cm.Claim, LicenceForm]]
 
-pytest.importorskip("hatchling", reason="hatchling is required for hook tests")
+
+@pytest.fixture(name="printed")
+def _printed() -> Iterator[Printed]:
+    """Each claim and form a licence writer hands to the printer."""
+    seen: Printed = []
+
+    def spy(claim: cm.Claim, form: LicenceForm) -> str:
+        seen.append((claim, form))
+        return legacy_licence_entry(claim, form)
+
+    with mock.patch.object(
+        entries_mod, "legacy_licence_entry", autospec=True, side_effect=spy
+    ):
+        yield seen
 
 
 def assert_declared_empty_authors_no_copyright_text(metadata: ProjectMetadata) -> None:
     """Assert the shared contract every ``ProjectMetadata`` producer applies
     to an explicitly declared but empty ``authors`` field: provenance is
     still recorded (presence, not truthiness, gates it -- see AGENTS.md's
-    "tri-state signal" bullet), but with no author to derive a name from,
-    no ``copyright_text`` is inferred.
+    "tri-state signal" bullet). The authors never make a copyright text:
+    with no licence file, there is none, nor its provenance.
     """
     assert metadata.authors == []
     assert "authors" in metadata.provenance
+    assert metadata.copyright_text is None
     assert "copyright_text" not in metadata.provenance
 
 
@@ -56,9 +87,9 @@ def make_hook(
     ``project_metadata``, and ``target_name`` under mangled names and exposes them as
     read-only properties, so we set the mangled attributes directly via
     ``object.__setattr__``.  A bare ``SimpleNamespace`` satisfies
-    ``build_config`` -- ``initialize()`` does not access it (file discovery
-    uses ``WheelBuilder`` directly), but the slot must exist to prevent
-    ``AttributeError`` from base-class property access.
+    ``build_config``: ``initialize()`` reads only its ``sbom_files`` (the project's
+    own SBOM files, none here), and file discovery uses ``WheelBuilder``
+    directly.
 
     ``project_metadata`` is a real ``hatchling.metadata.core.ProjectMetadata`` bound
     to *root*, matching what Hatchling itself passes to a build hook; its
@@ -69,7 +100,9 @@ def make_hook(
     object.__setattr__(hook, "_BuildHookInterface__root", root)
     object.__setattr__(hook, "_BuildHookInterface__config", config)
     object.__setattr__(
-        hook, "_BuildHookInterface__build_config", types.SimpleNamespace()
+        hook,
+        "_BuildHookInterface__build_config",
+        types.SimpleNamespace(sbom_files=[]),
     )
     object.__setattr__(
         hook,
@@ -78,9 +111,15 @@ def make_hook(
     )
     object.__setattr__(hook, "_BuildHookInterface__target_name", target_name)
     hook._staging_dir = None
-    hook._sbom_staging_path = None
-    hook._sbom_filename = "sbom.spdx3.json"
+    hook._remove_staging = None
     return hook
+
+
+def staged_sbom(build_data: dict[str, Any]) -> Path | None:
+    """The SBOM file the hook registered with Hatchling in *build_data*
+    (``build_data["sbom_files"]``), or ``None`` when it registered none."""
+    files = build_data.get("sbom_files") or []
+    return Path(files[-1]) if files else None
 
 
 def write_pyproject(directory: Path, content: str = MINIMAL_PYPROJECT) -> None:
@@ -101,11 +140,12 @@ _FAKE_CORE_DEFAULTS: dict[str, Any] = {
     "requires_python": "",
     "license": "",
     "license_expression": "",
-    "license_files": [],
+    "classifiers": [],
     "keywords": [],
-    "authors_data": {"name": [], "email": []},
+    "authors": [],
     "urls": {},
     "dependencies": [],
+    "optional_dependencies": {},
 }
 
 
@@ -123,21 +163,21 @@ def _fake_hatch_metadata(
     ``_fake_hatch_metadata(core={"license_expression": "MIT"})``.
 
     The fake ``core.config`` (the raw, unprocessed ``[project]`` table --
-    see :func:`pitloom.extract.hatchling._hatchling_field_declared`) gets
+    see :func:`pitloom.extract.project.hatchling._hatchling_field_declared`) gets
     the corresponding ``[project]`` key exactly for whichever fields
     *core* explicitly overrides, mirroring how a real declared field
     would show up in both places at once -- every field
     ``metadata_from_hatchling()`` gates provenance on presence for
-    (``authors``/``urls``/``dependencies``/``keywords``/``license-files``/
-    ``requires-python``), not just ``license_files``.
+    (``authors``/``urls``/``dependencies``/``keywords``/
+    ``requires-python``), not just one of them.
     """
     merged_core = {"raw_name": name, **_FAKE_CORE_DEFAULTS, **(core or {})}
     core_attr_to_config_key = {
-        "authors_data": "authors",
+        "authors": "authors",
         "urls": "urls",
         "dependencies": "dependencies",
+        "optional_dependencies": "optional-dependencies",
         "keywords": "keywords",
-        "license_files": "license-files",
         "requires_python": "requires-python",
     }
     config: dict[str, Any] = {
@@ -247,9 +287,48 @@ __all__ = [
     "annotations",
     "assert_declared_empty_authors_no_copyright_text",
     "hatchling_metadata_core",
+    "licence_pair",
     "make_hook",
     "pytest",
+    "static_metadata",
     "types",
     "write_pyproject",
     "write_pyproject_with_pitloom_config",
 ]
+
+
+def static_metadata(**overrides: object) -> ProjectMetadata:
+    """Static (``pyproject.toml``) metadata for ``pkg`` 1.0.0, its name and
+    version declared, with *overrides* set on it."""
+    base = ProjectMetadata(name="pkg", version="1.0.0")
+    base.provenance["name"] = "Source: pyproject.toml"
+    base.provenance["version"] = "Source: pyproject.toml"
+    for key, value in overrides.items():
+        setattr(base, key, value)
+    return base
+
+
+def _licence_entry(source: str) -> LegacyEntry:
+    """The entry of a licence *source* states, with its claim."""
+    claim = cm.Claim(
+        field=cm.LICENSE_FIELD,
+        source=cm.SourceRef(label=source, kind=cm.KIND_MANIFEST),
+        asserter=cm.ORIGINATOR,
+        basis=cm.DECLARED,
+    )
+    return LegacyEntry.of(f"Source: {source}", claim)
+
+
+def licence_pair(
+    static_licence: str | None, installed_licence: str | None
+) -> tuple[ProjectMetadata, ProjectMetadata]:
+    """``(static, installed)`` metadata for ``pkg`` 1.0.0, each declaring
+    its licence (``None`` is declared but blank)."""
+    static = static_metadata(license_name=static_licence)
+    static.provenance["license"] = _licence_entry("pyproject.toml")
+    installed = ProjectMetadata(
+        name="pkg", version="1.0.0", license_name=installed_licence
+    )
+    installed.provenance["version"] = "Source: pkg.egg-info"
+    installed.provenance["license"] = _licence_entry("pkg.egg-info")
+    return static, installed

@@ -31,6 +31,8 @@ pytest.importorskip(
 from hatchling.builders.wheel import WheelBuilder  # noqa: E402
 
 from pitloom.embed import embed_wheel_sbom  # noqa: E402
+from tests._spdx3_validate import assert_spdx3_valid  # noqa: E402
+from tests.hash_helpers import algorithms  # noqa: E402
 
 # pylint: enable=wrong-import-position
 
@@ -95,8 +97,8 @@ def test_sbom_graph_contains_package(built_wheel: Path) -> None:
     """The SBOM graph must contain a software_Package element for
     sampleproject_hatchling.
 
-    ``metadata_from_hatchling()`` uses ``core.raw_name`` (the un-normalized
-    name), not Hatchling's PEP-503-normalized ``core.name``, so the package
+    ``metadata_from_hatchling()`` uses ``core.raw_name`` (the un-normalised
+    name), not Hatchling's PEP-503-normalised ``core.name``, so the package
     name in the SBOM is "sampleproject_hatchling" -- exactly the spelling
     written in the fixture's ``pyproject.toml`` ``[project] name`` -- matching
     what the CLI (``read_pyproject``) would report for the same project.
@@ -129,10 +131,10 @@ def test_sbom_multiple_creators_and_tools_in_wheel(built_wheel: Path) -> None:
     creation tools, correctly linked from CreationInfo.
 
     Complements ``test_hook_multiple_creators_appear_in_graph`` in
-    ``test_hatch_hook.py``, which asserts the same logical shape via a
-    direct ``BuildHookInterface.initialize()`` call rather than a real
-    ``python -m build`` / Hatchling wheel build -- this test proves the
-    result also lands correctly inside an actual ``.whl`` zip (PEP 770).
+    :mod:`tests.extract.project.test_hatch_hook_creators`, which asserts the
+    same logical shape via a direct ``BuildHookInterface.initialize()`` call
+    rather than a real ``python -m build`` / Hatchling wheel build -- this
+    test proves the result also lands correctly inside an actual ``.whl`` zip (PEP 770).
 
     ``sampleproject-hatchling/pyproject.toml`` declares two creators
     (a Person "Pitloom CI" and an Organization "Sample Project Org") and
@@ -190,14 +192,13 @@ def test_sbom_graph_contains_file_hashes(built_wheel: Path) -> None:
     assert all(e.get("verifiedUsing") for e in files), (
         "Every packaged file must carry a verifiedUsing hash"
     )
-    (hash_obj,) = files[0]["verifiedUsing"]
-    assert hash_obj["algorithm"] == "sha256"
+    assert {tuple(algorithms(e)) for e in files} == {("sha256", "sha512")}
 
 
 def test_sbom_graph_contains_main_package_purl(built_wheel: Path) -> None:
-    """The main package must carry a pkg:pypi PURL (name normalized to
+    """The main package must carry a pkg:pypi PURL (name normalised to
     sampleproject-hatchling per PEP 503), even though the package element's
-    own ``name`` is the un-normalized "sampleproject_hatchling"."""
+    own ``name`` is the un-normalised "sampleproject_hatchling"."""
     with zipfile.ZipFile(built_wheel) as zf:
         (sbom_entry,) = [n for n in zf.namelist() if "/sboms/" in n]
         data = json.loads(zf.read(sbom_entry))
@@ -260,13 +261,7 @@ def test_wheel_sbom_passes_spdx3_validate(built_wheel: Path, tmp_path: Path) -> 
     sbom_file = tmp_path / "embedded.spdx3.json"
     sbom_file.write_bytes(sbom_data)
 
-    res = subprocess.run(
-        [sys.executable, "-m", "spdx3_validate", "--json", str(sbom_file)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, f"spdx3-validate failed: {res.stderr} {res.stdout}"
+    assert_spdx3_valid(sbom_file)
 
 
 def _build_plain_fixture_wheel(tmp_path: Path) -> tuple[Path, Path]:
@@ -334,12 +329,4 @@ def test_post_build_wheel_embedding_integration(tmp_path: Path) -> None:
 
     sbom_file = tmp_path / "post_embedded.spdx3.json"
     sbom_file.write_text(sbom_json, encoding="utf-8")
-    val_res = subprocess.run(
-        [sys.executable, "-m", "spdx3_validate", "--json", str(sbom_file)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert val_res.returncode == 0, (
-        f"spdx3-validate failed: {val_res.stderr} {val_res.stdout}"
-    )
+    assert_spdx3_valid(sbom_file)

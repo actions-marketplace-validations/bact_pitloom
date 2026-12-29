@@ -1,6 +1,6 @@
 ---
 Created: 2026-07-05
-Last-Modified: 2026-09-18
+Last-Modified: 2026-12-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -29,7 +29,7 @@ Pass them through `args` (the Action itself has no dedicated multi-creator
 input):
 
 ```yaml
-- uses: bact/pitloom@v0.19.0
+- uses: bact/pitloom@v0.25.2
   with:
     project-path: "."
     output: "sbom.spdx3.json"
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
-      - uses: bact/pitloom@v0.19.0
+      - uses: bact/pitloom@v0.25.2
         id: pitloom
         with:
           project-path: "."
@@ -87,7 +87,7 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
-      - uses: bact/pitloom@v0.19.0
+      - uses: bact/pitloom@v0.25.2
         with:
           project-path: "."
           python-version: ${{ matrix.python-version }}
@@ -121,6 +121,52 @@ explicitly. The raw echo of `loom`'s output is fenced with `::stop-commands::`
 stdout is redirected to stderr for the rest of the step because the runner
 does not order the two streams against each other.
 
+## URL credentials: inputs and masks
+
+`scripts/action/url-credentials.sh` (builtins only: no python, no external
+program; bash 3.2 and Git Bash) is sourced first by the Generate step.
+
+- `mask_url_secrets` prints one `::add-mask::` per credential-shaped piece of
+  each URL word (`://` or `:/` after a scheme of two or more characters,
+  once an option prefix such as `--model=` and a leading quote are
+  dropped, one rule for both: the detector reads `https:/u:p@h` as a URL;
+  `C:/x` and `123:/x` are paths) in
+  `project-path`, `model`, `args` and `accept-url-credentials`: the user
+  information up to the last `@` before the first `/` (as git reads it),
+  its password, the query and fragment, each `name=value` pair and each
+  value. A quote, bracket, `,` or `;` at either end of a piece is dropped
+  (review: `--x "https://h/r?token=T"` masked `token=T"`, which matched no
+  output printing the URL unquoted). A query value is masked whatever its
+  name (a non-secret value of 6 or more characters is hidden too: the safe
+  direction, no second copy of the detector's name list). A password
+  holding a space is split by the word split and not masked whole (limit).
+  These are the inputs that can hold a URL; `embed-wheel`,
+  `output`, `config`, `id-registry` are paths and `pitloom-version` is
+  prefixed `pitloom==` (no URL). A value is split into lines and then on
+  space and tab (each mask is one line), `%` is written `%25` and a CR
+  `%0D` (the runner decodes both). Pieces under 6 characters are not masked:
+  a mask is a substring rule over the whole log, and `h=1` or `git` would
+  hide every such run.
+- Limits: the runner prints the step's `env:` (the inputs) before the step
+  runs, so a mask covers loom's output and the later steps, never that echo.
+  Only a credential given as `${{ secrets.X }}` is masked from the start.
+  The decoded form of a percent-encoded password is not masked (Pitloom
+  masks its own output).
+- `add_url_credential_args` maps `url-credentials` (`warn` default or empty:
+  no flag; `refuse`: `--refuse-url-credentials`; else `::error::`, exit 1)
+  and `accept-url-credentials` (commas or line breaks; each entry trimmed,
+  shape-checked as `sha256:` and 16 to 64 lowercase hex, the CLI's
+  `FINGERPRINT_RE`, a drift test compares them) into `loom_args`, before the
+  `args` words. A refused entry is masked and its position, never its
+  value, is printed. Default `warn` matches the CLI; the docs recommend
+  `refuse` in CI. `warn` cannot turn off a project's `refuse` (the flag
+  only turns it on).
+- Tests: `tests/scripts/action/test_url_credentials.py`; each decision was
+  mutation-checked (10 mutants, all killed). `shellcheck -x` passes on
+  `scripts/action/*.sh` and on the extracted `run:` block (one older
+  SC2154 on `python_bin`, set by the sourced resolver); `actionlint` does
+  not read action metadata, only `.github/workflows/` (clean).
+
 ## Version pinning and Python selection
 
 **Pitloom version.** With `pitloom-version` empty,
@@ -147,6 +193,14 @@ script and the Generate step: one definition of "which python" (first of
 `python_text` and `require_python`. Only the Generate paths that call Python
 (embed-wheel, `args`) require one, so `install: "false"` with `loom` from pipx
 still works.
+
+**The checked-out project is the current directory.** `python -c` and `-m` take
+modules from it first (a `glob.py`, `pip.py`), so no step starts Python by
+hand: `python_code` (`-I`, standard library only) and `python_module` (drops
+the empty entry of `sys.path` before it imports anything) do, and sourcing the
+file takes the empty and `.` entries off `PATH` and `PYTHONPATH`. One that names
+the workspace in full (`${{ github.workspace }}`) stays: the workflow's author
+wrote it. A test looks for steps that start Python by hand.
 
 **Windows and encoding.** Native Windows Python ends every line with CR, which
 Git Bash `$(...)` keeps. `python_text` strips it and forces UTF-8 stdio; the
@@ -176,8 +230,10 @@ record separator, so empty arguments and embedded newlines survive `$(...)`.
   user's environment on a partial failure.
 
 **Tests.** `.github/workflows/action-selftest-install.yml` runs copies of the
-action whose `__about__.py` carries a fixed published version (`0.18.0`, older
-than latest, so ignoring the pin cannot pass), on ubuntu, macOS and Windows.
+action whose `__about__.py` carries a fixed published version (`0.22.0`, older
+than latest, so ignoring the pin cannot pass; override `0.22.1`), on ubuntu,
+macOS and Windows. Both cap `licenseid` below 0.7; an older release takes
+LicenseID 0.7 and fails to import.
 `tests/scripts/` covers the probe, version reader, resolver, install script and
 the Generate step's `run:` block against stub programs (POSIX only). PR #224's
 runs confirmed the Windows and macOS legs.
@@ -195,3 +251,5 @@ runs confirmed the Windows and macOS legs.
   version as a trailing comment (`actions/checkout@<sha> # v7.0.1`,
   `actions/setup-python@<sha> # v7.0.0`), not by a mutable major-version
   tag.
+- Hardening still open: hash-pinned transitive dependencies, an isolated venv
+  option, lint `scripts/` in CI, `args` edge cases.

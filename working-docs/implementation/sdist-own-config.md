@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-21
-Last-Modified: 2026-09-21
+Last-Modified: 2026-10-08
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -11,7 +11,8 @@ SPDX-License-Identifier: CC0-1.0
 See also: [config-sources.md](config-sources.md) (the rule this completes,
 PR #231), [roadmap.md](../design/roadmap.md) (steps 7-10),
 [canonical-output-followups.md](../design/canonical-output-followups.md)
-(item #2, still open; #1/#3/#4 were folded in here).
+(the questions left open; sorted keys, UTC `Z` and LF were folded in
+here).
 
 ## What was built
 
@@ -25,8 +26,19 @@ the unpacked directory does. Before, `read_project()` returned
   (`<top>/<name>`) `PKG-INFO`, `pyproject.toml` and `setup.cfg`, streams
   everything in 8192-byte chunks, and caps a config member at 1 MiB
   (`CONFIG_MEMBER_MAX_BYTES`; over it is a read failure, below).
+  `PKG-INFO` is kept as its header block only, read as a wheel's
+  `METADATA` is (`wheel_dist_info.read_header_block()`: 16 MiB, 10,000
+  headers; [wheel-identity.md](wheel-identity.md) D3), while the member is
+  still hashed whole. A whole-file byte cap would not bound memory: 16 MiB
+  of one-line headers parses to over 500 MiB. Over a cap: one `WARNING:`,
+  metadata from the root `pyproject.toml` as with no `PKG-INFO` when the
+  sdist has one; without it the metadata fields stay unset.
   `read_sdist()` returns `SdistContents(metadata, files, config,
   config_member)`.
+  `read_sdist()` sorts `files` by `distribution_path`, as `read_wheel()`
+  does: SPDX ids are minted in file order, so archive order must not show
+  in them. The root-member tie between two top-level directories stays
+  decided by archive order.
 - One selection rule for both targets:
   `core/_config_parse.py:select_project_config()` -- the pyproject
   config when `pyproject_config_applies()` (it names the project or
@@ -60,9 +72,9 @@ the unpacked directory does. Before, `read_project()` returned
 
 ## Decisions
 
-1. **`ids-file` and fragments: documented, not warned.** #231's rule: a
+1. **`id-registry` and fragments: documented, not warned.** #231's rule: a
    config *key* a target cannot use is documented; a *flag* warns. The
-   `ids-file` could only name a file inside the archive, so `read_sdist()`
+   `id-registry` could only name a file inside the archive, so `read_sdist()`
    drops it -- and the fragments -- at the source, so the CLI, the
    library, `enrich --project-dir` and `embed-wheel --project-dir` all get
    the same config with no caller-side "explicit or own" branch (the
@@ -127,12 +139,22 @@ runs on every invocation, not only under `-v`.
 ## Found, not fixed here
 
 - **Config-parity findings** (error shapes, `-v` sources, key
-  applicability, `loom.Run` cwd walk-up, id-minting via `ids-file`,
-  unknown keys, repeated warnings, ...) moved to
+  applicability, unknown keys, repeated warnings, ...) moved to
   [config-cascade-parity.md](../design/config-cascade-parity.md), to be
-  fixed together.
-- `[tool.poetry] version = 3` crashes with an uncaught `AttributeError`
-  (`extract/project/poetry.py`); `_try_read_poetry` catches only
-  `ValueError`/`KeyError`.
+  fixed together. `loom.Run`'s cwd walk-up and id-minting via
+  `id-registry` are resolved by PR A2 -- see
+  [config-sources.md](config-sources.md#found-not-fixed-here).
+- `[tool.poetry] version = 3` crashed with an uncaught `AttributeError`:
+  fixed in #254 (wrong-typed keys warn and are ignored).
+- Same class, not fixed: `[project] name = 3` still crashes at
+  `extract/project/pyproject.py`'s `(project_data.get("name") or "").strip()`
+  before `pyproject-metadata` can report the type error.
+- Same class, not fixed: a non-table `[tool]` (`tool = 3`) still crashes
+  with `AttributeError` on `data.get("tool", {}).get(...)` in
+  `extract/project/pyproject_dynamic.py` and `extract/project/pdm.py`
+  (e.g. with `dynamic = ["version"]`). Only reachable with an explicit
+  `--config`/`pitloom_config=`, which skips the `[tool] must be a table`
+  check.
+  #254 guards the Poetry path only (`read_poetry_section()`).
 - The `pitloom._loom_active_run` import cycle: see
   [config-sources.md](config-sources.md#found-not-fixed-here).

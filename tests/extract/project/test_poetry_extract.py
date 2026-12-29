@@ -19,7 +19,15 @@ from pathlib import Path
 import pytest
 
 from pitloom.core.project import ProjectMetadata, merge_project_metadata
-from pitloom.extract.project.poetry import extract_poetry_metadata
+from pitloom.extract.project._poetry_deps import (
+    _convert_caret,
+    _convert_tilde,
+    _poetry_constraint_to_pep440,
+)
+from pitloom.extract.project.poetry import (
+    extract_poetry_metadata,
+    parse_poetry_authors,
+)
 
 from ..conftest import assert_declared_empty_authors_no_copyright_text
 
@@ -101,7 +109,7 @@ def test_extract_missing_section_raises() -> None:
 
 def test_extract_missing_name_raises() -> None:
     data = {"tool": {"poetry": {"version": "1.0"}}}
-    with pytest.raises(ValueError, match="name is required"):
+    with pytest.raises(ValueError, match="has a project name"):
         extract_poetry_metadata(data, Path("."))
 
 
@@ -122,7 +130,6 @@ def test_extract_provenance_sources() -> None:
     assert "tool.poetry.version" in metadata.provenance.get("version", "")
     assert "tool.poetry.description" in metadata.provenance.get("description", "")
     assert "tool.poetry.authors" in metadata.provenance.get("authors", "")
-    assert "inferred_from_authors" in metadata.provenance.get("copyright_text", "")
 
 
 def test_extract_provenance_empty_declared_dependencies() -> None:
@@ -142,29 +149,108 @@ def test_extract_provenance_empty_declared_dependencies() -> None:
     }
     with tempfile.TemporaryDirectory() as d:
         metadata = extract_poetry_metadata(data, Path(d))
-    assert metadata.dependencies == []
-    assert metadata.keywords == []
+    assert not metadata.dependencies
+    assert not metadata.keywords
     assert "dependencies" in metadata.provenance
     assert "keywords" in metadata.provenance
     assert "requires_python" in metadata.provenance
 
 
-def test_extract_non_list_keywords_treated_as_empty() -> None:
-    """A malformed `keywords` value that isn't a list (e.g. a bare string)
-    must resolve to an empty list, not raise or pass the raw value
-    through."""
-    data = {
-        "tool": {
-            "poetry": {
-                "name": "my-pkg",
-                "version": "1.0.0",
-                "keywords": "not-a-list",
-            }
-        }
-    }
-    with tempfile.TemporaryDirectory() as d:
+_STRING_KEYS = (
+    "name",
+    "version",
+    "description",
+    "license",
+    "homepage",
+    "repository",
+    "documentation",
+)
+_LIST_KEYS = ("readme", "authors", "keywords")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [(key, value) for key in _STRING_KEYS for value in (3, ["x"], {"k": "v"})]
+    + [(key, value) for key in _LIST_KEYS for value in (3, [1], {"k": "v"})]
+    + [("authors", "Me <me@example.com>"), ("keywords", "kw")]
+    + [("dependencies", value) for value in (3, ["x"], "requests")],
+)
+def test_extract_wrong_typed_field_warns_and_is_treated_as_absent(
+    key: str, value: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A present-but-wrong-typed [tool.poetry] value warns once, naming the
+    key and file, and is then absent: no crash, no provenance claiming it."""
+    poetry = {"name": "my-pkg", key: value}
+    with tempfile.TemporaryDirectory() as d, caplog.at_level("WARNING"):
+        if key == "name":
+            with pytest.raises(ValueError, match="has a project name"):
+                extract_poetry_metadata({"tool": {"poetry": poetry}}, Path(d))
+        else:
+            metadata = extract_poetry_metadata({"tool": {"poetry": poetry}}, Path(d))
+            assert metadata.name == "my-pkg"
+            assert not any(
+                f"tool.poetry.{key}" in prov for prov in metadata.provenance.values()
+            )
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert f"'{key}' is " in message
+    assert "pyproject.toml" in message
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        ("keywords", 3, "'keywords' is an integer 3, expected an array of strings"),
+        ("keywords", [1], "'keywords' is an array, expected an array of strings"),
+        ("version", [1], "'version' is an array, expected a string"),
+        ("dependencies", ["x", 2], "'dependencies' is an array, expected a table"),
+    ],
+)
+def test_extract_wrong_typed_field_warning_names_the_type(
+    key: str, value: object, expected: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning names the value's TOML type and what the key must be."""
+    data = {"tool": {"poetry": {"name": "p", key: value}}}
+    with tempfile.TemporaryDirectory() as d, caplog.at_level("WARNING"):
+        extract_poetry_metadata(data, Path(d))
+    assert expected in caplog.text
+
+
+def test_extract_wrong_typed_field_quiet_is_silent_but_still_ignored(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = {"tool": {"poetry": {"name": "my-pkg", "version": 3}}}
+    with tempfile.TemporaryDirectory() as d, caplog.at_level("WARNING"):
+        metadata = extract_poetry_metadata(data, Path(d), quiet=True)
+    assert metadata.version is None
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("poetry", ["not-a-table", []])
+def test_extract_non_table_section_warns_and_raises(
+    poetry: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    with (
+        caplog.at_level("WARNING"),
+        pytest.raises(ValueError, match="expected a table"),
+    ):
+        extract_poetry_metadata({"tool": {"poetry": poetry}}, Path("."))
+    assert len(caplog.records) == 1
+    assert "[tool.poetry] is " in caplog.records[0].getMessage()
+
+
+def test_extract_absent_and_empty_string_fields_are_silent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Absent fields and empty strings stay quiet; an empty string still
+    resolves to ``None`` as before."""
+    data = {"tool": {"poetry": {"name": "my-pkg", "version": "", "license": ""}}}
+    with tempfile.TemporaryDirectory() as d, caplog.at_level("WARNING"):
         metadata = extract_poetry_metadata(data, Path(d))
-    assert metadata.keywords == []
+    assert metadata.version is None
+    assert metadata.description is None
+    assert metadata.license_name is None
+    assert not caplog.records
 
 
 def test_extract_provenance_declared_empty_authors_no_copyright_text() -> None:
@@ -208,11 +294,10 @@ def test_extract_provenance_wildcard_python_records_requires_python() -> None:
 
 
 def test_extract_provenance_capitalized_python_key_records_requires_python() -> None:
-    """A capitalized `Python` key (unusual, but _parse_poetry_deps()
+    """A capitalised `Python` key (unusual, but parse_poetry_deps()
     matches it case-insensitively for the *value*) must get the same
     provenance treatment -- a case-sensitive presence check would
-    silently miss it, reopening a narrower version of the misattribution
-    bug the presence-based check exists to close."""
+    silently miss it (the misattribution the presence-based check prevents)."""
     data = {
         "tool": {
             "poetry": {
@@ -260,13 +345,6 @@ def test_poetry_wildcard_python_survives_merge_as_primary() -> None:
 
 def test_convert_caret_and_tilde_edge_cases() -> None:
     """_convert_caret and _convert_tilde handle zero/short/invalid versions."""
-    from pitloom.extract.project.poetry import (
-        _convert_caret,
-        _convert_tilde,
-        _parse_poetry_authors,
-        _poetry_constraint_to_pep440,
-    )
-
     # Caret edge cases
     assert _convert_caret("0") == ">=0"
     assert _convert_caret("0.0") == ">=0.0,<0.1.0"
@@ -282,4 +360,5 @@ def test_convert_caret_and_tilde_edge_cases() -> None:
     assert _poetry_constraint_to_pep440(None) is None
 
     # Authors with invalid string formats
-    assert _parse_poetry_authors([123, "", "   "]) == []
+    # pylint: disable-next=use-implicit-booleaness-not-comparison
+    assert parse_poetry_authors([123, "", "   "]) == []

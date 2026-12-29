@@ -8,7 +8,7 @@
 
 See also:
 - :mod:`tests.assemble.test_embed_cli` for the rest of the CLI surface
-  (embed-wheel / wheel --embed) this module was split from.
+  (embed-wheel / wheel --embed).
 - :mod:`tests.assemble.test_embed_overrides` for overrides and standalone build path.
 - :mod:`tests.assemble.test_embed_core` for core embed logic.
 - :mod:`tests.assemble.test_embed_internals` for low-level ZIP manipulation.
@@ -25,8 +25,9 @@ from pathlib import Path
 
 import pytest
 
-from pitloom import __main__
+from pitloom import __main__, _sbom_format
 from pitloom.assemble import EmbeddedSbomLocation, find_embedded_sbom
+from tests.kv_helpers import records
 
 from .conftest import _make_dummy_wheel, _spdx3_json_with_subject
 
@@ -60,7 +61,7 @@ def test_cli_embed_wheel_verify_flag_passes_on_happy_path(
     assert __main__.main() == 0
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
+    assert records(captured.out, "SBOM")
     assert "WARNING:" not in captured.err
     assert "ERROR:" not in captured.err
 
@@ -99,7 +100,7 @@ def test_cli_embed_wheel_verify_reports_when_post_embed_lookup_fails(
     assert __main__.main() == 1
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
+    assert records(captured.out, "SBOM")
 
 
 def test_cli_embed_wheel_verify_rereads_wheel_from_disk(
@@ -149,8 +150,9 @@ def test_cli_embed_wheel_verify_rereads_wheel_from_disk(
     assert __main__.main() == 0
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
-    assert "on-disk-value.txt doesn't use the recommended" in captured.err
+    assert records(captured.out, "SBOM")
+    assert "ENTRY='on-disk-value.txt': SBOM does not end in .spdx3.json" in captured.err
+    assert "[wheel-sbom-wrong-format]" in captured.err
 
 
 def test_cli_embed_wheel_verify_validate_share_one_disk_lookup(
@@ -178,11 +180,12 @@ def test_cli_embed_wheel_verify_validate_share_one_disk_lookup(
     )
 
     wheel_path = _make_dummy_wheel(tmp_path, "sharedlookup", "1.0.0")
-    sbom_file = tmp_path / "sbom.spdx3.json"
-    # Unrecognized format so --validate WARN-and-skips rather than reaching
-    # spdx3_validate's network-dependent schema fetch -- this test is about
-    # the shared-lookup property, not content validation.
-    sbom_file.write_text("not valid spdx3 json-ld", encoding="utf-8")
+    sbom_file = tmp_path / "sbom.json"
+    # Unrecognized format (valid JSON, not named .spdx3.json) so --validate
+    # WARN-and-skips rather than reaching spdx3_validate's network-dependent
+    # schema fetch -- this test is about the shared-lookup property, not
+    # content validation.
+    sbom_file.write_text('{"foo": "bar"}', encoding="utf-8")
 
     monkeypatch.setattr(
         sys,
@@ -200,7 +203,8 @@ def test_cli_embed_wheel_verify_validate_share_one_disk_lookup(
     assert __main__.main() == 0
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
+    assert records(captured.out, "SBOM")
+    assert "the new SBOM was written" not in captured.err
     assert call_count == 1
 
 
@@ -216,8 +220,6 @@ def test_cli_embed_wheel_verify_validate_share_one_format_detection(
     itself. Without this, a future split of `_run_post_embed_checks` back
     into two independent calls would silently reintroduce the double
     parse with no test failing."""
-    from pitloom import _sbom_format
-
     call_count = 0
     real_detect_sbom_format = _sbom_format.detect_sbom_format
 
@@ -228,18 +230,19 @@ def test_cli_embed_wheel_verify_validate_share_one_format_detection(
 
     # embed_wheel.py/verify_wheel.py/validate_wheel.py all locate+detect via
     # the single shared `_locate_and_detect()` in cli/commands/utils.py, so
-    # patching its one `detect_sbom_format` binding catches a regression
+    # patching its one `detect_sbom_format` binding catches a miscount
     # anywhere in that shared path, not just embed_wheel.py's own call.
     monkeypatch.setattr(
         "pitloom.cli.commands.utils.detect_sbom_format", _counting_detect_sbom_format
     )
 
     wheel_path = _make_dummy_wheel(tmp_path, "sharedformat", "1.0.0")
-    sbom_file = tmp_path / "sbom.spdx3.json"
-    # Unrecognized format so --validate WARN-and-skips rather than reaching
-    # spdx3_validate's network-dependent schema fetch -- this test is about
-    # the shared-detection property, not content validation.
-    sbom_file.write_text("not valid spdx3 json-ld", encoding="utf-8")
+    sbom_file = tmp_path / "sbom.json"
+    # Unrecognized format (valid JSON, not named .spdx3.json) so --validate
+    # WARN-and-skips rather than reaching spdx3_validate's network-dependent
+    # schema fetch -- this test is about the shared-detection property, not
+    # content validation.
+    sbom_file.write_text('{"foo": "bar"}', encoding="utf-8")
 
     monkeypatch.setattr(
         sys,
@@ -257,7 +260,7 @@ def test_cli_embed_wheel_verify_validate_share_one_format_detection(
     assert __main__.main() == 0
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
+    assert records(captured.out, "SBOM")
     assert call_count == 1
 
 
@@ -266,14 +269,12 @@ def test_cli_embed_wheel_validate_flag_fails_on_invalid_sbom(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """--validate runs validate-wheel's own check against the just-embedded
-    wheel. A malformed --sbom still embeds successfully, but --validate
-    catches the problem afterwards and the command exits 1 -- embedding
-    already happened and isn't rolled back."""
+    """A malformed --sbom is refused before anything is written: exit 1, an
+    ``ERROR:``, no ``SBOM=`` line and no SBOM in the wheel."""
     wheel_path = _make_dummy_wheel(tmp_path, "validateflag", "1.0.0")
     sbom_file = tmp_path / "bad.spdx3.json"
     # @context present (so it's detected as spdx3-jsonld and actually
-    # reaches spdx3_validate.validate()) but unrecognized -> UnknownVersionError.
+    # reaches spdx3_validate.validate()) but unrecognised -> UnknownVersionError.
     sbom_file.write_text('{"@context": "bogus", "@graph": []}', encoding="utf-8")
 
     monkeypatch.setattr(
@@ -291,11 +292,11 @@ def test_cli_embed_wheel_validate_flag_fails_on_invalid_sbom(
     assert __main__.main() == 1
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
-    assert "ERROR:" in captured.err
+    assert not records(captured.out, "SBOM")
+    assert "ERROR:" in captured.err and "no wheel was written" in captured.err
 
     with zipfile.ZipFile(wheel_path, "r") as zf:
-        assert any(n.endswith(".spdx3.json") and "/sboms/" in n for n in zf.namelist())
+        assert not any(n.endswith(".spdx3.json") for n in zf.namelist())
 
 
 def test_cli_embed_wheel_validate_flag_skips_unrecognized_format(
@@ -304,10 +305,10 @@ def test_cli_embed_wheel_validate_flag_skips_unrecognized_format(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """--validate against an embedded SBOM with no registered validator
-    for its (unrecognized) format WARNs and skips -- that's not the same
+    for its (unrecognised) format WARNs and skips -- that's not the same
     as failing, so the command still exits 0."""
     wheel_path = _make_dummy_wheel(tmp_path, "skipflag", "1.0.0")
-    sbom_file = tmp_path / "notspdx3.spdx3.json"
+    sbom_file = tmp_path / "notspdx3.json"
     sbom_file.write_text('{"foo": "bar"}', encoding="utf-8")
 
     monkeypatch.setattr(
@@ -325,7 +326,85 @@ def test_cli_embed_wheel_validate_flag_skips_unrecognized_format(
     assert __main__.main() == 0
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
+    assert records(captured.out, "SBOM")
     assert "WARNING:" in captured.err
-    assert "no validator registered" in captured.err
+    assert "no validator for the SBOM's format; not validated" in captured.err
+    assert "[wheel-sbom-unusable]" in captured.err
     assert "ERROR:" not in captured.err
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["valid", "invalid"])
+def test_cli_embed_wheel_validates_a_given_sbom_before_writing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    valid: bool,
+) -> None:
+    """``--sbom FILE --validate``: an invalid file is refused with the wheel
+    untouched; a valid one is embedded."""
+    wheel_path = _make_dummy_wheel(tmp_path, "prevalid", "1.0.0")
+    before = wheel_path.read_bytes()
+    sbom_file = tmp_path / "sbom.spdx3.json"
+    sbom_file.write_text(
+        _spdx3_json_with_subject("prevalid", "1.0.0"), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        "pitloom.cli.commands.embed_wheel.validate_sbom_data",
+        lambda _data, _shown, **_keywords: valid,
+    )
+    monkeypatch.setattr(
+        "pitloom.cli.commands.embed_wheel._run_post_embed_checks",
+        lambda *_a: True,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "loom",
+            "embed-wheel",
+            str(wheel_path),
+            "--sbom",
+            str(sbom_file),
+            "--validate",
+        ],
+    )
+    code = __main__.main()
+    err = capsys.readouterr().err
+    assert (code == 0) is valid
+    assert (wheel_path.read_bytes() == before) is (not valid)
+    assert ("no wheel was written" in err) is (not valid)
+
+
+@pytest.mark.parametrize("case", ["no-validator", "unreadable"])
+def test_cli_embed_wheel_prevalidation_only_refuses_what_it_judged(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """A missing validator is the install hint alone, not a verdict on the
+    file; an unreadable ``--sbom`` is left to the embed, which reports it."""
+    wheel_path = _make_dummy_wheel(tmp_path, "prevalid2", "1.0.0")
+    sbom_file = tmp_path / "sbom.spdx3.json"
+    if case == "no-validator":
+        sbom_file.write_text(
+            _spdx3_json_with_subject("prevalid2", "1.0.0"), encoding="utf-8"
+        )
+        monkeypatch.setitem(sys.modules, "spdx3_validate", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "loom",
+            "embed-wheel",
+            str(wheel_path),
+            "--sbom",
+            str(sbom_file),
+            "--validate",
+        ],
+    )
+    assert __main__.main() == 1
+    err = capsys.readouterr().err
+    assert "is not valid" not in err
+    missing = "install pitloom[validate] [library-missing]"
+    assert (missing in err) is (case == "no-validator")

@@ -1,0 +1,4 @@
+# Uncoded message sites per module: the ratchet baseline of
+# tests/test_message_ratchet.py. A count may fall, never rise.
+# Format: <module> <count>. A module with no uncoded site is absent.
+# Regenerate from the repository root: python -m scripts.message_inventory --write-baseline

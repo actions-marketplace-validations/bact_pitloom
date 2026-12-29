@@ -15,16 +15,17 @@ creator/tool multiplicity, sentimentdemo structure, dependency-name
 parsing, fragments, setup.cfg, and preparsed-metadata tests.
 """
 
-# ruff: noqa: F403, F405
 from __future__ import annotations
 
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 from pitloom.assemble import generate_project_sbom
 from pitloom.core.creation import CreationMetadata
+from tests._licence_route_readers import MIT
+from tests._license_graph import license_elements, license_value
+from tests.fixtures.real_world import requests_license_bytes
 
 from ..conftest import _AI_MODEL_ROOT, _license_relationships
 
@@ -138,10 +139,9 @@ def test_generate_project_sbom_enrich_true_overrides_config() -> None:
 
 
 def test_generate_project_sbom_license_conflict_end_to_end() -> None:
-    """Declared MIT + an independently-detected Apache-2.0 LICENSE file:
-    both hasDeclaredLicense and hasConcludedLicense are emitted (pointing at
-    two distinct license elements), plus one G2 conflict Annotation on the
-    main package."""
+    """Declared MIT + an Apache-2.0 LICENSE file: both are declared (two
+    distinct license elements), none is concluded, plus one G2 conflict
+    Annotation on the main package."""
     pyproject_content = """
 [project]
 name = "test-package"
@@ -151,13 +151,9 @@ license = "MIT"
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         (tmppath / "pyproject.toml").write_text(pyproject_content)
-        (tmppath / "LICENSE").write_text("Apache License\nVersion 2.0" + "x" * 200)
+        (tmppath / "LICENSE").write_bytes(requests_license_bytes())
 
-        with patch(
-            "pitloom.extract._license.detect_license_from_text",
-            return_value="Apache-2.0",
-        ):
-            sbom_json = generate_project_sbom(tmppath)
+        sbom_json = generate_project_sbom(tmppath)
 
         graph = json.loads(sbom_json)["@graph"]
         main_package = next(
@@ -166,19 +162,13 @@ license = "MIT"
             if e.get("type") == "software_Package" and e["name"] == "test-package"
         )
         declared, concluded = _license_relationships(graph, main_package["spdxId"])
-        assert len(declared) == 1
-        assert len(concluded) == 1
+        assert len(declared) == 2
+        assert not concluded
 
-        license_elems = {
-            e["spdxId"]: e
-            for e in graph
-            if e.get("type") == "simplelicensing_SimpleLicensingText"
-        }
-        declared_license = license_elems[declared[0]["to"][0]]
-        concluded_license = license_elems[concluded[0]["to"][0]]
-        assert declared_license["simplelicensing_licenseText"] == "MIT"
-        assert concluded_license["simplelicensing_licenseText"] == "Apache-2.0"
-        assert declared_license["spdxId"] != concluded_license["spdxId"]
+        license_elems = {e["spdxId"]: e for e in license_elements(graph)}
+        assert sorted(
+            str(license_value(license_elems[r["to"][0]])) for r in declared
+        ) == ["Apache-2.0", "MIT"]
 
         annotations = [e for e in graph if e.get("type") == "Annotation"]
         conflict_anns = [
@@ -190,18 +180,15 @@ license = "MIT"
         assert len(conflict_anns) == 1
         statement = json.loads(conflict_anns[0]["statement"])
         assert statement["field"] == "license"
-        roles = {c["role"] for c in statement["candidates"]}
-        assert roles == {"declared", "detected"}
+        slots = {c["slot"] for c in statement["candidate"]}
+        assert slots == {"license_declared"}
 
 
 def test_generate_project_sbom_license_conflict_flags_declared_normalization() -> None:
     """Declared "mit" (valid but non-canonically cased) + a genuinely
     conflicting detected Apache-2.0: the conflict Annotation's declared
-    candidate ``source`` is flagged with the raw value normalize_license_
-    expression() rewrote it from, plus the py-spdx-license version that did
-    it -- wiring the previously-dead _PY_SPDX_LICENSE_VERSION into actual
-    output (not just the case-only-agreement path, which never reaches the
-    conflict branch at all)."""
+    candidate says that its form changed; the
+    case-only-agreement path never reaches the conflict branch."""
     pyproject_content = """
 [project]
 name = "test-package"
@@ -211,13 +198,9 @@ license = "mit"
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         (tmppath / "pyproject.toml").write_text(pyproject_content)
-        (tmppath / "LICENSE").write_text("Apache License\nVersion 2.0" + "x" * 200)
+        (tmppath / "LICENSE").write_bytes(requests_license_bytes())
 
-        with patch(
-            "pitloom.extract._license.detect_license_from_text",
-            return_value="Apache-2.0",
-        ):
-            sbom_json = generate_project_sbom(tmppath)
+        sbom_json = generate_project_sbom(tmppath)
 
         graph = json.loads(sbom_json)["@graph"]
         main_package = next(
@@ -234,12 +217,8 @@ license = "mit"
         ]
         assert len(conflict_anns) == 1
         statement = json.loads(conflict_anns[0]["statement"])
-        declared_candidate = next(
-            c for c in statement["candidates"] if c["role"] == "declared"
-        )
-        assert declared_candidate["value"] == "MIT"
-        assert "Normalized-From: mit" in declared_candidate["source"]
-        assert "Normalizer: py-spdx-license==" in declared_candidate["source"]
+        (stated,) = [c for c in statement["candidate"] if c["value"] == "MIT"]
+        assert stated["change"] == ["form"]
 
 
 def test_generate_project_sbom_license_agrees_no_conflict_annotation() -> None:
@@ -254,13 +233,9 @@ license = "MIT"
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         (tmppath / "pyproject.toml").write_text(pyproject_content)
-        (tmppath / "LICENSE").write_text("MIT License\n\nPermission" + "x" * 200)
+        (tmppath / "LICENSE").write_bytes(MIT)
 
-        with patch(
-            "pitloom.extract._license.detect_license_from_text",
-            return_value="MIT",
-        ):
-            sbom_json = generate_project_sbom(tmppath)
+        sbom_json = generate_project_sbom(tmppath)
 
         graph = json.loads(sbom_json)["@graph"]
         main_package = next(
@@ -275,12 +250,10 @@ license = "MIT"
 
 
 def test_generate_project_sbom_license_case_only_difference_not_a_conflict() -> None:
-    """Regression: a declared `license = "mit"` (valid but non-canonically
-    cased -- kept verbatim since Pitloom never rewrites a bare SPDX id) and
-    an independently-detected canonical "MIT" from the LICENSE file must be
-    recognized as the *same* license, not flagged as G2 conflict. Before the
-    canonicalization fix, this produced a spurious conflict Annotation and
-    two separate license elements for what is one license."""
+    """A declared `license = "mit"` (valid but non-canonically cased, kept
+    verbatim since Pitloom never rewrites a bare SPDX id) and a detected
+    canonical "MIT" from the LICENSE file are the *same* license: no G2
+    conflict Annotation and one licence element."""
     pyproject_content = """
 [project]
 name = "test-package"
@@ -290,13 +263,9 @@ license = "mit"
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         (tmppath / "pyproject.toml").write_text(pyproject_content)
-        (tmppath / "LICENSE").write_text("MIT License\n\nPermission" + "x" * 200)
+        (tmppath / "LICENSE").write_bytes(MIT)
 
-        with patch(
-            "pitloom.extract._license.detect_license_from_text",
-            return_value="MIT",
-        ):
-            sbom_json = generate_project_sbom(tmppath)
+        sbom_json = generate_project_sbom(tmppath)
 
         graph = json.loads(sbom_json)["@graph"]
         main_package = next(
@@ -309,11 +278,9 @@ license = "mit"
         assert len(concluded) == 1
         assert declared[0]["to"][0] == concluded[0]["to"][0]
 
-        license_elems = [
-            e for e in graph if e.get("type") == "simplelicensing_SimpleLicensingText"
-        ]
+        license_elems = license_elements(graph)
         assert len(license_elems) == 1
-        assert license_elems[0]["simplelicensing_licenseText"] == "MIT"
+        assert license_value(license_elems[0]) == "MIT"
 
         annotations = [e for e in graph if e.get("type") == "Annotation"]
         conflict_anns = [
@@ -333,8 +300,8 @@ license = "mit"
 
 
 def test_generate_project_sbom_license_declared_only_no_license_file() -> None:
-    """Declared license, no LICENSE file in the project: unchanged
-    single-relationship behavior (regression check against pre-G2 output)."""
+    """Declared license, no LICENSE file in the project: the one statement
+    is declared and concluded."""
     pyproject_content = """
 [project]
 name = "test-package"
@@ -355,7 +322,15 @@ license = "MIT"
         )
         declared, concluded = _license_relationships(graph, main_package["spdxId"])
         assert len(declared) == 1
-        assert len(concluded) == 0
+        assert len(concluded) == 1
+        assert declared[0]["to"] == concluded[0]["to"]
+        statements = [
+            e["statement"]
+            for e in graph
+            if e.get("type") == "Annotation"
+            and e.get("subject") == main_package["spdxId"]
+        ]
+        assert any('"sole-statement"' in s for s in statements)
 
 
 def test_generate_project_sbom_license_conflict_byte_identical_across_runs() -> None:
@@ -370,21 +345,15 @@ license = "MIT"
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         (tmppath / "pyproject.toml").write_text(pyproject_content)
-        (tmppath / "LICENSE").write_text("Apache License\nVersion 2.0" + "x" * 200)
+        (tmppath / "LICENSE").write_bytes(requests_license_bytes())
 
-        with patch(
-            "pitloom.extract._license.detect_license_from_text",
-            return_value="Apache-2.0",
-        ):
-            creation_metadata = CreationMetadata(
-                creation_datetime="2026-01-01T00:00:00Z"
-            )
-            sbom_json_1 = generate_project_sbom(
-                tmppath, creation_metadata=creation_metadata
-            )
-            sbom_json_2 = generate_project_sbom(
-                tmppath, creation_metadata=creation_metadata
-            )
+        creation_metadata = CreationMetadata(creation_datetime="2026-01-01T00:00:00Z")
+        sbom_json_1 = generate_project_sbom(
+            tmppath, creation_metadata=creation_metadata
+        )
+        sbom_json_2 = generate_project_sbom(
+            tmppath, creation_metadata=creation_metadata
+        )
 
         assert sbom_json_1 == sbom_json_2
 
@@ -392,9 +361,8 @@ license = "MIT"
 def test_generate_project_sbom_dependency_version_conflict_end_to_end() -> None:
     """Declared "requests>=3.0" + a requirements.txt lock pinning
     requests==2.31.0 (doesn't satisfy the declared range): the locked
-    version wins on the package, plus one G2 conflict Annotation on the
-    dependency package -- both candidates role="declared", unlike
-    license's declared/detected."""
+    version wins on the package, plus one conflict Annotation on the
+    dependency package, which passes the range over."""
     pyproject_content = """
 [project]
 name = "test-package"
@@ -425,12 +393,11 @@ dependencies = ["requests>=3.0"]
         ]
         assert len(conflict_anns) == 1
         statement = json.loads(conflict_anns[0]["statement"])
-        assert statement["field"] == "dependency_version"
-        roles = {c["role"] for c in statement["candidates"]}
-        assert roles == {"declared"}
-        values = {c["value"] for c in statement["candidates"]}
-        assert values == {">=3.0", "2.31.0"}
-        assert all("ref" not in c for c in statement["candidates"])
+        assert statement["field"] == "version"
+        assert [(c["value"], c["status"]) for c in statement["candidate"]] == [
+            ("2.31.0", "selected"),
+            (">=3.0", "passed-over"),
+        ]
 
 
 def test_generate_project_sbom_dependency_version_agrees_no_conflict_annotation() -> (

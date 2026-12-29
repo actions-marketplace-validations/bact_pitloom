@@ -7,8 +7,8 @@
 required elements, profile conformance, relationship validity, file
 hashes, and the main package's PyPI PURL.
 
-See also: test_spdx3_compliance_shacl.py -- this module's sibling, split
-from the original test_spdx3_compliance.py.
+See also: test_spdx3_compliance_shacl.py -- the sibling covering SHACL shape
+constraints.
 """
 
 import json
@@ -277,10 +277,11 @@ packages = ["src/hash_test_package"]
         for file_elem in files:
             verified = file_elem.get("verifiedUsing")
             assert verified, f"{file_elem['name']} is missing verifiedUsing"
-            (hash_obj,) = verified
-            assert hash_obj["type"] == "Hash"
-            assert hash_obj["algorithm"] == "sha256"
-            assert _HEX_SHA256_RE.match(hash_obj["hashValue"])
+            sha256, sha512 = verified
+            assert (sha256["type"], sha512["type"]) == ("Hash", "Hash")
+            assert (sha256["algorithm"], sha512["algorithm"]) == ("sha256", "sha512")
+            assert _HEX_SHA256_RE.match(sha256["hashValue"])
+            assert re.fullmatch("[0-9a-f]{128}", sha512["hashValue"])
 
 
 def test_spdx3_main_package_has_pypi_purl() -> None:

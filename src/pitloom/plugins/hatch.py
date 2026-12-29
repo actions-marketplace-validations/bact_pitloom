@@ -3,73 +3,100 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hatchling build hook: embeds an SPDX 3 SBOM in the wheel (PEP 770)."""
+"""Hatchling build hook: embeds an SPDX 3 SBOM in the wheel (PEP 770).
+
+See also: :mod:`pitloom.plugins._hatch_base` (the Hatchling base class),
+:mod:`pitloom.plugins._hatch_config` (the table's validation) and
+:mod:`pitloom.plugins._hatch_document` (the document the SBOM is made from).
+"""
 
 from __future__ import annotations
 
-import dataclasses
 import logging
-import tempfile
-from datetime import datetime, timezone
+import os
+import weakref
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from tempfile import mkdtemp
+from typing import Any, cast
 
-from hatchling.builders.config import BuilderConfig
-from hatchling.builders.hooks.plugin.interface import BuildHookInterface
+from hatchling.builders.wheel import WheelBuilderConfig
 from hatchling.plugin import hookimpl
 from packaging.version import Version
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom._sbom_io import write_text_lf
-from pitloom.assemble.spdx3.creation_info import to_spdx3_datetime
+from pitloom._sbom_io import coded_write, write_text_lf
 from pitloom.assemble.spdx3.document import build as assemble_spdx3
 from pitloom.assemble.spdx3.fragments import merge_fragments
 from pitloom.core.config import PitloomConfig, read_pitloom_config
-from pitloom.core.creation import CreationMetadata, resolve_source_date_epoch
-from pitloom.core.document import DocumentModel
-from pitloom.core.models import get_wheel_files
-from pitloom.enrich import run_enrichers_for_models
-from pitloom.enrich.base import EnrichmentResult
+from pitloom.core.file_names import sbom_file_name
+from pitloom.core.inert_options import HOOK, settle_configured
+from pitloom.core.run_route import run_settings_of
+from pitloom.core.temp_dirs import check_frame, remove_temp_dir
 from pitloom.export.spdx3_json import SPDX3_JSONLD_EXTENSION
-from pitloom.extract._license import resolve_license_file_entries
-from pitloom.extract.binary import find_phantom_dependencies
-from pitloom.extract.project.hatchling import metadata_from_hatchling
-from pitloom.extract.scanner import scan_project_for_ai_models
-from pitloom.ids import resolve_registry
-from pitloom.logging_config import configure_logging
+from pitloom.id_registry import resolve_registry
+from pitloom.logging_config import configure_logging, error_frame, print_error
+from pitloom.messages import (
+    HOOK_FRAME,
+    HOOK_PREFIX,
+    HOOK_STEP_FRAME,
+    SURFACE_HOOK,
+    CodedValueError,
+    advice_surface,
+    code_of,
+    emit,
+    say_summary,
+)
+from pitloom.messages.build import (
+    HOOK_DISABLED_LINE,
+    HOOK_EDITABLE_LINE,
+    HOOK_NO_EFFECT,
+    HOOK_SBOM_STAGED,
+)
+from pitloom.messages.models import (
+    HATCHLING_TOO_OLD_LINE,
+    HATCHLING_VERSION_UNKNOWN_LINE,
+    LIBRARY_UNUSABLE_HATCHLING,
+)
+from pitloom.messages.wheel_sboms import sbom_name_conflict
+from pitloom.plugins._hatch_base import PitloomBuildHookBase
+from pitloom.plugins._hatch_config import validate_config
+from pitloom.plugins._hatch_document import (
+    build_document_model,
+    default_hook_sbom_basename,
+)
 
 log = logging.getLogger(__name__)
 
+#: The name prefix of the directory the SBOM is staged in.
+_STAGING_PREFIX = "pitloom-hatch-"
 
-#: Hatchling only started reading build_data["sbom_files"] -- the mechanism
-#: this hook relies on to place a build-time-generated SBOM at
-#: .dist-info/sboms/ -- in this release (PEP 770). Older Hatchling accepts
-#: the mutated build_data silently and never embeds the file, so the wheel
-#: builds "successfully" with no SBOM and no warning; this must therefore be
-#: checked explicitly rather than left to fail silently.
+
+#: The first Hatchling that reads build_data["sbom_files"], which this hook
+#: uses to place the SBOM at .dist-info/sboms/ (PEP 770). Older Hatchling
+#: accepts the mutated build_data and never embeds the file, so the wheel
+#: builds with no SBOM and no warning: the version is checked explicitly.
 _MIN_HATCHLING_SBOM_VERSION = "1.29.0"
-
-#: Shared prefix for every _check_hatchling_sbom_support() error, so both
-#: failure modes are easy to grep/filter for as one family of error.
-_HATCHLING_ERROR_PREFIX = "Pitloom build hook: Hatchling"
 
 
 def _check_hatchling_sbom_support() -> None:
     """Raise if the running Hatchling can't embed the SBOM via build_data.
 
     Raises:
-        RuntimeError: If Hatchling's installed version can't be determined,
-            or predates :data:`_MIN_HATCHLING_SBOM_VERSION`.
+        pitloom.messages.CodedValueError: (a ``ValueError``)
+            ``library-unusable/hatchling``: Hatchling's installed version
+            can't be determined, or predates
+            :data:`_MIN_HATCHLING_SBOM_VERSION`.
     """
     try:
         installed = Version(_pkg_version("hatchling"))
     except PackageNotFoundError as exc:
-        raise RuntimeError(
-            f"{_HATCHLING_ERROR_PREFIX} version unknown (no package metadata "
-            f"found); requires >= {_MIN_HATCHLING_SBOM_VERSION} for PEP 770 "
-            "SBOM embedding."
+        raise CodedValueError(
+            LIBRARY_UNUSABLE_HATCHLING,
+            line=HATCHLING_VERSION_UNKNOWN_LINE,
+            minimum_version=_MIN_HATCHLING_SBOM_VERSION,
         ) from exc
 
     minimum = Version(_MIN_HATCHLING_SBOM_VERSION)
@@ -77,182 +104,51 @@ def _check_hatchling_sbom_support() -> None:
     # so a pre-release or dev build of the minimum version -- which already
     # has the feature -- isn't rejected for sorting below the final release.
     if installed.release < minimum.release:
-        raise RuntimeError(
-            f"{_HATCHLING_ERROR_PREFIX} {installed} too old for PEP 770 SBOM "
-            f"embedding (requires >= {_MIN_HATCHLING_SBOM_VERSION}); "
-            "upgrade Hatchling."
+        raise CodedValueError(
+            LIBRARY_UNUSABLE_HATCHLING,
+            line=HATCHLING_TOO_OLD_LINE,
+            version=str(installed),
+            minimum_version=_MIN_HATCHLING_SBOM_VERSION,
         )
 
 
-def _resolve_build_datetime(pitloom_config: PitloomConfig) -> str:
-    """Resolve the ``builtTime`` stamped on the main package.
+def _report_failure(exc: Exception) -> None:
+    """Print the one ``ERROR:`` line of a failed hook run, as the CLI's
+    handler does: *exc*'s own text and code after the hook's frame, named
+    here since the run's :func:`~pitloom.logging_config.error_frame` has
+    closed when the failure reaches the hook's catch-all."""
+    print_error(
+        str(exc) or type(exc).__name__,
+        code=code_of(exc),
+        frame=HOOK_FRAME.render({}),
+    )
 
-    Priority: a pinned ``[tool.pitloom.creation]`` ``creation-datetime``
-    (a deliberate, explicit pin -- more specific than an ambient env var,
-    so it wins), then the standard reproducible-builds ``SOURCE_DATE_EPOCH``
-    environment variable, then the current UTC time.  With either of the
-    first two, repeated builds of unchanged sources produce byte-identical
-    SBOMs (and therefore byte-identical wheels).
+
+def _stage_sbom_file(sbom_json: str, sbom_filename: str) -> tuple[Path, Path]:
+    """Write the canonical SBOM to a new temporary staging directory; return
+    the directory and the file.
+
+    Not a context manager: the directory must outlive initialize() and be
+    removed in finalize(), after the wheel is packaged (or, when Hatchling
+    never calls it, by a ``weakref.finalize`` of the hook), by
+    :func:`~pitloom.core.temp_dirs.remove_temp_dir`, which never raises
+    (``TemporaryDirectory.cleanup()`` raises when a file is still held open
+    on Windows, failing a build whose wheel is already written).
     """
-    if pitloom_config.creation_datetime:
-        return pitloom_config.creation_datetime
-    epoch_dt = resolve_source_date_epoch()
-    if epoch_dt is not None:
-        return to_spdx3_datetime(epoch_dt).isoformat()
-    return to_spdx3_datetime(datetime.now(timezone.utc)).isoformat()
-
-
-def _build_creation_metadata(pitloom_config: PitloomConfig) -> CreationMetadata:
-    """Build creation metadata from ``[[tool.pitloom.creator]]`` /
-    ``[[tool.pitloom.creation-tool]]`` / ``[tool.pitloom.creation]``.
-
-    Unset fields fall through to :class:`CreationMetadata`'s own defaults --
-    no named creators (the assembler emits the ``SoftwareAgent`` "Pitloom")
-    and ``tools`` -> ``[Pitloom]`` -- matching the CLI.
-    """
-    comment = pitloom_config.creation_comment
-    return dataclasses.replace(
-        pitloom_config.creation_metadata,
-        creation_comment=(
-            comment
-            if comment is not None
-            else "Generated via Pitloom Hatchling build hook (PEP 770)"
-        ),
-        build_datetime=_resolve_build_datetime(pitloom_config),
-    )
-
-
-def _build_document_model(
-    project_dir: Path,
-    hatch_metadata: Any,
-    pitloom_config: PitloomConfig,
-) -> tuple[DocumentModel, str | None, list[list[EnrichmentResult]]]:
-    """Load project metadata and assemble the format-neutral document.
-
-    Project metadata (name, version, dependencies, license, urls, authors)
-    comes from Hatchling's own resolved ``hatch_metadata`` -- not from
-    re-parsing ``pyproject.toml`` -- so dynamic fields (e.g. a ``hatch-vcs``
-    version, or dependencies added by ``hatch-requirements-txt``) are
-    correctly reflected in the SBOM.
-
-    Also runs enrichment for each discovered AI model, gated by the
-    project's own ``[tool.pitloom] enrich`` (no separate hook-level key,
-    same "one config surface" rule ``_validate_config`` already enforces
-    for creator/tool/fragment settings) -- uses the same
-    ``run_enrichers_for_models()`` helper ``generate_project_sbom()``
-    (``src/pitloom/assemble/__init__.py``) does, so the build hook
-    produces the same N3/E1/E2 artifacts ``loom project`` would for the
-    same project.
-    """
-    metadata = metadata_from_hatchling(hatch_metadata, project_dir)
-    creation_metadata = _build_creation_metadata(pitloom_config)
-    # build_options stays at its default (--allow-build not given): this
-    # is the Hatchling build hook, so the backend is Hatchling by
-    # construction -- never a build-and-read candidate -- so the
-    # returned cleanup is always a no-op; call it immediately rather
-    # than threading it further.
-    merkle_root, project_files, _cleanup = get_wheel_files(
-        project_dir,
-        scan_file_headers=pitloom_config.extract_file_header,
-        detect_content_type=pitloom_config.content_type.enabled,
-        content_type_method=pitloom_config.content_type.method,
-        content_type_overrides=pitloom_config.content_type.overrides,
-        # This *is* the Hatchling build hook -- the backend is Hatchling
-        # by construction, so skip the pyproject.toml re-parse and
-        # backend-detection get_wheel_files would otherwise do to figure
-        # out what this call site already knows.
-        assume_backend="hatchling",
-    )
-    _cleanup()
-    # Same static-walk-vs-real-build gap as generate_project_sbom() (see
-    # pitloom.assemble._generators) -- get_wheel_files() never reproduces
-    # the `.dist-info/licenses/...` entries a real build's
-    # WheelBuilder.add_licenses() would add for `[project.license-files]`.
-    project_files = project_files + resolve_license_file_entries(
-        project_dir, metadata.name, metadata.version, metadata.license_files
-    )
-    metadata.files = project_files
-    ai_models = scan_project_for_ai_models(project_dir, project_files)
-    phantom_deps = find_phantom_dependencies(project_files)
-    enrichment_results_by_model = run_enrichers_for_models(
-        ai_models, pitloom_config.enrich, project_dir
-    )
-    document = DocumentModel(
-        project=metadata,
-        creation_metadata=creation_metadata,
-        ai_models=ai_models,
-        phantom_dependencies=phantom_deps,
-    )
-    return document, merkle_root, enrichment_results_by_model
-
-
-def _default_sbom_basename(hatch_metadata: Any) -> str:
-    """Derive the default embedded-SBOM basename from package name/version.
-
-    The final wheel filename's platform/ABI/Python tags aren't resolved
-    yet at hook ``initialize()`` time, so this can't reproduce the exact
-    wheel filename -- only ``<name>-<version>``, matching what ``loom
-    project``'s own default (``_resolve_output_path``) uses.
-    """
-    name = hatch_metadata.core.raw_name
-    version = str(hatch_metadata.version) if hatch_metadata.version else None
-    return f"{name}-{version}" if version else name
-
-
-def _stage_sbom_file(
-    sbom_json: str, sbom_filename: str
-) -> tuple[tempfile.TemporaryDirectory[str], Path]:
-    """Write the canonical SBOM to a temporary staging location."""
-    # Not used as a context manager: the directory must outlive initialize()
-    # and be cleaned up in finalize() after the wheel is packaged.
-    # pylint: disable=consider-using-with
-
-    staging_dir = tempfile.TemporaryDirectory()  # noqa: SIM115
-    staging_path = Path(staging_dir.name) / sbom_filename
-    write_text_lf(staging_path, sbom_json)
+    check_frame(HOOK_STEP_FRAME)
+    staging_dir = Path(mkdtemp(prefix=_STAGING_PREFIX))
+    staging_path = staging_dir / sbom_filename
+    try:
+        # A refused write names the staged SBOM as the staged-SBOM line does.
+        with coded_write(sbom_filename):
+            write_text_lf(staging_path, sbom_json)
+    except BaseException:
+        remove_temp_dir(staging_dir, frame=HOOK_STEP_FRAME)
+        raise
     return staging_dir, staging_path
 
 
-if TYPE_CHECKING:
-    # Static shape for type checkers only: the one-parameter interface every
-    # supported Hatchling except 1.32.3 declares. The ignore covers 1.32.3's
-    # two-parameter shape; "unused-ignore" keeps it silent elsewhere. See
-    # _resolve_build_hook_base() below for the base used at runtime.
-    class _PitloomBuildHookBase(
-        BuildHookInterface[BuilderConfig]  # type: ignore[type-arg, unused-ignore]
-    ):
-        """Static shape for type checkers -- see :func:`_resolve_build_hook_base`."""
-
-else:
-    from hatchling.plugin.manager import PluginManager
-
-    def _resolve_build_hook_base() -> type:
-        """Pick the Hatchling ``BuildHookInterface`` base matching the
-        installed Hatchling's actual generic arity (see
-        working-docs/implementation/hatchling-build-hook.md for why this
-        varies by version). ``__parameters__`` is a side-effect-free
-        tuple read, so detecting the arity this way can't itself trigger
-        the subscription ``TypeError`` it works around.
-
-        Raises:
-            RuntimeError: If the arity is neither 1 nor 2.
-        """
-        param_count = len(BuildHookInterface.__parameters__)
-        if param_count == 1:
-            return BuildHookInterface[BuilderConfig]
-        if param_count == 2:
-            return BuildHookInterface[BuilderConfig, PluginManager]
-        raise RuntimeError(
-            f"{_HATCHLING_ERROR_PREFIX} BuildHookInterface has an "
-            f"unexpected number of type parameters ({param_count}); "
-            "Pitloom's Hatchling build hook may need updating for this "
-            "Hatchling version."
-        )
-
-    _PitloomBuildHookBase = _resolve_build_hook_base()
-
-
-class PitloomBuildHook(_PitloomBuildHookBase):
+class PitloomBuildHook(PitloomBuildHookBase):
     """Hatchling build hook that embeds an SPDX 3 SBOM in the wheel.
 
     Activated by adding ``[tool.hatch.build.hooks.pitloom]`` to the project's
@@ -286,9 +182,10 @@ class PitloomBuildHook(_PitloomBuildHookBase):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._staging_dir: tempfile.TemporaryDirectory[str] | None = None
-        self._sbom_staging_path: Path | None = None
-        self._sbom_filename: str = f"sbom{SPDX3_JSONLD_EXTENSION}"
+        self._staging_dir: Path | None = None
+        #: The staging directory's removal, run once: by :meth:`finalize`,
+        #: else when the hook is collected or the process exits.
+        self._remove_staging: Callable[[], object] | None = None
 
     def initialize(self, version: str, build_data: dict[str, Any]) -> None:
         """Generate the SBOM and register it for injection into the wheel.
@@ -297,7 +194,11 @@ class PitloomBuildHook(_PitloomBuildHookBase):
         appended to ``build_data["sbom_files"]``, which Hatchling 1.29.0+
         places at ``.dist-info/sboms/<basename>`` inside the wheel
         (PEP 770).  The temporary staging directory is cleaned up in
-        :meth:`finalize`.
+        :meth:`finalize`.  Any failure is reported once, on one line, as
+        ``ERROR: Pitloom build hook: <reason>`` (`` [code]`` after it when
+        the exception carries a catalogued one) and then raised, failing
+        the build.
+        The ``editable`` variant is skipped with an ``INFO:``.
 
         Args:
             version: The build *variant* (e.g. ``"standard"``/``"editable"``),
@@ -307,40 +208,77 @@ class PitloomBuildHook(_PitloomBuildHookBase):
                 is appended to on success.
 
         Raises:
-            ValueError: If a hook configuration value has an invalid type
-                or is otherwise invalid.
+            ValueError: If a hook configuration value is invalid, the
+                ID registry cannot be loaded, ``SOURCE_DATE_EPOCH`` is not a
+                valid timestamp, or a project ``sbom-files`` entry has the
+                staged SBOM's name.
             FragmentMergeError: If a ``required = true`` SBOM fragment
-                (``[tool.pitloom.fragment]``) is missing or unreadable --
+                (``[tool.pitloom.fragment]``) is missing or unreadable, or a
+                merged reference names nothing or the wrong type --
                 a `ValueError` subclass, propagated uncaught like the
                 other config-validation errors above (see
                 :func:`pitloom.assemble.spdx3.fragments.merge_fragments`).
             FileNotFoundError: If ``pyproject.toml`` is absent from the
                 project root.
-            RuntimeError: If the installed Hatchling's version can't be
-                determined, or predates 1.29.0 and can't embed the SBOM
-                (see :func:`_check_hatchling_sbom_support`).
+            pitloom.messages.CodedValueError: (a ``ValueError``)
+                ``library-unusable/hatchling``: the installed Hatchling's
+                version can't be determined, or predates 1.29.0 and can't
+                embed the SBOM (see :func:`_check_hatchling_sbom_support`).
         """
-        # This process's Python logging config is otherwise whatever
-        # pip/hatchling itself set up (or didn't) -- without this, a
-        # future log.warning() call here would print with no "WARNING: "
-        # prefix, unlike every other Pitloom entry point.
+        # Without this, this process logs with whatever logging config
+        # pip/hatchling set up, and lines lack the "WARNING: " prefix.
         configure_logging()
-        log.debug("Pitloom build hook: build variant %r", version)
+        try:
+            # Each ERROR line said while the SBOM is made carries the hook's
+            # frame (the configured handler writes it), and a line's action
+            # names what pyproject.toml can change (a refused URL value,
+            # the list that accepts it).
+            with error_frame(HOOK_FRAME.render({})), advice_surface(SURFACE_HOOK):
+                self._generate(version, build_data)
+        except Exception as exc:
+            # The one place a failure is reported, as the CLI's handler does;
+            # the re-raise fails the build, with Hatchling's own traceback.
+            _report_failure(exc)
+            raise
+
+    def _generate(self, version: str, build_data: dict[str, Any]) -> None:
+        """:meth:`initialize` without its error report."""
+        log.debug("%sbuild variant %r", HOOK_PREFIX, version)
 
         config = dict(self.config)
-        _validate_config(config)
+        validate_config(config)
 
         if not config.get("enabled", True):
-            log.info("Pitloom build hook: disabled; skipping SBOM generation.")
+            emit(
+                log,
+                HOOK_NO_EFFECT,
+                logging.INFO,
+                line=HOOK_DISABLED_LINE,
+                frame=HOOK_STEP_FRAME,
+            )
             return
 
         if self.target_name != "wheel":
             # PEP 770's .dist-info/sboms/ only applies to wheels; sdists
             # have no such convention, so there is nothing to stage.
-            log.info(
-                "Pitloom build hook: target %r is not 'wheel'; "
-                "skipping SBOM generation.",
-                self.target_name,
+            emit(
+                log,
+                HOOK_NO_EFFECT,
+                logging.INFO,
+                frame=HOOK_STEP_FRAME,
+                target=self.target_name,
+            )
+            return
+
+        if version == "editable":
+            # An editable wheel holds a .pth file, not the project's files:
+            # the SBOM would list files that are not in it.
+            emit(
+                log,
+                HOOK_NO_EFFECT,
+                logging.INFO,
+                line=HOOK_EDITABLE_LINE,
+                frame=HOOK_STEP_FRAME,
             )
             return
 
@@ -348,17 +286,27 @@ class PitloomBuildHook(_PitloomBuildHookBase):
 
         project_dir = Path(self.root)
         pitloom_config: PitloomConfig = read_pitloom_config(
-            project_dir / "pyproject.toml"
+            project_dir / "pyproject.toml", source="pyproject.toml"
         )
-        sbom_basename = pitloom_config.sbom_basename or _default_sbom_basename(
-            self.metadata
+        settle_configured(HOOK, project_dir, pitloom_config)
+        used = pitloom_config.used_sbom_basename()
+        sbom_filename: str = (
+            sbom_file_name(used)
+            if used
+            else f"{default_hook_sbom_basename(self.metadata)}{SPDX3_JSONLD_EXTENSION}"
         )
-        sbom_filename: str = f"{sbom_basename}{SPDX3_JSONLD_EXTENSION}"
+        self._check_name_is_free(sbom_filename, build_data)
 
-        document, merkle_root, enrichment_results_by_model = _build_document_model(
-            project_dir, self.metadata, pitloom_config
+        registry = resolve_registry(
+            None,
+            pitloom_config.id_registry,
+            project_dir,
+            refuse_credentials=pitloom_config.credential_policy.refuse,
         )
-        registry = resolve_registry(project_dir, pitloom_config.ids_file)
+
+        document, merkle_root, enrichment_results_by_model = build_document_model(
+            project_dir, self.metadata, pitloom_config, registry
+        )
 
         exporter = assemble_spdx3(
             document,
@@ -367,14 +315,23 @@ class PitloomBuildHook(_PitloomBuildHookBase):
             registry=registry,
             enrichment_results_by_model=enrichment_results_by_model,
             **pitloom_config.assemble_options,
+            run_settings=run_settings_of(
+                pitloom_config,
+                HOOK,
+                has_registry=registry is not None,
+                build_options=None,
+            ),
         )
-        merge_fragments(project_dir, pitloom_config.fragments, exporter)
+        merged = merge_fragments(project_dir, pitloom_config.fragments, exporter)
 
         # Wheels (and sdists) must always contain a compact, RFC 8785 (JCS)
         # canonical SBOM regardless of the project's [tool.pitloom] pretty
         # setting or any --pretty CLI flag.  Canonicalization is required by
         # the SPDX JSON Serialization Scheme.
-        sbom_json = exporter.to_json(pretty=False)
+        # The pyproject.toml settings only: url-credentials, accept-url-credentials.
+        sbom_json = exporter.to_json(
+            pretty=False, credentials=pitloom_config.credential_policy
+        )
 
         staging_dir, sbom_staging_path = _stage_sbom_file(sbom_json, sbom_filename)
         try:
@@ -382,12 +339,7 @@ class PitloomBuildHook(_PitloomBuildHookBase):
             # .dist-info/sboms/<basename> inside the wheel (PEP 770).
             build_data.setdefault("sbom_files", []).append(str(sbom_staging_path))
 
-            log.info(
-                "Pitloom: staged SBOM %s (%d fragment(s)); "
-                "Hatchling will inject it into .dist-info/sboms/ in the wheel.",
-                sbom_filename,
-                len(pitloom_config.fragments),
-            )
+            say_summary(log, HOOK_SBOM_STAGED, path=sbom_filename, number=merged)
         except Exception:
             # self._staging_dir is assigned only once every step below has
             # succeeded (see finalize()) -- if Hatchling failed to accept
@@ -395,12 +347,43 @@ class PitloomBuildHook(_PitloomBuildHookBase):
             # rather than depend on finalize() being called after a failed
             # initialize(), which Hatchling's own hook contract doesn't
             # guarantee.
-            staging_dir.cleanup()
+            remove_temp_dir(staging_dir, frame=HOOK_STEP_FRAME)
             raise
 
-        self._sbom_filename = sbom_filename
         self._staging_dir = staging_dir
-        self._sbom_staging_path = sbom_staging_path
+        # Hatchling calls finalize() only after the artifact is built: never
+        # with --hooks-only, nor when the build or a later hook fails. The
+        # directory is removed when the hook is collected or the process
+        # exits all the same.
+        self._remove_staging = weakref.finalize(
+            self, remove_temp_dir, staging_dir, frame=HOOK_STEP_FRAME
+        )
+
+    def _check_name_is_free(
+        self, sbom_filename: str, build_data: dict[str, Any]
+    ) -> None:
+        """Raise unless no SBOM Hatchling will place under ``.dist-info/sboms/``
+        is already named *sbom_filename*, ignoring case (the entries of
+        ``sbom-files`` and of other hooks): two would be one archive name
+        twice, and a case-insensitive extraction (Windows, macOS) writes one
+        over the other.
+
+        Raises:
+            pitloom.messages.CodedValueError: (a ``ValueError``)
+                ``sbom-name-conflict``: One is, typically a ``loom project``
+                output of the same default name shipped through
+                ``sbom-files``.
+        """
+        placed = [
+            *cast(WheelBuilderConfig, self.build_config).sbom_files,
+            *build_data.get("sbom_files", []),
+        ]
+        wanted = sbom_filename.casefold()
+        clash = next(
+            (p for p in placed if os.path.basename(p).casefold() == wanted), None
+        )
+        if clash is not None:
+            raise sbom_name_conflict(sbom_filename, clash)
 
     def finalize(
         self,
@@ -408,58 +391,14 @@ class PitloomBuildHook(_PitloomBuildHookBase):
         build_data: dict[str, Any],
         artifact_path: str,
     ) -> None:
-        """Clean up the temporary staging directory."""
-        if self._staging_dir is not None:
-            self._staging_dir.cleanup()
-            self._staging_dir = None
-            self._sbom_staging_path = None
-
-
-#: Keys that moved to [tool.pitloom] / [tool.pitloom.creation] -- one source
-#: of truth shared with the CLI -- mapped to their new location.
-_MOVED_KEYS = {
-    "sbom-basename": "[tool.pitloom] sbom-basename",
-    "fragments": "[tool.pitloom.fragment] files",
-    "creator-name": "[[tool.pitloom.creator]] (key: name)",
-    "creator-email": "[[tool.pitloom.creator]] (key: email)",
-    "creator-type": "[[tool.pitloom.creator]] (key: type)",
-    "creation-tool": "[[tool.pitloom.creation-tool]] (key: name)",
-}
-
-
-def _validate_config(config: dict[str, Any]) -> None:
-    """Validate ``[tool.hatch.build.hooks.pitloom]`` configuration values.
-
-    This section controls only whether the hook runs (``enabled``); all
-    other settings live in ``[tool.pitloom]`` / ``[tool.pitloom.creation]``.
-
-    Raises:
-        ValueError: If ``enabled`` has an unexpected type, a moved key is
-            still present here, or an unknown key is present.
-    """
-    section = "[tool.hatch.build.hooks.pitloom]"
-
-    enabled = config.get("enabled", True)
-    if not isinstance(enabled, bool):
-        raise ValueError(
-            f"{section} 'enabled' must be a boolean (true/false), "
-            f"got {type(enabled).__name__!r}."
-        )
-
-    for key, new_location in _MOVED_KEYS.items():
-        if key in config:
-            raise ValueError(
-                f"{section} {key!r} is no longer supported here; "
-                f"set it under {new_location} instead."
-            )
-
-    unknown = set(config) - {"enabled", *_MOVED_KEYS}
-    if unknown:
-        raise ValueError(
-            f"{section} unknown key(s): {sorted(unknown)!r}. "
-            "Only 'enabled' is supported; all other SBOM settings live in "
-            "[tool.pitloom] / [tool.pitloom.creation]."
-        )
+        """Remove the temporary staging directory; one that cannot be fully
+        removed is one ``WARNING:``, never a failed build. The removal runs
+        once: when Hatchling never calls this (``--hooks-only``, a failed
+        build), it runs when the hook is collected or the process exits."""
+        remove, self._remove_staging = self._remove_staging, None
+        self._staging_dir = None
+        if remove is not None:
+            remove()
 
 
 @hookimpl

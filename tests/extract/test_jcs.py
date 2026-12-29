@@ -13,7 +13,7 @@ RFC 8785 requires:
 
 References:
   - RFC 8785: https://www.rfc-editor.org/rfc/rfc8785
-  - SPDX 3 canonical serialization:
+  - SPDX 3 canonical serialisation:
     https://spdx.github.io/spdx-spec/v3.0.1/serializations/#canonical-serialization
 """
 
@@ -28,6 +28,7 @@ import rfc8785
 
 from pitloom.assemble import generate_project_sbom
 from pitloom.core.creation import CreationMetadata
+from tests.json_text_helpers import without_token_whitespace
 
 # Fixed creation timestamp so every test call with the same pyproject produces
 # identical output.  Without this, datetime.now() makes two successive calls
@@ -150,7 +151,7 @@ def test_compact_output_has_no_extra_whitespace() -> None:
 def test_compact_output_graph_array_order_preserved() -> None:
     """RFC 8785 Section 3.2.2 requires that array element order is not changed.
 
-    The @graph array is pre-sorted by _graph_sort_key before rfc8785.dumps()
+    The @graph array is pre-sorted by graph_sort_key before rfc8785.dumps()
     is applied.  This test verifies that rfc8785 does not disturb the
     intended element order.
     """
@@ -164,7 +165,7 @@ def test_compact_output_graph_array_order_preserved() -> None:
         graph = data["@graph"]
         types = [e["type"] for e in graph]
 
-        # Priority order must be intact after rfc8785 serialization.
+        # Priority order must be intact after rfc8785 serialisation.
         assert types[0] == "CreationInfo", (
             "rfc8785 must not reorder @graph: CreationInfo must be first"
         )
@@ -182,9 +183,8 @@ def test_compact_output_graph_array_order_preserved() -> None:
 def test_pretty_output_keys_sorted() -> None:
     """Pretty output (pretty=True) must also have keys sorted.
 
-    Pretty mode uses json.dumps(sort_keys=True) which satisfies the key
-    ordering requirement.  It is NOT full JCS (it has indentation), but
-    sorted keys make diffs more readable and comparisons more predictable.
+    Pretty mode is the canonical text plus indentation (see
+    ``test_pretty_output_is_the_canonical_text_with_indentation``).
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
@@ -195,6 +195,17 @@ def test_pretty_output_keys_sorted() -> None:
         violations = _keys_sorted_recursive(data)
 
         assert not violations, "\n".join(violations)
+
+
+def test_pretty_output_is_the_canonical_text_with_indentation() -> None:
+    """Pretty differs from compact by whitespace between tokens only."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmppath = Path(tmpdir)
+        (tmppath / "pyproject.toml").write_text(_PYPROJECT)
+        pretty = _sbom_pretty(tmppath)
+        compact = _sbom_compact(tmppath)
+    assert pretty != compact
+    assert without_token_whitespace(pretty) == compact
 
 
 def test_pretty_output_is_not_jcs_canonical() -> None:

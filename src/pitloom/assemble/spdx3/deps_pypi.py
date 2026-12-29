@@ -11,16 +11,33 @@ for whatever installed metadata doesn't cover.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import functools
+import logging
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
-from urllib.parse import quote as url_quote
+from typing import Any, Final
 
 from packaging.utils import canonicalize_name
 
-from pitloom.assemble.spdx3.deps_originator import _extract_name_email_pairs
+from pitloom.assemble.spdx3.deps_originator import dependency_licence_origin
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.locked_hash import HashCandidate
+from pitloom.core.models import is_pypi_name
+from pitloom.core.stand_in_values import UNKNOWN_VERSION
+from pitloom.extract._core_metadata import license_cascade
+from pitloom.extract._core_metadata_license import header_licences, stated_at
+from pitloom.extract._dependency_licences import DependencyLicence
 from pitloom.extract._extract_utils import fetch_json
+from pitloom.extract._license import warn_unless_expression
+from pitloom.extract._license_entries import stated_licence_entry
+from pitloom.extract._redirects import RedirectUnread, lines_kept_in, say_or_keep
+from pitloom.extract.dependency_authors import dependency_originator_pairs
 from pitloom.extract.lock._hash_selection import select_sha256_hash
+from pitloom.extract.remote.pypi_url import PYPI_JSON_API, pypi_json_url
+from pitloom.messages import emit, url_text
+from pitloom.messages.network import REDIRECT_UNREAD_WARNING_LINE, URL_REFUSED
+
+log = logging.getLogger(__name__)
 
 # Best-effort PyPI JSON API fetch timeout -- short enough that a blocked or
 # slow network doesn't meaningfully stall a build; see _fetch_pypi_release_info.
@@ -32,54 +49,73 @@ _PYPI_TIMEOUT_SECONDS = 5.0
 # as absent rather than polluting the license/copyright fields with it.
 _PYPI_LICENSE_FIELD_MAX_LEN = 200
 
+#: Where the record states each of its licences, the classifiers last.
+_PYPI_LICENCE_LOCATIONS: Final = (
+    "info.license_expression",
+    "info.license",
+    "info.classifiers",
+)
+
 # Cap on concurrent PyPI JSON API requests, so a project with hundreds of
 # dependencies doesn't open hundreds of sockets at once.
 _PYPI_MAX_CONCURRENT_FETCHES = 8
 
 
 def _extract_pypi_originator(
-    info: dict[str, Any],
+    info: dict[str, Any], package: str
 ) -> list[tuple[str | None, str | None]]:
-    """Return a list of ``(name, email)`` tuples for a dependency's originator
-    from a PyPI JSON API ``info`` object, or an empty list. Same
-    author-then-maintainer precedence as
-    :func:`~pitloom.assemble.spdx3.deps_originator._resolve_author_or_maintainer`."""
-    for name_key, email_key in (
-        ("author", "author_email"),
-        ("maintainer", "maintainer_email"),
-    ):
-        results = _extract_name_email_pairs(
-            info.get(name_key) or "", info.get(email_key) or ""
-        )
-        if results:
-            return results
-    return []
+    """Return a list of ``(name, email)`` tuples for the dependency
+    *package*'s originator from a PyPI JSON API ``info`` object, or an
+    empty list. Same author-then-maintainer precedence and reading as
+    :func:`~pitloom.assemble.spdx3.deps_originator._resolve_author_or_maintainer`
+    (:func:`~pitloom.extract.dependency_authors.dependency_originator_pairs`)."""
+    return dependency_originator_pairs(
+        package,
+        (("author", "author_email"), ("maintainer", "maintainer_email")),
+        lambda key: _text(info.get(key)),
+    )
 
 
-def _extract_pypi_license(info: dict[str, Any]) -> str | None:
-    """Return a license expression/identifier from a PyPI JSON API ``info``
-    object, or ``None``. Prefers PEP 639 ``license_expression``, then the
-    legacy free-text ``license`` field (skipped if implausibly long -- see
-    :data:`_PYPI_LICENSE_FIELD_MAX_LEN`), then an OSI/other ``License ::``
-    trove classifier.
+def _text(value: Any) -> str | None:
+    """A JSON field as text: ``None`` unless a string."""
+    return value if isinstance(value, str) else None
+
+
+def _extract_pypi_license(info: dict[str, Any], package: str) -> DependencyLicence:
+    """What a PyPI JSON API ``info`` object of the dependency *package*
+    states of its licence; the licence is ``None`` when it states none.
+    Prefers PEP 639 ``license_expression`` (one that is no SPDX expression
+    is text, with a ``WARNING:``), then the legacy free-text
+    ``license`` field (if implausibly long -- see
+    :data:`_PYPI_LICENSE_FIELD_MAX_LEN` -- only read beside it), then an
+    OSI/other ``License ::`` trove classifier, whose provenance says so
+    (``Field: Classifier``).
+
+    ``UNKNOWN``/``NOASSERTION`` (any case) is a placeholder, skipped while
+    looking for a better value; when nothing better exists the first one seen
+    is returned, so the record's "I do not know" is not lost. ``NONE`` is a
+    statement and is returned as any other value.
     """
-    license_expression = (info.get("license_expression") or "").strip()
-    if license_expression and license_expression.upper() != "UNKNOWN":
-        return license_expression
-
-    license_field = (info.get("license") or "").strip()
-    if (
-        license_field
-        and license_field.upper() != "UNKNOWN"
-        and len(license_field) <= _PYPI_LICENSE_FIELD_MAX_LEN
-    ):
-        return license_field
-
-    classifiers: list[str] = info.get("classifiers") or []
-    for classifier in classifiers:
-        if classifier.startswith("License ::"):
-            return classifier.rsplit("::", maxsplit=1)[-1].strip()
-    return None
+    # As recorded: the licence element builder normalises a text's ends.
+    expression = _text(info.get("license_expression")) or None
+    legacy = _text(info.get("license")) or None
+    whole = legacy
+    if legacy and len(legacy.strip()) > _PYPI_LICENSE_FIELD_MAX_LEN:
+        legacy = None
+    listed = info.get("classifiers")
+    classifiers = listed if isinstance(listed, list) else []
+    fields = [expression, legacy]
+    index, licence = license_cascade(fields, classifiers)
+    if index == 0:
+        warn_unless_expression(licence, "license_expression")
+    origin = dependency_licence_origin(PYPI_JSON_API, package)
+    stated = header_licences(
+        [expression, whole], classifiers, origin, _PYPI_LICENCE_LOCATIONS
+    )
+    if index is None:
+        return DependencyLicence(None, stated_licence_entry(origin), stated)
+    picked = stated_at(origin, index, _PYPI_LICENCE_LOCATIONS)
+    return DependencyLicence(licence, stated_licence_entry(picked), stated)
 
 
 def _fetch_pypi_release_info(name: str, version: str | None) -> dict[str, Any] | None:
@@ -87,29 +123,43 @@ def _fetch_pypi_release_info(name: str, version: str | None) -> dict[str, Any] |
     pinned to *version* (the unversioned endpoint returns the latest
     release). Returns ``None`` on any failure -- no network, DNS blocked,
     timeout, non-200, or a malformed response -- so this is always a
-    silent, non-blocking enrichment layer, never a hard requirement.
+    silent, non-blocking enrichment layer, never a hard requirement. Only an
+    answer refused (a redirect to ``ftp``) is a ``WARNING:``.
 
     Delegates the actual fetch to :func:`~pitloom.extract._extract_utils.
     fetch_json` (also used for Croissant metadata) rather than a second
     urlopen/json.loads implementation, so the scheme-restriction and
     HTTP-exception handling only need to be reviewed and gotten right once.
+    The URL is :func:`~pitloom.extract.remote.pypi_url.pypi_json_url`'s, as
+    the PyPI URL target's is: each segment quoted whole, a ``/`` too.
     """
-    path = (
-        f"{url_quote(name)}/{url_quote(version)}/json"
-        if version
-        else f"{url_quote(name)}/json"
-    )
-    url = f"https://pypi.org/pypi/{path}"
+    url = pypi_json_url(name, version or None)
     try:
-        return fetch_json(url, timeout=_PYPI_TIMEOUT_SECONDS)
-    except ValueError:
+        return fetch_json(
+            url, timeout=_PYPI_TIMEOUT_SECONDS, use="for the PyPI release metadata"
+        )
+    except RedirectUnread as exc:
+        warn = functools.partial(emit, log, URL_REFUSED, logging.WARNING)
+        shown = {"url": url_text(url), "target": url_text(exc.target)}
+        say_or_keep(functools.partial(warn, line=REDIRECT_UNREAD_WARNING_LINE, **shown))
+        return None
+    except ValueError as exc:
+        reraise_internal(exc)
         return None
 
 
-def _extract_release_hash(release_info: dict[str, Any]) -> str | None:
-    """Return the hex SHA-256 digest of the release's wheel (preferred),
-    else sdist, else any other artifact, from a PyPI JSON API response --
-    or ``None``.
+def _fetch_keeping_lines(
+    key: tuple[str, str | None], lines: list[Callable[[], object]]
+) -> dict[str, Any] | None:
+    """:func:`_fetch_pypi_release_info` of *key*, its lines kept in *lines*."""
+    with lines_kept_in(lines):
+        return _fetch_pypi_release_info(*key)
+
+
+def _extract_release_hash(release_info: dict[str, Any]) -> HashCandidate | None:
+    """Return the SHA-256 digest, and the keys to it, of the release's wheel
+    (preferred), else sdist, else any other artifact, from a PyPI JSON API
+    response -- or ``None``.
 
     A release commonly ships several ``bdist_wheel`` entries (one per
     platform/ABI tag); picking one deterministically among artifacts of
@@ -123,11 +173,12 @@ def _extract_release_hash(release_info: dict[str, Any]) -> str | None:
     to, having no ``packagetype`` of their own) -- a wheel URL entry
     missing its ``filename`` would otherwise go undetected as a wheel.
     """
-    urls = [u for u in (release_info.get("urls") or []) if isinstance(u, dict)]
-    wheel_candidates: list[tuple[str | None, str]] = []
-    sdist_candidates: list[tuple[str | None, str]] = []
-    other_candidates: list[tuple[str | None, str]] = []
-    for url_entry in urls:
+    wheel_candidates: list[HashCandidate] = []
+    sdist_candidates: list[HashCandidate] = []
+    other_candidates: list[HashCandidate] = []
+    for place, url_entry in enumerate(release_info.get("urls") or []):
+        if not isinstance(url_entry, dict):
+            continue
         digests = url_entry.get("digests")
         if not isinstance(digests, dict):
             continue
@@ -135,7 +186,11 @@ def _extract_release_hash(release_info: dict[str, Any]) -> str | None:
         if not isinstance(digest, str):
             continue
         filename = url_entry.get("filename")
-        candidate = (filename if isinstance(filename, str) else None, digest)
+        candidate = HashCandidate(
+            filename if isinstance(filename, str) else None,
+            digest,
+            ("urls", place, "digests", "sha256"),
+        )
         packagetype = url_entry.get("packagetype")
         if packagetype == "bdist_wheel":
             wheel_candidates.append(candidate)
@@ -159,32 +214,37 @@ def _prefetch_pypi_release_infos(
     with its own TCP+TLS handshake and up to a
     :data:`_PYPI_TIMEOUT_SECONDS` timeout on failure).
 
-    ``version == "unknown"`` is normalized to ``None`` here, matching
+    ``version == "unknown"`` is normalised to ``None`` here, matching
     :func:`_fetch_pypi_release_info`'s own "no pin -> latest release"
     semantics -- so two dependencies that both have an unresolved version
-    share a single fetch instead of one per occurrence.
+    share a single fetch instead of one per occurrence. A name no PyPI
+    project can have (a declaration that does not read) is not asked for. The
+    lines about them are said in the order of name and version.
     """
-    canon_keys: set[tuple[str, str | None]] = {
-        (str(canonicalize_name(name)), version if version != "unknown" else None)
+    pairs: set[tuple[str, str | None]] = {
+        (str(canonicalize_name(name)), version if version != UNKNOWN_VERSION else None)
         for name, version in name_versions
+        if is_pypi_name(name)
     }
+    canon_keys = sorted(pairs, key=lambda key: (key[0], key[1] or ""))
     if not canon_keys:
         return {}
     results: dict[tuple[str, str | None], dict[str, Any] | None] = {}
     with ThreadPoolExecutor(
         max_workers=min(_PYPI_MAX_CONCURRENT_FETCHES, len(canon_keys))
     ) as pool:
-        futures = {
-            pool.submit(_fetch_pypi_release_info, canon_name, norm_ver): (
-                canon_name,
-                norm_ver,
-            )
-            for canon_name, norm_ver in canon_keys
-        }
-        for future, k in futures.items():
+        kept: list[list[Callable[[], object]]] = [[] for _ in canon_keys]
+        futures = [
+            pool.submit(_fetch_keeping_lines, k, lines)
+            for k, lines in zip(canon_keys, kept, strict=True)
+        ]
+        for future, k, lines in zip(futures, canon_keys, kept, strict=True):
             try:
                 results[k] = future.result()
             # pylint: disable-next=broad-exception-caught
-            except Exception:
+            except Exception as exc:
+                reraise_internal(exc)
                 results[k] = None
+            for say in lines:
+                say()
     return results

@@ -29,6 +29,7 @@ import pytest
 
 from pitloom.assemble import generate_project_sbom
 from pitloom.core.creation import CreationMetadata
+from pitloom.core.field_conflict import conflict_candidates
 from pitloom.extract.project import read_project, resolve_project_with_lockfile
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures" / "projects"
@@ -58,14 +59,14 @@ def test_read_project_name_mismatch_rejected_entirely(
     assert metadata.field_conflicts == {}
     assert metadata.version == static_only.version
     assert metadata.description == static_only.description
-    assert "does not match the resolved project name" in with_egg_info_warnings
+    assert "not the project's; ignored" in with_egg_info_warnings
 
 
 def test_read_project_version_conflict_recorded(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Case 2/8: a genuine version *and* requires_python conflict --
-    static wins both, both recorded, one WARNING per field."""
+    """Case 2/8: a genuine version conflict -- static wins, it is recorded,
+    one WARNING; a differing requires_python is no conflict (gap-fill only)."""
     fixture = _FIXTURES / "installed-metadata-conflict"
 
     with caplog.at_level(logging.WARNING):
@@ -73,12 +74,12 @@ def test_read_project_version_conflict_recorded(
 
     assert metadata.version == "1.0.0"
     assert metadata.requires_python == ">=3.10"
-    version_conflict = metadata.field_conflicts["version"]
+    version_conflict = conflict_candidates(metadata.field_conflicts["version"])
     assert [c["value"] for c in version_conflict] == ["1.0.0", "1.0.1"]
     assert {c["role"] for c in version_conflict} == {"declared"}
-    assert "requires_python" in metadata.field_conflicts
-    assert caplog.text.count("disagrees on version") == 1
-    assert caplog.text.count("disagrees on requires_python") == 1
+    assert "requires_python" not in metadata.field_conflicts
+    assert caplog.text.count("version: declared and installed metadata disagree") == 1
+    assert "requires_python: declared and installed" not in caplog.text
 
 
 def test_read_project_pep440_equivalent_no_warning(
@@ -94,16 +95,15 @@ def test_read_project_pep440_equivalent_no_warning(
         metadata, _cfg, _path = read_project(fixture)
 
     assert metadata.field_conflicts == {}
-    assert "disagrees on" not in caplog.text
+    assert "declared and installed metadata disagree" not in caplog.text
     assert metadata.description == "Static description, always wins over Summary."
     assert metadata.keywords == ["static-keyword"]
 
 
 def test_read_project_installed_marker_read_exactly_once() -> None:
-    """Regression: the winning candidate's marker file must be read from
-    disk exactly once per read_project() call -- discovery's own parse
-    (kept in memory on the winning _Candidate) must be reused for
-    reconciliation, not re-read/re-parsed a second time."""
+    """The winning candidate's marker file is read from disk once per
+    read_project() call: discovery's parse (kept on the winning _Candidate)
+    is reused for reconciliation."""
     fixture = _FIXTURES / "installed-metadata-conflict"
     marker_path = next(fixture.glob("*.egg-info/PKG-INFO"))
     original_read_bytes = Path.read_bytes
@@ -146,20 +146,17 @@ def test_read_project_missing_marker_warns_and_is_skipped(
 
     assert metadata.version == "1.0.0"
     assert metadata.field_conflicts == {}
-    assert "exists but has no PKG-INFO" in caplog.text
+    assert "has no PKG-INFO; ignored" in caplog.text
 
 
 def test_read_project_include_installed_metadata_false_prevents_leakage(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Case 14, flag mechanism only: with include_installed_metadata=False,
-    an in-tree conflicting egg-info is never even looked at by
-    read_project() itself. This is a unit-level check of the flag, not a
-    regression test of embed-wheel's real call sites -- see
+    read_project() never looks at an in-tree conflicting egg-info. A
+    unit-level check of the flag; the end-to-end embed-wheel check is
     tests/assemble/test_embed_core.py::
-    test_embed_wheel_sbom_ignores_conflicting_in_tree_egg_info for the
-    actual end-to-end embed-wheel regression (the class CLAUDE.md's "Usage
-    surfaces" section calls out for poetry.lock)."""
+    test_embed_wheel_sbom_ignores_conflicting_in_tree_egg_info."""
     fixture = _FIXTURES / "installed-metadata-conflict"
 
     with caplog.at_level(logging.WARNING):
@@ -167,7 +164,7 @@ def test_read_project_include_installed_metadata_false_prevents_leakage(
 
     assert metadata.version == "1.0.0"
     assert metadata.field_conflicts == {}
-    assert "disagrees on" not in caplog.text
+    assert "declared and installed metadata disagree" not in caplog.text
     assert "egg-info" not in caplog.text
 
 
@@ -209,13 +206,13 @@ def test_resolve_project_with_lockfile_peek_reread_single_warning(
 
     assert metadata.version == "1.0.0"
     assert "version" in metadata.field_conflicts
-    assert caplog.text.count("disagrees on version") == 1
+    assert caplog.text.count("version: declared and installed metadata disagree") == 1
 
 
 def test_generate_project_sbom_field_conflict_byte_identical_across_runs() -> None:
     """Case 16: determinism -- two independent full-document generations
     from the same conflicting input produce byte-identical output,
-    including the G2 conflict Annotation's fixed [static, installed]
+    including the G2 conflict Annotation's fixed [kept, passed over]
     candidate order."""
     fixture = _FIXTURES / "installed-metadata-conflict"
     creation_metadata = CreationMetadata(creation_datetime="2026-01-01T00:00:00Z")
@@ -242,13 +239,13 @@ def test_generate_project_sbom_field_conflict_byte_identical_across_runs() -> No
     ]
     assert len(conflict_anns) == 1
     statement = json.loads(conflict_anns[0]["statement"])
-    assert [c["value"] for c in statement["candidates"]] == ["1.0.0", "1.0.1"]
+    assert [c["value"] for c in statement["candidate"]] == ["1.0.0", "1.0.1"]
 
 
 def test_generate_project_sbom_no_conflict_no_annotation() -> None:
     """No installed-metadata source at all -- no conflict Annotation, no
-    field_conflicts entries (guards against a vacuous "always emits an
-    Annotation" bug)."""
+    field_conflicts entries (guards against an "always emits an
+    Annotation" implementation)."""
     fixture = _FIXTURES / "installed-metadata-agree"
 
     sbom_json = generate_project_sbom(fixture)

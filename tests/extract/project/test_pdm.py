@@ -13,6 +13,7 @@ test_models_wheel_pdm.py for the sibling wheel-discovery module.
 
 import logging
 import subprocess
+from importlib.metadata import version as dist_version
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,16 @@ from pitloom.extract.project.pyproject import read_pyproject
 
 FIXTURES = Path(__file__).parent.parent.parent / "fixtures" / "projects"
 PDM_FIXTURE = FIXTURES / "sampleproject-pdm"
+_TOOL = f"Tool: pdm-backend {dist_version('pdm-backend')}"
+_FILE_ENTRY = (
+    "Source: src/sampleproject_pdm/__init__.py | Kind: package-file | "
+    "Location: __version__ | Asserter: originator | Method: parsed | "
+    f"Technique: module-attribute | {_TOOL} | Basis: declared"
+)
+_SCM_ENTRY = (
+    "Source: scm | Kind: repository | Asserter: sbom-tool | Method: synthesized | "
+    f"Technique: vcs-tag | {_TOOL} | Basis: inferred"
+)
 
 
 def test_resolve_pdm_dynamic_version_from_file() -> None:
@@ -38,7 +49,7 @@ def test_resolve_pdm_dynamic_version_from_file() -> None:
     version, source = resolve_pdm_dynamic_version(PDM_FIXTURE, data, ["version"])
 
     assert version == "0.1.0"
-    assert source == "Source: pyproject.toml | Method: pdm_dynamic_version(file)"
+    assert source == _FILE_ENTRY
 
 
 def test_resolve_pdm_dynamic_version_source_inferred_from_path() -> None:
@@ -49,7 +60,7 @@ def test_resolve_pdm_dynamic_version_source_inferred_from_path() -> None:
     version, source = resolve_pdm_dynamic_version(PDM_FIXTURE, data, ["version"])
 
     assert version == "0.1.0"
-    assert source == "Source: pyproject.toml | Method: pdm_dynamic_version(file)"
+    assert source == _FILE_ENTRY
 
 
 def test_resolve_pdm_dynamic_version_source_unresolvable_without_path() -> None:
@@ -65,13 +76,11 @@ def test_resolve_pdm_dynamic_version_source_unresolvable_without_path() -> None:
 def test_resolve_pdm_dynamic_version_write_to_stripping_scoped_to_scm(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: the ``write_to``/``write_template`` stripping added
-    for ``source = "scm"`` must not also apply to ``source = "file"`` --
-    ``resolve_version_from_file()`` doesn't accept those keywords at
-    all, so a misconfigured ``write_to`` under ``source = "file"``
-    should surface as a normal resolution failure (a ``WARNING:``, not
-    a crash), the same way a real PDM build would reject it -- not be
-    silently stripped and hidden."""
+    """The ``write_to``/``write_template`` stripping for ``source = "scm"`` does
+    not apply to ``source = "file"``: ``resolve_version_from_file()`` does not
+    accept those keywords, so a misconfigured ``write_to`` surfaces as a
+    normal resolution failure (a ``WARNING:``, not a crash), as a real PDM
+    build rejects it, not silently stripped."""
     data = {
         "tool": {
             "pdm": {
@@ -107,14 +116,11 @@ def test_resolve_pdm_dynamic_version_no_config() -> None:
 
 
 def test_resolve_pdm_dynamic_version_scm_with_write_to(tmp_path: Path) -> None:
-    """Regression: ``source = "scm"`` combined with ``write_to`` (a
-    common, documented PDM idiom for auto-embedding a ``_version.py``)
-    must still resolve the version correctly -- previously failed with
-    ``AttributeError: 'Builder' object has no attribute 'target'``
-    because the plain ``Builder`` base class never sets ``target``,
-    which ``resolve_version_from_scm()``'s write path reads. Also
-    verifies no file is written to disk: this is a metadata *read*, so
-    ``write_to`` must never actually create the file it names."""
+    """``source = "scm"`` combined with ``write_to`` (a documented PDM idiom for
+    embedding a ``_version.py``) still resolves the version: the plain
+    ``Builder`` base class sets no ``target``, which
+    ``resolve_version_from_scm()``'s write path reads. No file is written to
+    disk: this is a metadata *read*."""
     project_dir = tmp_path / "proj"
     project_dir.mkdir()
     (project_dir / "pyproject.toml").write_text(
@@ -145,7 +151,7 @@ def test_resolve_pdm_dynamic_version_scm_with_write_to(tmp_path: Path) -> None:
     version, source = resolve_pdm_dynamic_version(project_dir, data, ["version"])
 
     assert version == "1.0.0"
-    assert source == "Source: pyproject.toml | Method: pdm_dynamic_version(scm)"
+    assert source == _SCM_ENTRY
     assert not (project_dir / ".pdm-build").exists()
     assert not (project_dir / "pkg" / "_version.py").exists()
 
@@ -165,7 +171,7 @@ def test_resolve_pdm_dynamic_version_call_source_unresolved(
 
     assert version is None
     assert source is None
-    assert "not resolvable without executing project code" in caplog.text
+    assert "is not resolvable without running project code" in caplog.text
 
 
 def test_read_pyproject_resolves_pdm_dynamic_version() -> None:
@@ -174,9 +180,7 @@ def test_read_pyproject_resolves_pdm_dynamic_version() -> None:
     metadata, _config = read_pyproject(PDM_FIXTURE / "pyproject.toml")
 
     assert metadata.version == "0.1.0"
-    assert metadata.provenance["version"] == (
-        "Source: pyproject.toml | Method: pdm_dynamic_version(file)"
-    )
+    assert metadata.provenance["version"] == _FILE_ENTRY
 
 
 def test_resolve_pdm_dynamic_version_quiet_unresolvable_source(
@@ -217,3 +221,15 @@ def test_resolve_pdm_dynamic_version_quiet_resolution_failure(
     assert version is None
     assert source is None
     assert "failed for" not in caplog.text
+
+
+def test_resolve_pdm_dynamic_version_file_source_without_path(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``source = "file"`` with no string ``path``: nothing to confine, left
+    to pdm-backend, whose failure is warned."""
+    data = {"tool": {"pdm": {"version": {"source": "file"}}}}
+    with caplog.at_level(logging.WARNING):
+        version, source = resolve_pdm_dynamic_version(PDM_FIXTURE, data, ["version"])
+    assert (version, source) == (None, None)
+    assert "PDM dynamic version not resolved" in caplog.text

@@ -7,7 +7,7 @@
 
 Covers mocked and integration tests.
 
-See also: :mod:`tests.extract.test_pytorch_pt2_edge_cases` for graph-io,
+See also: :mod:`tests.extract.ai_model.test_pytorch_pt2_edge_cases` for graph-io,
 format-version, and version-file edge cases split out to stay under the
 project's file-size limit.
 """
@@ -36,6 +36,7 @@ from pitloom.extract.ai_model.pytorch_pt2 import (
     _read_pt2_zip,
     read_pytorch_pt2,
 )
+from tests.extract.ai_model.entry_text import stated
 
 # ---------------------------------------------------------------------------
 # PT2 Archive extractor (mocked / stdlib ZIP)
@@ -62,20 +63,22 @@ def test_read_pytorch_pt2_format(tmp_path: Path) -> None:
     assert meta.format_info.model_format == AiModelFormat.PYTORCH_PT2
 
 
-def test_read_pytorch_pt2_version_file(tmp_path: Path) -> None:
+def test_read_pytorch_pt2_version_file_is_format_version(tmp_path: Path) -> None:
+    # The root ``version`` file is the export schema version, not the model's.
     model_file = tmp_path / "model.pt2"
     model_file.write_bytes(_make_pt2_zip({"version": b"2\n"}))
     meta = read_pytorch_pt2(model_file)
-    assert meta.version == "2"
-    assert "version" in meta.provenance
+    assert meta.version is None and "version" not in meta.provenance
+    assert meta.format_info.format_version == "2"
+    assert meta.provenance["format_version"] == stated("model.pt2", "version")
 
 
 def test_read_pytorch_pt2_archive_contents_in_properties(tmp_path: Path) -> None:
     model_file = tmp_path / "model.pt2"
     model_file.write_bytes(_make_pt2_zip({"version": b"2", "model.pte": b"\x00" * 8}))
     meta = read_pytorch_pt2(model_file)
-    assert "archive_contents" in meta.properties
-    assert "version" in meta.properties["archive_contents"]
+    assert "archive_content" in meta.properties
+    assert "version" in meta.properties["archive_content"]
 
 
 def test_read_pytorch_pt2_metadata_json_name(tmp_path: Path) -> None:
@@ -173,13 +176,21 @@ def test_read_pytorch_pt2_extra_author_in_properties(tmp_path: Path) -> None:
     assert meta.properties.get("author") == "Alice"
 
 
-def test_read_pytorch_pt2_extra_tags_json_array(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("tags", "text"),
+    [(["a", "b"], "a, b"), (["x", True, None, 1], "x, true, null, 1")],
+    ids=["strings", "json-scalars"],
+)
+def test_read_pytorch_pt2_extra_tags_json_array(
+    tmp_path: Path, tags: list[object], text: str
+) -> None:
+    """A tag is spelt as the annotation's element is: JSON's spelling."""
     model_file = tmp_path / "model.pt2"
     model_file.write_bytes(
-        _make_pt2_zip({"mdl/extra/tags": _json.dumps(["a", "b"]).encode()})
+        _make_pt2_zip({"mdl/extra/tags": _json.dumps(tags).encode()})
     )
     meta = read_pytorch_pt2(model_file)
-    assert meta.properties.get("tags") == "a, b"
+    assert meta.properties.get("tags") == text
 
 
 def test_read_pytorch_pt2_malformed_metadata_json_logs_and_name_is_none(
@@ -208,7 +219,7 @@ def test_read_pytorch_pt2_malformed_extra_tags_logs_and_keeps_raw_value(
         meta = read_pytorch_pt2(model_file)
     assert meta.properties.get("tags") == "not a json array"
     assert any(
-        "Failed to parse PT2 extra/tags as JSON" in r.message for r in caplog.records
+        "failed to parse PT2 extra/tags as JSON" in r.message for r in caplog.records
     )
 
 
@@ -234,19 +245,20 @@ def test_read_pt2_extra_files_read_failure_logs_and_returns_none(
     missing extra/name file (falls back to None)."""
     mock_zf = MagicMock()
     mock_zf.namelist.return_value = ["extra/name"]
-    mock_zf.read.side_effect = RuntimeError("bad CRC-32")
+    mock_zf.open.side_effect = RuntimeError("bad CRC-32")
 
     properties: dict[str, str] = {}
     provenance: dict[str, str] = {}
     with caplog.at_level(logging.DEBUG, logger="pitloom.extract.ai_model.pytorch_pt2"):
-        name, description, version, license_expr = _read_pt2_extra_files(
-            mock_zf, "", "Source: model.pt2", properties, provenance
+        name, description, version, license_expr, tags = _read_pt2_extra_files(
+            mock_zf, "", "model.pt2", properties, provenance
         )
 
     assert name is None
     assert description is None
     assert version is None
     assert license_expr is None
+    assert tags is None
     assert "name" not in provenance
     assert any("extra/name" in r.message for r in caplog.records)
 
@@ -254,27 +266,25 @@ def test_read_pt2_extra_files_read_failure_logs_and_returns_none(
 def test_read_pt2_extra_files_model_version_read_failure_logs_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A ZIP member listed as extra/model_version that fails to read is
-    logged exactly once, not twice -- regression test for a bug where
-    version resolution re-read extra/model_version a second time (to pick
-    the provenance key), re-triggering the same read failure and its
-    WARNING a second time for one underlying failure."""
+    """A ZIP member listed as extra/model_version that fails to read is logged
+    exactly once: version resolution does not re-read it to pick the
+    provenance key."""
     mock_zf = MagicMock()
     mock_zf.namelist.return_value = ["extra/model_version"]
-    mock_zf.read.side_effect = RuntimeError("bad CRC-32")
+    mock_zf.open.side_effect = RuntimeError("bad CRC-32")
 
     properties: dict[str, str] = {}
     provenance: dict[str, str] = {}
     with caplog.at_level(logging.DEBUG, logger="pitloom.extract.ai_model.pytorch_pt2"):
-        _, _, version, _ = _read_pt2_extra_files(
-            mock_zf, "", "Source: model.pt2", properties, provenance
+        _, _, version, _, _ = _read_pt2_extra_files(
+            mock_zf, "", "model.pt2", properties, provenance
         )
 
     assert version is None
     assert "version" not in provenance
     matching = [r for r in caplog.records if "extra/model_version" in r.message]
     assert len(matching) == 1
-    assert mock_zf.read.call_count == 1
+    assert mock_zf.open.call_count == 1
 
 
 def test_read_pt2_zip_archive_version_read_failure_logs_and_continues(
@@ -285,12 +295,12 @@ def test_read_pt2_zip_archive_version_read_failure_logs_and_continues(
     None instead of raising."""
     mock_zf = MagicMock()
     mock_zf.namelist.return_value = ["archive_version"]
-    mock_zf.read.side_effect = RuntimeError("bad CRC-32")
+    mock_zf.open.side_effect = RuntimeError("bad CRC-32")
 
     with caplog.at_level(logging.DEBUG, logger="pitloom.extract.ai_model.pytorch_pt2"):
-        result = _read_pt2_zip(mock_zf, "Source: model.pt2")
+        result = _read_pt2_zip(mock_zf, "model.pt2")
 
-    (_, _, _, _, format_version, _, provenance, _, _) = result
+    (_, _, _, _, format_version, _, provenance, _, _, _, _) = result
     assert format_version is None
     assert "format_version" not in provenance
     assert any("archive_version" in r.message for r in caplog.records)
@@ -300,9 +310,15 @@ def test_read_pytorch_pt2_model_json_inputs_outputs(tmp_path: Path) -> None:
     graph = {
         "graph_module": {
             "graph": {
-                "inputs": [{"as_tensor": {"name": "x"}}],
-                "outputs": [{"as_tensor": {"name": "out"}}],
-            }
+                "input": [{"as_tensor": {"name": "x"}}],
+                "output": [{"as_tensor": {"name": "out"}}],
+            },
+            "signature": {
+                "input_specs": [{"user_input": {"arg": {"as_tensor": {"name": "x"}}}}],
+                "output_specs": [
+                    {"user_output": {"arg": {"as_tensor": {"name": "out"}}}}
+                ],
+            },
         }
     }
     model_file = tmp_path / "model.pt2"
@@ -312,8 +328,8 @@ def test_read_pytorch_pt2_model_json_inputs_outputs(tmp_path: Path) -> None:
     meta = read_pytorch_pt2(model_file)
     assert meta.inputs == [{"name": "x"}]
     assert meta.outputs == [{"name": "out"}]
-    assert "inputs" in meta.provenance
-    assert "outputs" in meta.provenance
+    assert "input" in meta.provenance
+    assert "output" in meta.provenance
 
 
 # ---------------------------------------------------------------------------
@@ -380,27 +396,42 @@ def test_detect_root_prefix_edge_cases() -> None:
 def test_read_pt2_meta_entry_model_name_and_invalid_json() -> None:
     """_read_pt2_meta_entry parses model_name key and handles invalid JSON."""
     mock_zf = MagicMock()
-    mock_zf.read.return_value = b'{"model_name": "exec_model"}'
-    name, prov = _read_pt2_meta_entry(mock_zf, "METADATA.json", "Source: test.pt2")
+    mock_zf.open.return_value.__enter__.return_value.read.return_value = (
+        b'{"model_name": "exec_model"}'
+    )
+    prov: dict[str, str] = {}
+    name = _read_pt2_meta_entry(mock_zf, "METADATA.json", "test.pt2", prov)
     assert name == "exec_model"
-    assert prov is not None and "METADATA.json.model_name" in prov
+    assert prov == {"name": stated("test.pt2", "METADATA.json#/model_name")}
 
     # Non-dict JSON
-    mock_zf.read.return_value = b'["not", "a", "dict"]'
-    name2, prov2 = _read_pt2_meta_entry(mock_zf, "METADATA.json", "Source: test.pt2")
-    assert name2 is None
-    assert prov2 is None
+    mock_zf.open.return_value.__enter__.return_value.read.return_value = (
+        b'["not", "a", "dict"]'
+    )
+    assert _read_pt2_meta_entry(mock_zf, "METADATA.json", "test.pt2", prov) is None
+    assert list(prov) == ["name"]  # nothing added by the member that names none
 
 
 def test_read_pt2_zip_large_file_list() -> None:
-    """_read_pt2_zip summarizes archive contents when > 20 members are present."""
+    """_read_pt2_zip summarises archive contents when > 20 members are present."""
     mock_zf = MagicMock()
     mock_zf.namelist.return_value = [f"entry_{i}.bin" for i in range(25)]
-    mock_zf.read.return_value = b""
+    mock_zf.open.return_value.__enter__.return_value.read.return_value = b""
 
-    res = _read_pt2_zip(mock_zf, "Source: test.pt2")
+    res = _read_pt2_zip(mock_zf, "test.pt2")
     properties = res[5]
-    assert "... (25 total)" in properties["archive_contents"]
+    assert "... (25 total)" in properties["archive_content"]
+    raw = res[9]
+    assert raw["raw_metadata"]["archive_content"] == [
+        f"entry_{i}.bin" for i in range(20)
+    ]
+    assert (
+        properties["archive_member_count"]
+        == raw["raw_metadata"]["archive_member_count"]
+    )
+    assert raw["raw_metadata"]["archive_member_count"] == "25"
+    assert raw["raw_metadata_types"] == {"archive_member_count": "integer"}
+    assert "property.archive_member_count" in res[6]
 
 
 def test_read_pytorch_pt2_is_zipfile_oserror(tmp_path: Path) -> None:
@@ -419,31 +450,40 @@ def test_read_pt2_extra_tags_string_fallback() -> None:
     mock_zf.namelist.return_value = ["extra/tags"]
 
     # 1. Valid JSON that is not a list (e.g. dict)
-    mock_zf.read.return_value = b'{"not_a_list": true}'
+    mock_zf.open.return_value.__enter__.return_value.read.return_value = (
+        b'{"not_a_list": true}'
+    )
     props: dict[str, str] = {}
     prov: dict[str, str] = {}
-    _read_pt2_extra_files(mock_zf, "", "Source: test.pt2", props, prov)
+    tags = _read_pt2_extra_files(mock_zf, "", "Source: test.pt2", props, prov)[4]
     assert props.get("tags") == '{"not_a_list": true}'
+    assert tags is None
 
     # 2. Invalid JSON string
-    mock_zf.read.return_value = b"plain_tag_string"
+    mock_zf.open.return_value.__enter__.return_value.read.return_value = (
+        b"plain_tag_string"
+    )
     props2: dict[str, str] = {}
     prov2: dict[str, str] = {}
-    _read_pt2_extra_files(mock_zf, "", "Source: test.pt2", props2, prov2)
+    tags2 = _read_pt2_extra_files(mock_zf, "", "Source: test.pt2", props2, prov2)[4]
     assert props2.get("tags") == "plain_tag_string"
+    assert tags2 is None
 
 
 def test_read_pt2_meta_entry_empty_dict() -> None:
     """_read_pt2_meta_entry returns None when JSON dict lacks name/model_name."""
     mock_zf = MagicMock()
-    mock_zf.read.return_value = b'{"other_key": "val"}'
-    name, prov = _read_pt2_meta_entry(mock_zf, "metadata.json", "Source: test.pt2")
-    assert name is None
-    assert prov is None
+    mock_zf.open.return_value.__enter__.return_value.read.return_value = (
+        b'{"other_key": "val"}'
+    )
+    prov: dict[str, str] = {}
+    assert _read_pt2_meta_entry(mock_zf, "metadata.json", "test.pt2", prov) is None
+    assert not prov
 
 
 def test_read_pt2_zip_rich_metadata_combination() -> None:
-    """_read_pt2_zip parses root version, archive_version, extra/name, and graph io."""
+    """_read_pt2_zip parses archive_version over the root version, extra/name,
+    and graph io."""
     zip_bytes = _make_pt2_zip(
         {
             "version": b"0.9.0",
@@ -453,20 +493,30 @@ def test_read_pt2_zip_rich_metadata_combination() -> None:
             "models/model.json": _json.dumps(
                 {
                     "graph_module": {
-                        "graph": {
-                            "inputs": [
+                        "signature": {
+                            "input_specs": [
                                 "not_a_dict",
-                                {"as_tensor": {"name": "tensor_in"}},
+                                {
+                                    "user_input": {
+                                        "arg": {"as_tensor": {"name": "tensor_in"}}
+                                    }
+                                },
                             ],
-                            "outputs": [{"as_tensor": {"name": "tensor_out"}}],
+                            "output_specs": [
+                                {
+                                    "user_output": {
+                                        "arg": {"as_tensor": {"name": "tensor_out"}}
+                                    }
+                                }
+                            ],
                         }
                     }
                 }
             ).encode("utf-8"),
         }
     )
-    zf = _zipfile.ZipFile(_io.BytesIO(zip_bytes))
-    res = _read_pt2_zip(zf, "Source: test.pt2")
+    with _zipfile.ZipFile(_io.BytesIO(zip_bytes)) as zf:
+        res = _read_pt2_zip(zf, "test.pt2")
 
     name = res[0]
     description = res[1]
@@ -477,8 +527,8 @@ def test_read_pt2_zip_rich_metadata_combination() -> None:
 
     assert name == "overridden_name"
     assert description == "A rich model"
-    assert version == "0.9.0"
-    assert format_version == "2.1.0"
+    assert version is None  # the root ``version`` file is the schema's
+    assert format_version == "2.1.0"  # archive_version wins over it
     assert len(inputs) == 1
     assert inputs[0]["name"] == "tensor_in"
     assert len(outputs) == 1

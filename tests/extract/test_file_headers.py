@@ -7,7 +7,7 @@
 
 import logging
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -21,6 +21,7 @@ from pitloom.extract._file_headers import (
     require_magika_available,
     resolve_content_type_override,
 )
+from pitloom.messages import code_of
 
 
 @pytest.fixture(autouse=True)
@@ -184,13 +185,15 @@ def test_guess_content_type_falls_back_to_extension_when_magika_unavailable(
 def test_guess_content_type_returns_none_when_neither_resolves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unrecognized extension with magika unavailable resolves nothing."""
+    """An unrecognised extension with magika unavailable resolves nothing."""
     monkeypatch.setitem(sys.modules, "magika", cast(ModuleType, None))
     mime_type, method = guess_content_type(b"whatever bytes", "mystery.xyzzy123")
     assert (mime_type, method) == (None, None)
 
 
-def test_guess_content_type_method_extension_skips_magika_even_when_installed() -> None:
+def test_guess_content_type_detector_extension_skips_magika_even_when_installed() -> (
+    None
+):
     """method='extension' never attempts magika, even when it's importable."""
     pytest.importorskip("magika")
     data = b"import os\nprint(os.getcwd())\n" * 5
@@ -199,7 +202,7 @@ def test_guess_content_type_method_extension_skips_magika_even_when_installed() 
     assert mime_type == "text/x-python"
 
 
-def test_guess_content_type_method_magika_same_as_auto_when_available() -> None:
+def test_guess_content_type_detector_magika_same_as_auto_when_available() -> None:
     """method='magika' behaves identically to 'auto' on a per-file basis
     when the package is installed -- the difference is enforced
     separately, up front, by require_magika_available()."""
@@ -210,7 +213,7 @@ def test_guess_content_type_method_magika_same_as_auto_when_available() -> None:
     assert auto_result == magika_result == (auto_result[0], "magika")
 
 
-def test_guess_content_type_method_magika_falls_back_when_unavailable(
+def test_guess_content_type_detector_magika_falls_back_when_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """method='magika' still falls back to the extension guess per-file
@@ -232,13 +235,12 @@ def test_guess_content_type_magika_exception_falls_back_to_extension(
     ONNX runtime state) is caught and logged; detection falls back to the
     stdlib extension guess rather than propagating."""
 
+    # pylint: disable-next=too-few-public-methods
     class _BrokenMagika:
         def identify_bytes(self, data: bytes) -> Any:
             raise RuntimeError("inference session broken")
 
-    monkeypatch.setattr(
-        "pitloom.extract._file_headers._get_magika", lambda: _BrokenMagika()
-    )
+    monkeypatch.setattr("pitloom.extract._file_headers._get_magika", _BrokenMagika)
     with caplog.at_level(logging.DEBUG, logger="pitloom.extract._file_headers"):
         mime_type, method = guess_content_type(b"whatever bytes", "example.py")
 
@@ -263,8 +265,12 @@ def test_require_magika_available_raises_when_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(sys.modules, "magika", cast(ModuleType, None))
-    with pytest.raises(RuntimeError, match="content-type-method 'magika'"):
+    with pytest.raises(ImportError) as caught:
         require_magika_available()
+    assert str(caught.value) == (
+        "required library not installed: magika; install pitloom[content-type]"
+    )
+    assert code_of(caught.value) == "library-missing"
 
 
 # ---------------------------------------------------------------------------
@@ -322,3 +328,23 @@ def test_resolve_content_type_override_is_case_sensitive() -> None:
     a differently-cased path must not match."""
     overrides = (ContentTypeOverride(pattern="*.PNG", content_type="image/png"),)
     assert resolve_content_type_override("assets/logo.png", overrides) is None
+
+
+@pytest.mark.parametrize(
+    ("label", "mime"),
+    [("unknown", "application/octet-stream"), ("empty", "inode/x-empty"), ("py", "")],
+    ids=["unknown", "empty", "no-mime"],
+)
+def test_guess_content_type_inconclusive_magika_falls_back_to_extension(
+    monkeypatch: pytest.MonkeyPatch, label: str, mime: str
+) -> None:
+    """A magika result that is inconclusive (label ``unknown``/``empty``,
+    or no MIME type) is not used; the extension guess answers instead."""
+    verdict = SimpleNamespace(output=SimpleNamespace(label=label, mime_type=mime))
+    fake = SimpleNamespace(identify_bytes=lambda data: verdict)
+    monkeypatch.setattr("pitloom.extract._file_headers._get_magika", lambda: fake)
+
+    assert guess_content_type(b"whatever bytes", "example.py") == (
+        "text/x-python",
+        "extension_guess",
+    )

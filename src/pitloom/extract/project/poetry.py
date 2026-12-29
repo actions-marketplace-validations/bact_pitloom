@@ -38,18 +38,40 @@ Supports Poetry-based projects that declare metadata under ``[tool.poetry]``
 +----------------------------------+----------------------------------+
 | ``dependencies`` (non-python)    | ``dependencies``                 |
 +----------------------------------+----------------------------------+
+| ``extras``                       | ``dependencies`` (tagged         |
+|                                  | ``extra == "x"``)                |
++----------------------------------+----------------------------------+
 
 .. rubric:: Dependency conversion
 
-Poetry uses ``^X.Y`` / ``~X.Y`` version specifiers which are not valid
-PEP 508.  This module converts them to PEP 440 ranges on a best-effort
-basis:
+Each dependency becomes the requirement poetry-core writes for it
+(:mod:`pitloom.extract.project._poetry_requirements`): its version
+constraint, ``extras``, ``git``/``url`` source and ``markers``/``python``/
+``platform`` keys; a ``path`` source is skipped with a ``WARNING:``. The
+``python`` key's own constraint (``requires_python``) is converted on a
+best-effort basis:
 
 * ``^X.Y.Z`` (X > 0) -> ``>=X.Y.Z,<X+1.0.0``
 * ``^0.Y.Z``          -> ``>=0.Y.Z,<0.Y+1.0``
 * ``~X.Y.Z``          -> ``>=X.Y.Z,<X.Y+1.0``
-* ``*``               -> no constraint (package name only)
+* ``*``               -> no constraint
 * Anything else       -> passed through unchanged.
+
+With a non-empty ``[project] optional-dependencies``, no ``[project]
+dependencies`` and neither in ``[project] dynamic``, poetry-core ignores
+the table's dependencies, and so does this module, with a ``WARNING:``.
+
+.. rubric:: Extras
+
+A dependency with ``optional = true`` belongs to no base requirement; it is
+listed once per extra that names it in ``[tool.poetry.extras]``, tagged
+``extra == "x"`` as a built wheel's ``Requires-Dist`` has it. An optional
+dependency named by no extra is dropped with a ``WARNING:`` (Poetry never
+installs it). ``group.*`` tables are not listed (no wheel equivalent).
+
+Wrong-typed keys are dropped first by
+:mod:`pitloom.extract.project._poetry_fields`; ``[tool.poetry.extras]`` is
+read by :mod:`pitloom.extract.project._poetry_extras`.
 
 See Also:
     https://python-poetry.org/docs/pyproject/
@@ -62,14 +84,70 @@ import re
 from pathlib import Path
 from typing import Any
 
+from pitloom.core.field_origin import (
+    FieldOrigin,
+    origin_source,
+    stated_claim_entry,
+)
+from pitloom.core.internal_error import InternalError
+from pitloom.core.placeholder_words import stated_version
 from pitloom.core.project import ProjectMetadata
+from pitloom.core.stated_licence import stated_licences
+from pitloom.extract._core_metadata import (
+    license_or_classifier,
+    stated_licence_classifiers,
+)
 from pitloom.extract._extract_utils import field_declared
-from pitloom.extract._license import (
-    detect_license_for_project,
-    resolve_license_concluded,
+from pitloom.extract.authors import author_entry, states_authors
+from pitloom.extract.project._poetry_deps import parse_poetry_deps
+from pitloom.extract.project._poetry_extras import (
+    drop_ignored_dependencies,
+    drop_ignored_extras,
+    project_lists_used,
+)
+from pitloom.extract.project._poetry_fields import (
+    drop_wrong_typed_fields,
+    is_table,
+    read_poetry_section,
+    warn_wrong_type,
+)
+from pitloom.extract.project._pyproject_fields import (
+    PYPROJECT,
+    pyproject_entry,
+    pyproject_licence_entry,
+    pyproject_source,
+    pyproject_urls_entry,
+)
+from pitloom.extract.project._pyproject_license import project_classifiers
+from pitloom.extract.project._unresolved_version import (
+    poetry_plugin_enabled,
+    poetry_version_is_stand_in,
+    pyproject_version_setting,
+)
+from pitloom.extract.project._version_beside import pkg_info_version
+from pitloom.messages import CodedValueError
+from pitloom.messages.metadata import (
+    METADATA_INVALID,
+    POETRY_NAME_LINE,
+    PROJECT_NAME_MISSING,
+    TYPE_ERROR_LINE,
 )
 
 log = logging.getLogger(__name__)
+
+#: Each ``[tool.poetry]`` URL key, and the label Pitloom gives its URL.
+_POETRY_URL_KEYS = (
+    ("homepage", "Homepage"),
+    ("repository", "Repository"),
+    ("documentation", "Documentation"),
+)
+
+
+def poetry_authors_entry(container: str | None = None) -> str:
+    """The entry of authors read from ``[tool.poetry].authors`` (of the
+    ``pyproject.toml`` in the archive *container*, when given)."""
+    return pyproject_entry("authors", "tool.poetry.authors", container)
+
 
 # Matches "Name <email>", "Name", or "<email>"
 _AUTHOR_RE = re.compile(r"^(?P<name>[^<]*?)\s*(?:<(?P<email>[^>]+)>)?$")
@@ -81,83 +159,126 @@ def extract_poetry_metadata(
     project_dir: Path,
     *,
     quiet: bool = False,
+    lists_read: bool = True,
 ) -> ProjectMetadata:
     """Extract :class:`~pitloom.core.project.ProjectMetadata` from pre-loaded data.
 
     Reads ``[tool.poetry]`` and ``[tool.poetry.dependencies]`` from a
     previously parsed ``pyproject.toml`` dict.  This is the internal entry
     point used by :func:`~pitloom.extract.project.pyproject.read_pyproject` so the
-    file is not read twice.
+    file is not read twice. A key of the wrong type (``version = 3``) is
+    treated as absent with one ``WARNING:``; so is a ``[tool]`` or
+    ``[tool.poetry]`` that is not a table.
 
     Args:
         data: Full parsed ``pyproject.toml`` dict.
-        project_dir: Project root directory -- used for the same license
-            fallback-detection and G2 independent-scan every other project
-            extractor performs; see
-            :func:`~pitloom.extract._license.resolve_license_concluded`'s
-            docstring for why every extractor must call it.
+        project_dir: Project root directory, whose ``pyproject.toml``
+            a line names.
         quiet: Suppress this extraction's own ``WARNING:`` lines (default
             ``False``) -- for a caller re-reading the same, already-read
             *data* a second time; see
             :func:`pitloom.extract.project.read_project`'s own ``quiet``.
+        lists_read: Whether the caller takes the dependency list
+            (:func:`~pitloom.extract.project._poetry_extras.poetry_lists_read`);
+            if not, nothing is said of its entries.
 
     Returns:
         A populated :class:`~pitloom.core.project.ProjectMetadata`.
 
     Raises:
-        ValueError: If ``[tool.poetry]`` is absent or has no ``name``.
+        pitloom.messages.CodedValueError: ``[tool.poetry]`` is not a table
+            (``metadata-invalid``), or neither it nor ``[project]`` has a
+            string ``name`` (``project-name-missing``).
+        pitloom.core.internal_error.InternalError: ``[tool.poetry]`` is
+            absent or empty (the one caller returns before that).
     """
-    poetry: dict[str, Any] = data.get("tool", {}).get("poetry", {})
+    pyproject_path = project_dir / "pyproject.toml"
+    poetry = read_poetry_section(data, pyproject_path, quiet=quiet)
+    if poetry is not None and not is_table(poetry):
+        # The one say of a non-table: the caller does not relay this error.
+        warn_wrong_type(pyproject_path, "[tool.poetry]", poetry, "table", quiet=quiet)
+        raise CodedValueError(
+            METADATA_INVALID,
+            line=TYPE_ERROR_LINE,
+            file=pyproject_path,
+            field="[tool.poetry]",
+            got=poetry,
+            expected="table",
+        )
     if not poetry:
-        raise ValueError("[tool.poetry] section not found in pyproject.toml")
+        # _try_read_poetry, the one caller, returns before it for an absent
+        # or empty table.
+        raise InternalError("extract_poetry_metadata: [tool.poetry] is absent")
+    stated_extras = "extras" in poetry
+    poetry = drop_wrong_typed_fields(poetry, pyproject_path, quiet=quiet)
+    had_extras = "extras" in poetry
+    extras_read = had_extras or not stated_extras
+    poetry = drop_ignored_extras(poetry, data, pyproject_path, quiet=quiet)
+    extras_ignored = had_extras and "extras" not in poetry
+    poetry, deps_ignored = drop_ignored_dependencies(
+        poetry, data, pyproject_path, quiet=quiet
+    )
 
-    name = (poetry.get("name") or "").strip()
-    if not name:
-        raise ValueError("Project name is required in [tool.poetry] section")
+    name, name_field = _poetry_name(poetry, data, pyproject_path)
 
-    version = (poetry.get("version") or "").strip() or None
+    version, sdist_entry = _poetry_version(poetry, data, pyproject_path.parent, name)
     description = (poetry.get("description") or "").strip() or None
 
     readme = _parse_poetry_readme(poetry.get("readme"))
 
-    license_name, license_concluded, license_prov = _resolve_poetry_license(
-        poetry, project_dir
-    )
+    licence_files = _resolve_poetry_license(poetry)
 
-    keywords = poetry.get("keywords", [])
-    if not isinstance(keywords, list):
-        keywords = []
+    keywords: list[str] = poetry.get("keywords", [])
 
-    authors = _parse_poetry_authors(poetry.get("authors", []))
+    authors = parse_poetry_authors(poetry.get("authors", []))
     urls = _parse_poetry_urls(poetry)
 
-    dependencies, requires_python, python_declared = _parse_poetry_deps(
-        poetry.get("dependencies", {}), quiet=quiet
+    dependencies, requires_python, python_declared = parse_poetry_deps(
+        poetry.get("dependencies", {}),
+        extras=poetry.get("extras"),
+        project_name=name,
+        quiet=quiet or not lists_read,
+        warn_unlisted=not extras_ignored,
+        check_base=extras_read and not project_lists_used(data),
     )
+    if is_table(poetry.get("group")):
+        log.debug("[tool.poetry.group.*] dependencies are not listed")
     prov = _build_poetry_provenance(
         poetry,
         version=version,
         description=description,
         readme=readme,
-        license_prov=license_prov,
-        authors=authors,
+        license_prov=licence_files.provenance,
         python_declared=python_declared,
     )
+    if sdist_entry:
+        prov["version"] = sdist_entry
+    if deps_ignored:
+        prov.pop("dependencies", None)
+    prov = {"name": pyproject_entry("name", name_field), **prov}
+    if not states_authors(poetry.get("authors") or [], authors):
+        prov.pop("authors", None)
 
-    return ProjectMetadata(
+    metadata = ProjectMetadata(
         name=name,
         version=version,
         description=description,
         readme=readme,
         requires_python=requires_python,
-        license_name=license_name,
-        license_concluded=license_concluded,
+        license_name=licence_files.license_name,
+        stated_licences=licence_files.stated_licences,
         keywords=keywords,
         authors=authors,
         urls=urls,
         dependencies=dependencies,
         provenance=prov,
     )
+    if version is None:
+        _record_no_version(metadata, poetry, data, str(pyproject_path))
+    origin = None if deps_ignored else _dependencies_origin(poetry)
+    if origin is not None:
+        metadata.record_dependencies_origin(origin)
+    return metadata
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +286,67 @@ def extract_poetry_metadata(
 # ---------------------------------------------------------------------------
 
 
-# pylint: disable-next=too-many-arguments
+def _poetry_name(
+    poetry: dict[str, Any], data: dict[str, Any], pyproject_path: Path
+) -> tuple[str, str]:
+    """The project's name, stripped, and the field stating it.
+
+    Raises:
+        pitloom.messages.CodedValueError: Neither table has one
+            (``project-name-missing``).
+    """
+    name = (poetry.get("name") or "").strip()
+    if name:
+        return name, "tool.poetry.name"
+    # Poetry 2: [project] names it, [tool.poetry] adds the rest
+    if name := _project_table_name(data):
+        return name, "project.name"
+    raise CodedValueError(
+        PROJECT_NAME_MISSING, line=POETRY_NAME_LINE, file=pyproject_path
+    )
+
+
+def _poetry_version(
+    poetry: dict[str, Any], data: dict[str, Any], project_dir: Path, name: str
+) -> tuple[str | None, str | None]:
+    """The version *poetry*, ``[tool.poetry]`` of *data*, states, none for a
+    placeholder. For a stand-in that a plugin replaces, the one an unpacked
+    sdist's ``PKG-INFO`` states for the project *name*, with its entry."""
+    version = stated_version((poetry.get("version") or "").strip() or None)
+    if version and poetry_version_is_stand_in(data, version):
+        return pkg_info_version(project_dir, name)
+    return version, None
+
+
+def _record_no_version(
+    metadata: ProjectMetadata, poetry: dict[str, Any], data: dict[str, Any], file: str
+) -> None:
+    """Record in *metadata* why *file* states no version, for its one line."""
+    if poetry_plugin_enabled(data):
+        setting = pyproject_version_setting(data, None)
+        metadata.unresolved_version = (file, setting)
+    elif (poetry.get("version") or "").strip():
+        metadata.version_placeholder_files = (file,)
+
+
+def _project_table_name(data: dict[str, Any]) -> str:
+    """``[project].name``, stripped; ``""`` when not a string."""
+    project = data.get("project")
+    name = project.get("name") if isinstance(project, dict) else None
+    return name.strip() if isinstance(name, str) else ""
+
+
+def _dependencies_origin(poetry: dict[str, Any]) -> FieldOrigin | None:
+    """Where ``[tool.poetry]`` states its dependencies (its ``extras``
+    named too when declared), ``None`` when it does not."""
+    if not field_declared(poetry, "dependencies"):
+        return None
+    fields = "tool.poetry.dependencies"
+    if field_declared(poetry, "extras"):
+        fields += ", tool.poetry.extras"
+    return FieldOrigin(PYPROJECT, fields)
+
+
 def _build_poetry_provenance(
     poetry: dict[str, Any],
     *,
@@ -173,19 +354,16 @@ def _build_poetry_provenance(
     description: str | None,
     readme: str | None,
     license_prov: dict[str, str],
-    authors: list[dict[str, str]],
     python_declared: bool,
 ) -> dict[str, str]:
     """Build :func:`extract_poetry_metadata`'s provenance dict."""
-    prov: dict[str, str] = {
-        "name": "Source: pyproject.toml | Field: tool.poetry.name",
-    }
+    prov: dict[str, str] = {}
     if version:
-        prov["version"] = "Source: pyproject.toml | Field: tool.poetry.version"
+        prov["version"] = pyproject_entry("version", "tool.poetry.version")
     if description:
-        prov["description"] = "Source: pyproject.toml | Field: tool.poetry.description"
+        prov["description"] = pyproject_entry("description", "tool.poetry.description")
     if readme:
-        prov["readme"] = "Source: pyproject.toml | Field: tool.poetry.readme"
+        prov["readme"] = pyproject_entry("readme", "tool.poetry.readme")
     prov.update(license_prov)
     # A container field's provenance is gated on the raw key's *presence*
     # in [tool.poetry], not on whether parsing it produced a non-empty
@@ -194,94 +372,82 @@ def _build_poetry_provenance(
     # silently fill in from a lower-priority source, the same None-vs-[]
     # distinction pyproject.py's [project]-table path already applies.
     if field_declared(poetry, "authors"):
-        prov["authors"] = "Source: pyproject.toml | Field: tool.poetry.authors"
-        if authors:
-            prov["copyright_text"] = (
-                "Source: Pitloom generator | Method: inferred_from_authors"
-            )
-    if any(
-        field_declared(poetry, key)
-        for key in ("homepage", "repository", "documentation")
-    ):
-        prov["urls"] = (
-            "Source: pyproject.toml"
-            " | Field: tool.poetry.homepage/repository/documentation"
-        )
-    if field_declared(poetry, "dependencies"):
-        prov["dependencies"] = (
-            "Source: pyproject.toml | Field: tool.poetry.dependencies"
-        )
+        prov["authors"] = poetry_authors_entry()
+    declared = [key for key, _ in _POETRY_URL_KEYS if field_declared(poetry, key)]
+    if declared:
+        urls = _parse_poetry_urls(poetry)
+        keys = {
+            label: f"tool.poetry.{key}"
+            for key, label in _POETRY_URL_KEYS
+            if label in urls
+        }
+        prov["urls"] = pyproject_urls_entry(f"tool.poetry.{declared[0]}", keys)
+    origin = _dependencies_origin(poetry)
+    if origin is not None:
+        # In place, so the provenance keeps its order; the origin is
+        # recorded with it by `record_dependencies_origin` in the caller.
+        prov["dependencies"] = stated_claim_entry("dependencies", origin_source(origin))
     # Presence-gated like the container fields above, not truthy-gated --
-    # see AGENTS.md's "provenance dict's tri-state signal" bullet.
+    # see AGENTS.md's "``None``/absent vs ``[]``/``{}``" rule.
     if python_declared:
-        prov["requires_python"] = (
-            "Source: pyproject.toml | Field: tool.poetry.dependencies.python"
+        prov["requires_python"] = pyproject_entry(
+            "requires_python", "tool.poetry.dependencies.python"
         )
     if field_declared(poetry, "keywords"):
-        prov["keywords"] = "Source: pyproject.toml | Field: tool.poetry.keywords"
+        prov["keywords"] = pyproject_entry("keywords", "tool.poetry.keywords")
     return prov
 
 
-def _parse_poetry_readme(readme_raw: Any) -> str | None:
-    """Normalize ``[tool.poetry].readme``, which may be a bare string or a
+def _parse_poetry_readme(readme_raw: str | list[str] | None) -> str | None:
+    """Normalise ``[tool.poetry].readme``, which may be a bare string or a
     list of strings (multiple readme files -- only the first is used)."""
     if isinstance(readme_raw, list):
         return readme_raw[0].strip() if readme_raw else None
-    if isinstance(readme_raw, str):
-        return readme_raw.strip() or None
-    return None
+    return (readme_raw or "").strip() or None
 
 
 def _parse_poetry_urls(poetry: dict[str, Any]) -> dict[str, str]:
     """Collect ``homepage``/``repository``/``documentation`` into a URL dict."""
     urls: dict[str, str] = {}
-    for toml_key, label in (
-        ("homepage", "Homepage"),
-        ("repository", "Repository"),
-        ("documentation", "Documentation"),
-    ):
+    for toml_key, label in _POETRY_URL_KEYS:
         val = poetry.get(toml_key)
         if isinstance(val, str) and val.strip():
             urls[label] = val.strip()
     return urls
 
 
-def _resolve_poetry_license(
-    poetry: dict[str, Any], project_dir: Path
-) -> tuple[str | None, str | None, dict[str, str]]:
-    """Resolve ``[tool.poetry]``'s declared license, falling back to
-    directory detection when absent, plus G2's independent second opinion.
+def _resolve_poetry_license(poetry: dict[str, Any]) -> ProjectMetadata:
+    """Resolve ``[tool.poetry]``'s declared licence, its ``license`` or, with
+    none, its ``License ::`` classifiers; the project's own
+    licence files are read once every metadata source is settled
+    (:func:`pitloom.extract.project.read_project`).
 
-    Returns ``(license_name, license_concluded, license_prov)`` --
-    ``license_prov`` is ready to merge into the caller's provenance dict
+    Returns a nameless :class:`ProjectMetadata` holding ``license_name``
+    and its provenance, ready to merge into the caller's provenance dict
     directly.
     """
-    license_name = (poetry.get("license") or "").strip() or None
-    has_declared_license = bool(license_name)
-    license_prov_override: str | None = None
-    if not license_name:
-        # No [tool.poetry] license declared -- fall back to directory
-        # detection, same baseline every other extractor has.
-        license_name, license_prov_override = detect_license_for_project(project_dir)
-    # G2: independently scan for a second opinion when a license *was*
-    # declared, via the shared resolver every extractor must call.
-    license_concluded, license_concluded_prov = resolve_license_concluded(
-        has_declared_license, project_dir
-    )
-
-    license_prov: dict[str, str] = {}
+    stated = (poetry.get("license") or "").strip() or None
+    listed = project_classifiers(poetry)
+    license_name, from_classifier = license_or_classifier(stated, listed)
+    resolved = ProjectMetadata(name="", license_name=license_name)
     if license_name:
-        license_prov["license"] = (
-            license_prov_override
-            or "Source: pyproject.toml | Field: tool.poetry.license"
-        )
-    if license_concluded and license_concluded_prov:
-        license_prov["license_concluded"] = license_concluded_prov
-    return license_name, license_concluded, license_prov
+        key = "classifiers" if from_classifier else "license"
+        resolved.provenance["license"] = pyproject_licence_entry(f"tool.poetry.{key}")
+    resolved.stated_licences = stated_licences(
+        (stated, pyproject_source("tool.poetry.license")),
+        (
+            stated_licence_classifiers(listed),
+            pyproject_source("tool.poetry.classifiers"),
+        ),
+    )
+    return resolved
 
 
-def _parse_poetry_authors(authors: list[Any]) -> list[dict[str, str]]:
-    """Parse Poetry ``"Name <email>"`` author strings into dicts."""
+def parse_poetry_authors(authors: list[Any]) -> list[dict[str, str]]:
+    """Parse Poetry ``"Name <email>"`` author strings into dicts, one per
+    string, never split, each read as every surface reads one
+    (:func:`~pitloom.extract.authors.author_entry`; the directory and
+    sdist routes' one reading)."""
     result: list[dict[str, str]] = []
     for author in authors:
         if not isinstance(author, str):
@@ -289,140 +455,7 @@ def _parse_poetry_authors(authors: list[Any]) -> list[dict[str, str]]:
         m = _AUTHOR_RE.match(author.strip())
         if not m:
             continue
-        entry: dict[str, str] = {}
-        name_part = (m.group("name") or "").strip()
-        email_part = (m.group("email") or "").strip()
-        if name_part:
-            entry["name"] = name_part
-        if email_part:
-            entry["email"] = email_part
+        entry = author_entry(m.group("name"), (m.group("email") or "").strip())
         if entry:
             result.append(entry)
     return result
-
-
-def _parse_poetry_deps(
-    deps: Any,
-    *,
-    quiet: bool = False,
-) -> tuple[list[str], str | None, bool]:
-    """Convert ``[tool.poetry.dependencies]`` to a PEP 508 list plus requires-python.
-
-    The ``python`` key is extracted as ``requires_python`` (matched
-    case-insensitively); all other entries are converted to PEP 508
-    strings on a best-effort basis.
-
-    Returns:
-        ``(dependencies, requires_python, python_declared)`` --
-        ``requires_python`` may be ``None`` when the ``python`` key is
-        absent OR when it's present but resolves to no constraint (e.g.
-        ``python = "*"``); ``python_declared`` distinguishes those two
-        cases so a caller can gate provenance on presence, not on
-        ``requires_python``'s truthiness -- an explicit "no constraint"
-        is a genuine, authoritative answer that
-        :func:`pitloom.core.project.merge_project_metadata` must not
-        silently override from a lower-priority source, the same
-        None-vs-absent distinction already applied to container fields.
-    """
-    if not isinstance(deps, dict):
-        return [], None, False
-
-    requires_python: str | None = None
-    python_declared = False
-    dependencies: list[str] = []
-
-    for pkg, constraint in deps.items():
-        if pkg.lower() == "python":
-            requires_python = _poetry_constraint_to_pep440(constraint)
-            python_declared = True
-            continue
-        dep = _poetry_dep_to_pep508(pkg, constraint, quiet=quiet)
-        if dep is not None:
-            dependencies.append(dep)
-
-    return dependencies, requires_python, python_declared
-
-
-def _convert_caret(ver: str) -> str:
-    """Convert a Poetry caret constraint (without the ``^``) to PEP 440."""
-    parts = ver.split(".")
-    try:
-        major = int(parts[0])
-        if major > 0:
-            return f">={ver},<{major + 1}.0.0"
-        if len(parts) > 1:
-            minor = int(parts[1])
-            return f">={ver},<0.{minor + 1}.0"
-        return f">={ver}"
-    except (ValueError, IndexError):
-        return f">={ver}"
-
-
-def _convert_tilde(ver: str) -> str:
-    """Convert a Poetry tilde constraint (without the ``~``) to PEP 440."""
-    parts = ver.split(".")
-    try:
-        if len(parts) >= 2:
-            major = int(parts[0])
-            minor = int(parts[1])
-            return f">={ver},<{major}.{minor + 1}.0"
-        return f">={ver}"
-    except (ValueError, IndexError):
-        return f">={ver}"
-
-
-def _poetry_constraint_to_pep440(constraint: Any) -> str | None:
-    """Convert a Poetry version constraint to a PEP 440 specifier string.
-
-    Handles ``^X.Y.Z``, ``~X.Y.Z``, ``*``, and plain PEP 440 specifiers.
-    Returns ``None`` for ``*`` or unrecognised input.
-    """
-    if isinstance(constraint, dict):
-        constraint = constraint.get("version", "*")
-    if not isinstance(constraint, str):
-        return None
-    constraint = constraint.strip()
-    if not constraint or constraint == "*":
-        return None
-
-    # Bare version (no operator): Poetry treats "X.Y.Z" as exact (==X.Y.Z).
-    if constraint[0].isdigit():
-        return f"=={constraint}"
-
-    if constraint.startswith("^"):
-        return _convert_caret(constraint[1:])
-
-    if constraint.startswith("~"):
-        return _convert_tilde(constraint[1:])
-
-    return str(constraint)
-
-
-def _poetry_dep_to_pep508(
-    name: str, constraint: Any, *, quiet: bool = False
-) -> str | None:
-    """Convert a single Poetry dependency entry to a PEP 508 string.
-
-    Handles string constraints, inline-table constraints (``{version = "^1.0",
-    ...}``), and skips entries with ``path``, ``git``, or ``url`` sources that
-    cannot be represented as simple specifiers.
-
-    Returns ``None`` when the entry cannot be represented.
-    """
-    if isinstance(constraint, dict):
-        source = next((k for k in ("path", "git", "url") if k in constraint), None)
-        if source is not None:
-            if not quiet:
-                log.warning(
-                    "Skipping Poetry dependency %r: %s-sourced dependencies "
-                    "cannot be represented as a PEP 508 specifier",
-                    name,
-                    source,
-                )
-            return None
-        constraint = constraint.get("version", "*")
-
-    ver_spec = _poetry_constraint_to_pep440(constraint)
-    if ver_spec is None:
-        return name
-    return f"{name}{ver_spec}"

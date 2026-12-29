@@ -7,25 +7,21 @@
 
 Resolves effective settings (creation metadata, ``pretty``/
 ``describe_relationship``, output paths, project paths) from the
-CLI-flag > ``[tool.pitloom]`` > default precedence cascade. Split out
-of :mod:`pitloom.cli.options` once that file crossed the ~400-500 line
-soft limit -- that module keeps the ``add_*_argument()``/``warn_*()``
-flag-definition helpers; this one owns the "what value actually wins"
-logic that runs after argparse has already produced *args*.
+CLI-flag > ``[tool.pitloom]`` > default precedence, after argparse has
+produced *args*.
 
-See also: :mod:`pitloom.cli.options`, re-exported from there for every
-existing call site (``from pitloom.cli.options import ...``) so this
-split needed no import-site changes.
+See also: :mod:`pitloom.cli.options`, which defines the flags and re-exports
+this module's helpers.
 """
 
 from __future__ import annotations
 
 import argparse
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pitloom._toml_io import load_toml_file
 from pitloom.cli.constants import (
     _PROJECT_CONFIG_FILES,
     _PROJECT_PYPROJECT_SOURCE,
@@ -39,12 +35,23 @@ from pitloom.core.creation import (
     Creator,
     Tool,
 )
+from pitloom.core.current_dir import current_dir
+from pitloom.core.document import document_name
+from pitloom.core.file_names import default_sbom_basename, sbom_file_name
+from pitloom.core.internal_error import reraise_internal
 from pitloom.core.project import ProjectMetadata, is_sdist_archive
 from pitloom.export.spdx3_json import SPDX3_JSONLD_EXTENSION
-from pitloom.extract._toml_io import load_toml_file
 from pitloom.extract.project import (
     resolve_project_with_lockfile,
     sdist_config_source,
+)
+from pitloom.extract.project._readable import refuse_unreadable_project
+from pitloom.logging_config import print_error
+from pitloom.messages.targets import (
+    PROJECT_NOT_FOUND,
+    PROJECT_NOT_FOUND_LINE,
+    input_exists,
+    say_input_not_found,
 )
 
 
@@ -93,10 +100,18 @@ class _ResolvedCreationMetadata:
 
 def _resolve_project_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
     """Resolve and validate project directory or sdist archive path."""
-    project_dir = args.project_dir.resolve()
-    if not project_dir.exists():
-        print(f"ERROR: project directory not found: {project_dir}", file=sys.stderr)
+    # Probed before resolve(): Python 3.10's Windows resolve() lets an
+    # invalid name (WinError 123, a name too long) escape.
+    if not input_exists(args.project_dir):
+        # A URL Pitloom does not read (user information in a Hugging Face
+        # one) reaches here as a path: the line masks it.
+        # "project path", as generate_project_sbom() and read_project()
+        # name it: the target may be an sdist archive as well as a directory.
+        say_input_not_found("project path", args.project_dir)
         return None, None
+    project_dir = args.project_dir.resolve()
+    # Named as typed: the read below names the resolved path.
+    refuse_unreadable_project(project_dir, shown=args.project_dir)
 
     if project_dir.is_file():
         return project_dir, project_dir
@@ -106,10 +121,9 @@ def _resolve_project_paths(args: argparse.Namespace) -> tuple[Path | None, Path 
         if config_path.exists():
             return project_dir, config_path
 
-    print(
-        f"ERROR: no project configuration found in {project_dir}. "
-        "Expected pyproject.toml, setup.cfg, or setup.py.",
-        file=sys.stderr,
+    print_error(
+        PROJECT_NOT_FOUND_LINE.render({"path": project_dir}),
+        code=PROJECT_NOT_FOUND.code,
     )
     return None, None
 
@@ -144,10 +158,11 @@ def _resolve_creators(
 
 def _resolve_tools(
     args: argparse.Namespace,
-    config_tools: list[Tool] | None,
+    config: PitloomConfig,
     config_source: str,
 ) -> _ResolvedTools:
-    """Resolve the tool list."""
+    """Resolve the tool list, *config*'s only when no flag decides
+    (:meth:`~pitloom.core.config.PitloomConfig.used_tools`)."""
     if args.no_creation_tool:
         return _ResolvedTools(value=[], source="command-line")
     cli_tools: list[str] | None = args.creation_tools
@@ -156,6 +171,7 @@ def _resolve_tools(
             value=[Tool(name=name) for name in cli_tools],
             source="command-line",
         )
+    config_tools = config.used_tools()
     if config_tools is not None:
         return _ResolvedTools(value=config_tools, source=config_source)
     return _ResolvedTools(value=None, source="default")
@@ -171,7 +187,7 @@ def _resolve_creation_metadata(
     default_creation = CreationMetadata()
     return _ResolvedCreationMetadata(
         creators=_resolve_creators(args, pitloom_config.creators, config_source),
-        tools=_resolve_tools(args, pitloom_config.tools, config_source),
+        tools=_resolve_tools(args, pitloom_config, config_source),
         creation_datetime=_resolve_creation_field(
             args.creation_datetime,
             pitloom_config.creation_datetime,
@@ -202,23 +218,16 @@ def load_explicit_config(args: argparse.Namespace) -> PitloomConfig | None:
 
 
 def _resolve_bool_cascade(cli_value: bool | None, config_value: bool | None) -> bool:
-    """The one CLI-flag > ``[tool.pitloom]`` > default precedence rule
-    for a boolean option, factored out so every caller that needs it
-    (the plain value-only cascade below, and the ``--verbose``
-    source-reporting resolvers further down) shares the exact same
-    expression -- see AGENTS.md's "pattern hand-copied across 3+ call
-    sites drifts" rule: a change to the precedence rule applied to only
-    some callers would make ``--verbose`` silently report the wrong
-    source for the value the SBOM actually used. Returns ``bool``, not
-    ``bool | None`` (``config_value`` can itself be ``None`` for an
-    unset ``describe_relationship``) -- callers should never have to
-    remember their own ``bool(...)`` wrap to get a strict boolean.
+    """The CLI-flag > ``[tool.pitloom]`` > default rule for a boolean option,
+    shared by the value-only cascade and the ``--verbose`` source reporting
+    so both pick the same value. Returns ``bool``: *config_value* may be
+    ``None`` (an unset ``describe_relationship``), which counts as ``False``.
     """
     return bool(config_value if cli_value is None else cli_value)
 
 
 def _resolve_project_generation_settings(
-    args: argparse.Namespace, project_dir: Path
+    args: argparse.Namespace, project_dir: Path, *, ignore_project_config: bool = False
 ) -> tuple[ProjectMetadata, PitloomConfig, Path | None, _ResolvedCreationMetadata]:
     """Resolve *project_dir*'s metadata, the config that applies to it and
     its creation metadata in one call -- the sequence every
@@ -228,14 +237,19 @@ def _resolve_project_generation_settings(
     ``--config FILE`` replaces the project's own ``[tool.pitloom]``, and the
     returned config path is then that file, so ``--verbose`` names the
     config that actually applied. Its ``use-lockfile`` decides the lock-file
-    cascade when ``--use-lockfile`` is not given.
+    cascade when ``--use-lockfile`` is not given. With *ignore_project_config*
+    (a project fetched from a remote repository, which is untrusted) the
+    project's own ``[tool.pitloom]`` never applies: only ``--config`` does,
+    else the defaults.
     """
     explicit = load_explicit_config(args)
+    if explicit is None and ignore_project_config:
+        explicit = PitloomConfig()
     project_metadata, pitloom_config, config_path = resolve_project_with_lockfile(
         project_dir, args.use_lockfile, explicit
     )
     if explicit is not None:
-        config_path = args.config
+        config_path = getattr(args, "config", None)
     creation = _resolve_creation_metadata(
         args, pitloom_config, config_source_label(config_path)
     )
@@ -285,8 +299,9 @@ def _load_pitloom_tool_section(config_path: Path | None) -> dict[str, Any]:
         if not isinstance(pitloom_tool, dict):
             return {}
         return {str(key): value for key, value in pitloom_tool.items()}
-    # pylint: disable=broad-exception-caught
-    except Exception:
+    # pylint: disable-next=broad-exception-caught
+    except Exception as exc:
+        reraise_internal(exc)
         return {}
 
 
@@ -344,22 +359,24 @@ def _resolve_output_path(
 ) -> Path:
     if explicit is not None:
         return explicit
-    if pitloom_config.sbom_basename:
-        return Path(f"{pitloom_config.sbom_basename}{SPDX3_JSONLD_EXTENSION}")
-    parts = [metadata.name] if metadata.name else ["sbom"]
-    if metadata.version:
-        parts.append(metadata.version)
-    return Path("-".join(parts) + SPDX3_JSONLD_EXTENSION)
+    if used := pitloom_config.used_sbom_basename():
+        return Path(sbom_file_name(used))
+    base = default_sbom_basename(document_name(metadata.name), metadata.version)
+    return Path(base + SPDX3_JSONLD_EXTENSION)
 
 
 def _resolve_model_output_path(explicit: Path | None, model_path: Path) -> Path:
     if explicit is not None:
         return explicit
-    return Path.cwd() / (model_path.name + SPDX3_JSONLD_EXTENSION)
+    return current_dir() / (model_path.name + SPDX3_JSONLD_EXTENSION)
 
 
 def _resolve_hf_output_path(explicit: Path | None, model_id: str) -> Path:
+    """``-o`` (*explicit*), else the last part of the Hub model id
+    *model_id* as given, plus ``.spdx3.json``, in the current directory:
+    known before the Hub is asked, so it never depends on the Hub's answer
+    (which may spell the id in another letter case)."""
     if explicit is not None:
         return explicit
     stem = model_id.split("/")[-1]
-    return Path.cwd() / (stem + SPDX3_JSONLD_EXTENSION)
+    return current_dir() / (stem + SPDX3_JSONLD_EXTENSION)

@@ -54,19 +54,15 @@ pretty = true
     captured: dict[str, object] = {}
 
     def _fake_generate_project_sbom(
-        project_dir: Path,
+        target: Path,
         output_path: Path | None = None,
         creation_metadata: object | None = None,
         pretty: bool | None = None,
         describe_relationship: bool | None = None,
-        project_metadata: object | None = None,
         pitloom_config: object | None = None,
-        registry: object | None = None,
-        **kwargs: object,
+        **_kwargs: object,
     ) -> str:
-        _ = (registry, kwargs)
-        _ = project_metadata
-        captured["project_dir"] = project_dir
+        captured["project_dir"] = target
         captured["output_path"] = output_path
         captured["creation_metadata"] = creation_metadata
         captured["pretty"] = effective_setting(pretty, pitloom_config, "pretty")
@@ -94,7 +90,7 @@ def test_main_uses_legacy_creation_datetime_from_pyproject(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Legacy flat key ``[tool.pitloom] creation-datetime`` must be respected."""
+    """The flat key ``[tool.pitloom] creation-datetime`` is respected."""
     project_dir = tmp_path / "proj"
     project_dir.mkdir()
     pyproject_path = project_dir / "pyproject.toml"
@@ -114,25 +110,10 @@ creation-datetime = "2026-04-01T00:00:00Z"
     captured: dict[str, object] = {}
 
     def _fake_generate_project_sbom(
-        project_dir: Path,
-        output_path: Path | None = None,
+        _project_dir: Path,
         creation_metadata: object | None = None,
-        pretty: bool | None = None,
-        describe_relationship: bool | None = None,
-        project_metadata: object | None = None,
-        pitloom_config: object | None = None,
-        registry: object | None = None,
-        **kwargs: object,
+        **_kwargs: object,
     ) -> str:
-        _ = (registry, kwargs)
-        _ = (
-            project_dir,
-            output_path,
-            pretty,
-            describe_relationship,
-            project_metadata,
-            pitloom_config,
-        )
         captured["creation_metadata"] = creation_metadata
         return "{}"
 
@@ -189,23 +170,12 @@ creation-datetime = "2030-01-02T03:04:05Z"
     captured: dict[str, object] = {}
 
     def _fake_generate_project_sbom(
-        project_dir: Path,
-        output_path: Path | None = None,
+        _project_dir: Path,
         creation_metadata: object | None = None,
         pretty: bool | None = None,
-        describe_relationship: bool | None = None,
-        project_metadata: object | None = None,
         pitloom_config: object | None = None,
-        registry: object | None = None,
-        **kwargs: object,
+        **_kwargs: object,
     ) -> str:
-        _ = (registry, kwargs)
-        _ = (
-            project_dir,
-            output_path,
-            describe_relationship,
-            project_metadata,
-        )
         captured["creation_metadata"] = creation_metadata
         captured["pretty"] = effective_setting(pretty, pitloom_config, "pretty")
         return "{}"
@@ -233,8 +203,8 @@ def test_project_command_malformed_pitloom_config_surfaces_error(
     """A malformed [tool.pitloom] section must be a hard error, not a silent
     fallback to default config.
 
-    ``creator-name`` directly under ``[tool.pitloom]`` is the old/invalid
-    single-valued form (creators now live under
+    ``creator-name`` directly under ``[tool.pitloom]`` is an invalid
+    single-valued form (creators live under
     ``[[tool.pitloom.creator]]``), so ``read_pyproject`` raises ``ValueError``.
     ``_run_project_command`` reads the project once via ``read_project()``; that
     error must propagate rather than being silently discarded: exit code 1,
@@ -268,7 +238,7 @@ creator-name = 123
     captured = capsys.readouterr()
 
     assert exit_code == 1
-    assert "ERROR: SBOM generation failed" in captured.err
+    assert "ERROR: loom project: " in captured.err
     assert not (project_dir / "x.spdx3.json").exists()
     assert not (tmp_path / "sbom.spdx3.json").exists()
 
@@ -304,18 +274,18 @@ def test_project_command_default_file_headers_and_content_type_are_none(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """No --extract-file-header/--content-type/--content-type-method
+    """No --extract-file-header/--content-type/--content-type-detector
     flags: all three must reach generate_project_sbom() as None,
     deferring to [tool.pitloom] extract-file-header /
     [tool.pitloom.content-type] rather than forcing any state."""
     project_dir = _make_simple_project(tmp_path)
     captured: dict[str, object] = {}
 
-    def _fake_generate_project_sbom(project_dir: Path, **kwargs: object) -> str:
-        _ = project_dir
+    def _fake_generate_project_sbom(target: Path, **kwargs: object) -> str:
+        _ = target
         captured["extract_file_header"] = kwargs.get("extract_file_header")
         captured["content_type"] = kwargs.get("content_type")
-        captured["content_type_method"] = kwargs.get("content_type_method")
+        captured["content_type_detector"] = kwargs.get("content_type_detector")
         return "{}"
 
     monkeypatch.setattr(
@@ -326,7 +296,7 @@ def test_project_command_default_file_headers_and_content_type_are_none(
     assert __main__.main() == 0
     assert captured["extract_file_header"] is None
     assert captured["content_type"] is None
-    assert captured["content_type_method"] is None
+    assert captured["content_type_detector"] is None
 
 
 @pytest.mark.parametrize(
@@ -352,8 +322,8 @@ def test_project_command_file_headers_content_type_flags_passed_through(
     project_dir = _make_simple_project(tmp_path)
     captured: dict[str, object] = {}
 
-    def _fake_generate_project_sbom(project_dir: Path, **kwargs: object) -> str:
-        _ = project_dir
+    def _fake_generate_project_sbom(target: Path, **kwargs: object) -> str:
+        _ = target
         captured["extract_file_header"] = kwargs.get("extract_file_header")
         captured["content_type"] = kwargs.get("content_type")
         return "{}"
@@ -368,19 +338,19 @@ def test_project_command_file_headers_content_type_flags_passed_through(
 
 
 @pytest.mark.parametrize("method", ["auto", "magika", "extension"])
-def test_project_command_content_type_method_flag_passed_through(
+def test_project_command_content_type_detector_flag_passed_through(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     method: str,
 ) -> None:
-    """--content-type-method must reach generate_project_sbom() verbatim,
+    """--content-type-detector must reach generate_project_sbom() verbatim,
     for each of its three valid choices."""
     project_dir = _make_simple_project(tmp_path)
     captured: dict[str, object] = {}
 
-    def _fake_generate_project_sbom(project_dir: Path, **kwargs: object) -> str:
-        _ = project_dir
-        captured["content_type_method"] = kwargs.get("content_type_method")
+    def _fake_generate_project_sbom(target: Path, **kwargs: object) -> str:
+        _ = target
+        captured["content_type_detector"] = kwargs.get("content_type_detector")
         return "{}"
 
     monkeypatch.setattr(
@@ -389,11 +359,30 @@ def test_project_command_content_type_method_flag_passed_through(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["loom", "project", str(project_dir), "--content-type-method", method],
+        ["loom", "project", str(project_dir), "--content-type-detector", method],
     )
 
     assert __main__.main() == 0
-    assert captured["content_type_method"] == method
+    assert captured["content_type_detector"] == method
+
+
+def test_project_command_content_type_detector_flag_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--content-type-method is no flag: refused as any unknown one is."""
+    project_dir = _make_simple_project(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["loom", "project", str(project_dir), "-o", str(tmp_path / "o.json")]
+        + ["--content-type-method", "auto"],
+    )
+    with pytest.raises(SystemExit) as raised:
+        __main__.main()
+    assert raised.value.code == 2
+    assert "unrecognized arguments: --content-type-method" in capsys.readouterr().err
 
 
 def _make_project_with_lock(tmp_path: Path) -> Path:

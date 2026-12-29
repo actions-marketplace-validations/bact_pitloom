@@ -19,7 +19,7 @@ Simulates the full sentimentdemo-style workflow without any ML dependency:
 The resulting SBOM inside the wheel must be one *connected* graph:
 
     Package --contains--> train.py File --generates--> AIPackage
-        --trainedOn--> processed DatasetPackage --hasInput--> raw DatasetPackage
+        --trainedOn--> processed DatasetPackage --descendantOf--> raw DatasetPackage
 """
 
 # pylint: disable=missing-function-docstring,redefined-outer-name
@@ -43,9 +43,21 @@ pytest.importorskip(
 from hatchling.builders.wheel import WheelBuilder  # noqa: E402
 
 from pitloom import loom  # noqa: E402
-from pitloom.ids import IdRegistry  # noqa: E402
+from pitloom.id_registry import (  # noqa: E402
+    DATASET_PACKAGE_TYPE,
+    DEFAULT_ID_REGISTRY_FILENAME,
+    FILE_TYPE,
+    IdRegistry,
+)
 
 # pylint: enable=wrong-import-position
+
+
+def _id_of(registry: IdRegistry, type_name: str, name: str) -> str:
+    entry = registry.get(type_name, name)
+    assert entry is not None, (type_name, name)
+    return entry.spdx_id
+
 
 _PYPROJECT = """\
 [build-system]
@@ -65,6 +77,7 @@ enabled = true
 
 [tool.pitloom]
 sbom-basename = "pipedemo"
+id-registry = "loom-id-registry.json"
 
 [tool.pitloom.fragment]
 files = [
@@ -95,10 +108,14 @@ def sbom_graph(
 
     registry = IdRegistry.new("pipedemo")
     registry.generate([Path("src"), Path("data")], project)
-    registry.register_entity("pipedemo-model", "ai_AIPackage")
-    registry.save(project / "loom-ids.json")
+    registry.register("ai_AIPackage", "pipedemo-model")
+    for dataset in ("data/raw.txt", "data/train.txt", "data/test.txt"):
+        registry.register(DATASET_PACKAGE_TYPE, dataset)
+    registry.save(project / DEFAULT_ID_REGISTRY_FILENAME)
 
-    # loom resolves dataset paths and the registry relative to the cwd.
+    # loom resolves dataset paths relative to the cwd; the registry is
+    # named explicitly (not searched for).
+    registry_path = project / DEFAULT_ID_REGISTRY_FILENAME
     old_cwd = os.getcwd()
     os.chdir(project)
     try:
@@ -106,7 +123,10 @@ def sbom_graph(
             "pitloom._loom_active_run._get_caller_script_path",
             return_value="src/pipedemo/preprocess.py",
         ):
-            with loom.run(project / "fragments" / "01_preprocess.spdx3.json") as run:
+            with loom.run(
+                project / "fragments" / "01_preprocess.spdx3.json",
+                id_registry=registry_path,
+            ) as run:
                 run.add_input_dataset("data/raw.txt")
                 run.add_output_dataset("data/train.txt")
                 run.add_output_dataset("data/test.txt")
@@ -115,7 +135,10 @@ def sbom_graph(
             "pitloom._loom_active_run._get_caller_script_path",
             return_value="src/pipedemo/train.py",
         ):
-            with loom.run(project / "fragments" / "02_train.spdx3.json") as run:
+            with loom.run(
+                project / "fragments" / "02_train.spdx3.json",
+                id_registry=registry_path,
+            ) as run:
                 run.set_model("pipedemo-model", model_type="supervised")
                 run.add_dataset("data/train.txt")
                 run.add_validation_dataset("data/test.txt")
@@ -133,7 +156,7 @@ def sbom_graph(
         assert sbom_entry.endswith(".dist-info/sboms/pipedemo.spdx3.json")
         graph = json.loads(zf.read(sbom_entry))["@graph"]
 
-    return graph, IdRegistry.load(project / "loom-ids.json")
+    return graph, IdRegistry.load(project / DEFAULT_ID_REGISTRY_FILENAME)
 
 
 def _by_type(graph: list[dict[str, Any]], type_name: str) -> list[dict[str, Any]]:
@@ -142,7 +165,7 @@ def _by_type(graph: list[dict[str, Any]], type_name: str) -> list[dict[str, Any]
 
 #: A ``LifecycleScopedRelationship`` (used for scoped ``generates``/
 #: ``hasDataFile`` edges) is a ``Relationship`` subclass at the Python level,
-#: but serializes with its own JSON-LD ``type`` -- match both.
+#: but serialises with its own JSON-LD ``type`` -- match both.
 _RELATIONSHIP_TYPES = ("Relationship", "LifecycleScopedRelationship")
 
 
@@ -159,12 +182,12 @@ def test_connected_pipeline_chain(
     sbom_graph: tuple[list[dict[str, Any]], IdRegistry],
 ) -> None:
     """Package -> contains -> train.py -> generates -> model -> trainedOn ->
-    train.txt -> hasInput -> raw.txt, all through registry-stable ids."""
+    train.txt -> descendantOf -> raw.txt, all through registry-stable ids."""
     graph, registry = sbom_graph
-    train_py_id = registry.files["src/pipedemo/train.py"].spdx_id
-    model_id = registry.entities["pipedemo-model"].spdx_id
-    train_txt_id = registry.files["data/train.txt"].spdx_id
-    raw_id = registry.files["data/raw.txt"].spdx_id
+    train_py_id = _id_of(registry, FILE_TYPE, "src/pipedemo/train.py")
+    model_id = _id_of(registry, "ai_AIPackage", "pipedemo-model")
+    train_txt_id = _id_of(registry, DATASET_PACKAGE_TYPE, "data/train.txt")
+    raw_id = _id_of(registry, DATASET_PACKAGE_TYPE, "data/raw.txt")
 
     (main_pkg,) = _by_type(graph, "software_Package")
     # Containment is hierarchical (Package contains the package directory,
@@ -192,7 +215,7 @@ def test_connected_pipeline_chain(
     )
     assert any(
         r["from"] == train_txt_id and raw_id in r["to"]
-        for r in _rels(graph, "hasInput")
+        for r in _rels(graph, "descendantOf")
     )
     assert any(r["from"] == model_id for r in _rels(graph, "testedOn"))
 
@@ -201,13 +224,25 @@ def test_preprocess_generates_both_outputs(
     sbom_graph: tuple[list[dict[str, Any]], IdRegistry],
 ) -> None:
     graph, registry = sbom_graph
-    preprocess_id = registry.files["src/pipedemo/preprocess.py"].spdx_id
-    train_txt_id = registry.files["data/train.txt"].spdx_id
-    test_txt_id = registry.files["data/test.txt"].spdx_id
+    preprocess_id = _id_of(registry, FILE_TYPE, "src/pipedemo/preprocess.py")
+    train_txt_id = _id_of(registry, DATASET_PACKAGE_TYPE, "data/train.txt")
+    test_txt_id = _id_of(registry, DATASET_PACKAGE_TYPE, "data/test.txt")
     assert any(
         r["from"] == preprocess_id and set(r["to"]) == {train_txt_id, test_txt_id}
         for r in _rels(graph, "generates")
     )
+
+
+def test_each_dataset_contains_its_registered_file(
+    sbom_graph: tuple[list[dict[str, Any]], IdRegistry],
+) -> None:
+    """Every dataset, declared in either run, is one package that
+    ``contains`` the data file under the file's own registry id."""
+    graph, registry = sbom_graph
+    contains = {(r["from"], tuple(r["to"])) for r in _rels(graph, "contains")}
+    for name in ("data/raw.txt", "data/train.txt", "data/test.txt"):
+        package_id = _id_of(registry, DATASET_PACKAGE_TYPE, name)
+        assert (package_id, (_id_of(registry, FILE_TYPE, name),)) in contains
 
 
 def test_single_model_and_unified_datasets(
@@ -230,7 +265,7 @@ def test_document_envelope_and_profiles(
     sboms = _by_type(graph, "software_Sbom")
     assert len(sboms) == 2
     assert set(doc["rootElement"]) == {s["spdxId"] for s in sboms}
-    model_id = registry.entities["pipedemo-model"].spdx_id
+    model_id = _id_of(registry, "ai_AIPackage", "pipedemo-model")
     assert any(s["rootElement"] == [model_id] for s in sboms)
 
 

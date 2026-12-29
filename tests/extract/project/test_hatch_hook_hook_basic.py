@@ -7,9 +7,12 @@
 lifecycle basics, staging, and fragments.
 
 See also:
-- :mod:`tests.extract.test_hatch_hook_creators` for creators and creation metadata.
-- :mod:`tests.extract.test_hatch_hook_hook_integration` for integration tests.
+- :mod:`tests.extract.project.test_hatch_hook_creators`
+  for creators and creation metadata.
+- :mod:`tests.extract.project.test_hatch_hook_hook_integration` for integration tests.
 """
+
+# pylint: disable=protected-access
 
 from __future__ import annotations
 
@@ -19,31 +22,45 @@ import signal
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import pytest
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
+from pitloom.core.internal_error import InternalError
 from pitloom.core.models import generate_spdx_id
+from pitloom.core.temp_dirs import remove_temp_dir
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
+from pitloom.messages import (
+    HOOK_STEP_FRAME,
+    CodedValueError,
+    Frame,
+    trusted_message,
+)
+from pitloom.messages.build import HOOK_SBOM_STAGED
+from pitloom.messages.models import (
+    LFS_POINTER,
+    LFS_PULL_ERROR_LINE,
+)
+from pitloom.plugins import hatch
+from pitloom.plugins.hatch import PitloomBuildHook
 
 from ..conftest import (
     make_hook,
+    staged_sbom,
     write_pyproject,
     write_pyproject_with_pitloom_config,
 )
-
-pytest.importorskip("hatchling", reason="hatchling is required for hook tests")
 
 
 def test_hook_initialize_honors_pitloom_debug_env_var(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression: initialize() calls bare configure_logging() before
-    its own work, same as the CLI's `project` subcommand (see
-    test_cli_parser.py's test_debug_flag_survives_a_generator_reconfiguring_logging).
-    The hook has no --debug flag; PITLOOM_DEBUG is its only lever."""
+    """initialize() calls bare configure_logging() before its own work, as the
+    CLI's `project` subcommand does (see test_cli_parser.py's
+    test_debug_flag_survives_a_generator_reconfiguring_logging). The hook has
+    no --debug flag; PITLOOM_DEBUG is its only lever."""
     # setenv, not delenv: avoids leaking PITLOOM_DEBUG=1 into later tests
     # (see tests/test_logging_config.py for the mechanism).
     monkeypatch.setenv("PITLOOM_DEBUG", "1")
@@ -70,9 +87,11 @@ def test_hook_initialize_stages_sbom() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        assert hook._sbom_staging_path.exists()
-        assert hook._sbom_staging_path.stat().st_size > 0
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        assert staged.exists()
+        assert staged.stat().st_size > 0
 
         hook.finalize("standard", build_data, "")
 
@@ -87,8 +106,10 @@ def test_hook_sbom_is_valid_json() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        data = json.loads(staged.read_text(encoding="utf-8"))
         assert "@context" in data
         assert "@graph" in data
 
@@ -106,7 +127,8 @@ def test_hook_leaves_signal_handling_alone(monkeypatch: pytest.MonkeyPatch) -> N
         hook = make_hook(tmp, {})
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
-        assert hook._sbom_staging_path is not None
+        staged = staged_sbom(build_data)
+        assert staged is not None
         hook.finalize("standard", build_data, "")
     spy.assert_not_called()
 
@@ -123,9 +145,10 @@ def test_hook_custom_basename_stored() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_filename == "custom.spdx3.json"
-        assert hook._sbom_staging_path is not None
-        assert hook._sbom_staging_path.name == "custom.spdx3.json"
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        assert staged.name == "custom.spdx3.json"
 
         hook.finalize("standard", build_data, "")
 
@@ -140,7 +163,7 @@ def test_hook_disabled_skips_generation() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is None
+        assert staged_sbom(build_data) is None
         assert hook._staging_dir is None
 
 
@@ -154,16 +177,16 @@ def test_hook_finalize_cleans_up() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        staged = hook._sbom_staging_path
+        staged = staged_sbom(build_data)
         assert staged is not None and staged.exists()
 
         hook.finalize("standard", build_data, "")
 
         assert not staged.exists()
         assert hook._staging_dir is None
-        assert hook._sbom_staging_path is None
 
 
+@pytest.mark.uncoded_output(r"^ERROR: Pitloom build hook: boom$")
 def test_hook_initialize_cleans_up_staging_dir_on_late_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -179,26 +202,28 @@ def test_hook_initialize_cleans_up_staging_dir_on_late_failure(
         hook = make_hook(tmp, {})
         build_data: dict[str, Any] = {}
 
-        cleanup_calls: list[str] = []
-        original_cleanup = tempfile.TemporaryDirectory.cleanup
+        cleanup_calls: list[Path] = []
 
-        def _tracking_cleanup(self: Any) -> None:
-            cleanup_calls.append(self.name)
-            original_cleanup(self)
+        def _tracking_remove(path: Path, *, frame: Frame) -> None:
+            cleanup_calls.append(path)
+            remove_temp_dir(path, frame=frame)
 
-        monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", _tracking_cleanup)
-        monkeypatch.setattr(
-            "pitloom.plugins.hatch.log.info",
-            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
-        )
+        monkeypatch.setattr(hatch, "remove_temp_dir", _tracking_remove)
+
+        def _raise_when_staged(msg: str, *_args: Any, **_kwargs: Any) -> None:
+            if msg == HOOK_SBOM_STAGED.template:
+                raise RuntimeError("boom")
+
+        monkeypatch.setattr("pitloom.plugins.hatch.log.info", _raise_when_staged)
 
         with pytest.raises(RuntimeError, match="boom"):
             hook.initialize("standard", build_data)
 
         assert len(cleanup_calls) == 1
-        assert not Path(cleanup_calls[0]).exists()
+        assert not cleanup_calls[0].exists()
         assert hook._staging_dir is None
-        assert hook._sbom_staging_path is None
+        staged = staged_sbom(build_data)
+        assert staged is not None and not staged.exists()
 
 
 def test_hook_finalize_idempotent() -> None:
@@ -267,8 +292,8 @@ def test_hook_sbom_files_appended_to_existing() -> None:
         hook.finalize("standard", build_data, "")
 
 
-def test_hook_with_pitloom_fragments() -> None:
-    """Fragments listed under [tool.pitloom] are merged."""
+def test_hook_with_pitloom_fragments(caplog: pytest.LogCaptureFixture) -> None:
+    """Fragments listed under [tool.pitloom] are merged, and counted."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         write_pyproject_with_pitloom_config(
@@ -299,12 +324,16 @@ def test_hook_with_pitloom_fragments() -> None:
 
         hook = make_hook(tmp, {})
         build_data: dict[str, Any] = {}
-        hook.initialize("standard", build_data)
+        with caplog.at_level(logging.INFO):
+            hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        data = json.loads(staged.read_text(encoding="utf-8"))
         names = [e.get("name") for e in data["@graph"]]
         assert "fragment-lib" in names
+        assert [m for m in caplog.messages if "(1 fragment(s))" in m]
 
         hook.finalize("standard", build_data, "")
 
@@ -322,10 +351,136 @@ def test_hook_missing_fragment_logs_warning(
         hook = make_hook(tmp, {})
         build_data: dict[str, Any] = {}
 
-        with caplog.at_level(logging.WARNING):
+        with caplog.at_level(logging.INFO):
             hook.initialize("standard", build_data)
 
         assert any("does_not_exist.json" in msg for msg in caplog.messages)
-        assert hook._sbom_staging_path is not None
+        staged = staged_sbom(build_data)
+        assert staged is not None
+        # The count is of the fragments merged, not of those configured.
+        assert [m for m in caplog.messages if "(0 fragment(s))" in m]
 
         hook.finalize("standard", build_data, "")
+
+
+def test_hook_editable_variant_is_skipped_with_one_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An editable wheel holds a .pth file, not the project's files: no SBOM."""
+    with tempfile.TemporaryDirectory() as tmp:
+        write_pyproject(Path(tmp))
+        hook = make_hook(tmp, {})
+        build_data: dict[str, Any] = {}
+        with caplog.at_level(logging.INFO):
+            hook.initialize("editable", build_data)
+        assert staged_sbom(build_data) is None
+        assert "sbom_files" not in build_data
+        assert [m for m in caplog.messages if "'editable' skipped" in m] != []
+        assert len(caplog.messages) == 1
+
+
+@pytest.mark.parametrize(
+    ("configured", "from_hook"),
+    [
+        ("sub/testpkg-0.1.0.spdx3.json", False),
+        ("/tmp/x/testpkg-0.1.0.spdx3.json", True),
+        ("sub/TestPkg-0.1.0.SPDX3.json", False),
+        ("/tmp/x/TESTPKG-0.1.0.spdx3.json", True),
+    ],
+    ids=["project-sbom-files", "other-hook", "case-only-project", "case-only-hook"],
+)
+def test_hook_refuses_an_sbom_name_already_placed(
+    capsys: pytest.CaptureFixture[str], configured: str, from_hook: bool
+) -> None:
+    """Whatever Hatchling already puts under .dist-info/sboms/ under the
+    staged name (``sbom-files``, or another hook's ``build_data`` entry) is
+    one ERROR, naming ``sbom-basename``, and nothing is staged."""
+    with tempfile.TemporaryDirectory() as tmp:
+        write_pyproject(Path(tmp))
+        hook = make_hook(tmp, {})
+        build_data: dict[str, Any] = {}
+        if from_hook:
+            build_data["sbom_files"] = [configured]
+        else:
+            cast(Any, hook.build_config).sbom_files.append(configured)
+        with pytest.raises(ValueError, match="sbom-basename"):
+            hook.initialize("standard", build_data)
+        assert build_data.get("sbom_files", []) == ([configured] if from_hook else [])
+        errors = [
+            line
+            for line in capsys.readouterr().err.splitlines()
+            if line.startswith("ERROR: ")
+        ]
+        assert len(errors) == 1
+        assert errors[0].startswith("ERROR: Pitloom build hook: ")
+        assert configured in errors[0]
+
+
+_POINTER_TEXT = (
+    "'m.bin': header is a Git LFS pointer, content not pulled "
+    f"(oid sha256:{'0f' * 32}, size 3 bytes); run 'git lfs pull'"
+)
+
+
+@pytest.mark.parametrize(
+    ("raised", "tail"),
+    [
+        (
+            CodedValueError(
+                LFS_POINTER,
+                line=LFS_PULL_ERROR_LINE,
+                path="m.bin",
+                oid="0f" * 32,
+                size=3,
+            ),
+            f"{_POINTER_TEXT} [lfs-pointer]",
+        ),
+        pytest.param(
+            ValueError("'m.bin': x"),
+            "'m.bin': x",
+            marks=pytest.mark.uncoded_output(
+                r"^ERROR: Pitloom build hook: 'm\.bin': x$"
+            ),
+        ),
+    ],
+    ids=["coded", "plain"],
+)
+def test_hook_failure_line_ends_in_a_catalogued_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raised: ValueError,
+    tail: str,
+) -> None:
+    """The one ``ERROR:`` of a failed build ends in the exception's code, as
+    the CLI's does; a plain exception prints as before."""
+
+    def _fail(*_args: object) -> None:
+        raise raised
+
+    monkeypatch.setattr(PitloomBuildHook, "_generate", _fail)
+    hook = make_hook(str(tmp_path), {})
+    with pytest.raises(ValueError):
+        hook.initialize("standard", {})
+    err = capsys.readouterr().err.splitlines()
+    assert err == [f"ERROR: Pitloom build hook: {tail}"]
+    assert trusted_message(err[0]) is (LFS_POINTER if tail != "'m.bin': x" else None)
+
+
+def test_staging_refuses_a_frame_that_does_not_allow_its_line_on_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The directory is removed later by ``weakref.finalize``, where an
+    ``InternalError`` is lost: the frame is checked before it is made."""
+    narrowed = Frame(
+        levels=frozenset({"WARNING"}),
+        template=HOOK_STEP_FRAME.template,
+        surface="a test",
+        codes=frozenset({"build-failed"}),
+    )
+    monkeypatch.setattr(hatch, "HOOK_STEP_FRAME", narrowed)
+    with mock.patch.object(hatch, "mkdtemp") as made:
+        with pytest.raises(InternalError):
+            # pylint: disable-next=protected-access
+            hatch._stage_sbom_file("{}", "x.spdx3.json")
+    made.assert_not_called()

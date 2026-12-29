@@ -17,8 +17,7 @@ test_huggingface_vision.py, test_huggingface_vision_robotics.py.
 from __future__ import annotations
 
 from pitloom.extract.remote.huggingface import read_huggingface
-
-from .hf_patches._hf_patches_gated_access import (
+from tests.extract.remote.hf_patches._hf_patches_gated_access import (
     _patch_aya_vision,
     _patch_cohere_aya_23,
     _patch_gemma,
@@ -35,7 +34,7 @@ from .hf_patches._hf_patches_gated_access import (
 def test_gemma_name() -> None:
     with _patch_gemma():
         meta = read_huggingface("google/gemma-2b")
-    assert meta.name == "gemma-2b"
+    assert meta.name == "google/gemma-2b"
 
 
 def test_gemma_no_architecture_when_gated_config() -> None:
@@ -54,7 +53,7 @@ def test_gemma_no_domain_when_no_pipeline_tag() -> None:
 def test_serengeti_name() -> None:
     with _patch_serengeti():
         meta = read_huggingface("UBC-NLP/serengeti-E250")
-    assert meta.name == "serengeti-E250"
+    assert meta.name == "UBC-NLP/serengeti-E250"
 
 
 def test_serengeti_electra_type_and_architecture() -> None:
@@ -103,7 +102,7 @@ def test_serengeti_unlimited_tokenizer_max_length_filtered() -> None:
 def test_aya_vision_name() -> None:
     with _patch_aya_vision():
         meta = read_huggingface("CohereLabs/aya-vision-8b")
-    assert meta.name == "aya-vision-8b"
+    assert meta.name == "CohereLabs/aya-vision-8b"
 
 
 def test_aya_vision_no_architecture_when_gated() -> None:
@@ -143,7 +142,7 @@ def test_aya_vision_extra_data_has_hf_url() -> None:
 def test_inkubalm_name() -> None:
     with _patch_inkubalm():
         meta = read_huggingface("lelapa/InkubaLM-0.4B")
-    assert meta.name == "InkubaLM-0.4B"
+    assert meta.name == "lelapa/InkubaLM-0.4B"
 
 
 def test_inkubalm_no_architecture_when_gated() -> None:
@@ -226,7 +225,7 @@ def test_nllb_no_language_when_no_card() -> None:
 def test_talkie_no_config_base_model_finetune() -> None:
     with _patch_talkie():
         meta = read_huggingface("talkie-lm/talkie-1930-13b-it")
-    assert meta.extra_data.get("hf.base_model") == "talkie-lm/talkie-1930-13b-base"
+    assert meta.extra_data.get("hf.base_model") == ["talkie-lm/talkie-1930-13b-base"]
     assert meta.extra_data.get("hf.base_model_relation") == "finetune"
     assert meta.type_of_model is None  # no config.json
 

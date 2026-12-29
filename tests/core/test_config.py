@@ -4,26 +4,46 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for [tool.pitloom] config parsing: extract-file-header,
-[tool.pitloom.content-type], ids-file, enrich, [tool.pitloom.fragment]."""
+[tool.pitloom.content-type], id-registry, enrich, [tool.pitloom.fragment].
+
+See also: test_config_moved_keys.py (moved-key guards, PitloomConfig
+helper properties, provenance, sbom-basename -- split out of this file,
+see AGENTS.md's file-size rule).
+"""
+
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
-from pitloom._embed_wheel import _validate_sbom_filename
+from pitloom.core._config_parse_scan import (
+    _read_max_dataset_hash_bytes,
+    _read_max_download_bytes,
+    _read_max_model_extract_bytes,
+    _read_scan_model_usage,
+)
 from pitloom.core.config import (
-    VALID_CONTENT_TYPE_METHODS,
     FragmentConfig,
-    PitloomConfig,
     _read_content_type_settings,
     _read_enrich_settings,
     _read_extract_file_header,
     _read_fragments,
-    _read_ids_file,
+    _read_id_registry,
     _read_use_lockfile_setting,
     parse_pitloom_config,
 )
 from pitloom.core.content_type_config import ContentTypeOverride
-from pitloom.core.creation import Creator, Tool
-from pitloom.core.file_names import is_plain_file_name
+from pitloom.messages import code_of
+
+_FILES = r"\[tool.pitloom.fragment\] files"
+_PATTERN_LINE = (
+    r"\[\[tool.pitloom.content-type.override\]\] entry 0 pattern: "
+    r"must be a non-empty string, "
+)
+_MEDIA_LINE = (
+    r"\[\[tool.pitloom.content-type.override\]\] entry 0 content-type: "
+    r"must be a media type type/subtype \(image/png\), "
+)
 
 # ---------------------------------------------------------------------------
 # _read_extract_file_header
@@ -40,8 +60,85 @@ def test_read_extract_file_header_explicit_false() -> None:
 
 
 def test_read_extract_file_header_non_bool_raises() -> None:
-    with pytest.raises(ValueError, match="'extract-file-header' must be a boolean"):
+    with pytest.raises(
+        ValueError, match=r"\[tool.pitloom\] extract-file-header: must be true or false"
+    ):
         _read_extract_file_header({"extract-file-header": "yes"})
+
+
+def test_read_scan_model_usage_keeps_absent_none_and_false_false() -> None:
+    assert _read_scan_model_usage({}) is None
+    assert _read_scan_model_usage({"scan-model-usage": False}) is False
+    assert _read_scan_model_usage({"scan-model-usage": True}) is True
+    with pytest.raises(
+        ValueError, match=r"\[tool.pitloom\] scan-model-usage: must be true or false"
+    ):
+        _read_scan_model_usage({"scan-model-usage": "yes"})
+
+
+#: (reader, key, PitloomConfig field, default) of each byte ceiling.
+_CEILINGS = [
+    (
+        _read_max_model_extract_bytes,
+        "max-model-extract-bytes",
+        "max_model_extract_bytes",
+        512 * 1024 * 1024,
+    ),
+    (
+        _read_max_dataset_hash_bytes,
+        "max-dataset-hash-bytes",
+        "max_dataset_hash_bytes",
+        4 * 1024 * 1024 * 1024,
+    ),
+    (
+        _read_max_download_bytes,
+        "max-download-bytes",
+        "max_download_bytes",
+        512 * 1024 * 1024,
+    ),
+]
+_CEILING_IDS = ["model-extract", "dataset-hash", "download"]
+
+
+@pytest.mark.parametrize(
+    ("reader", "key", "field", "default"), _CEILINGS, ids=_CEILING_IDS
+)
+def test_read_byte_ceiling_default_and_value(
+    reader: Callable[[dict[str, Any]], int], key: str, field: str, default: int
+) -> None:
+    assert reader({}) == default
+    assert reader({key: 64}) == 64
+    assert getattr(parse_pitloom_config({}), field) == default
+    assert getattr(parse_pitloom_config({"tool": {"pitloom": {key: 1}}}), field) == 1
+
+
+@pytest.mark.parametrize(
+    ("reader", "key", "field", "default"), _CEILINGS, ids=_CEILING_IDS
+)
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (0, "must be an integer of at least 1, got an integer 0"),  # not "unlimited"
+        (-1, "must be an integer of at least 1, got an integer -1"),
+        (True, "must be an integer, got a boolean true"),
+        ("64", "must be an integer, got a string '64'"),
+        (1.5, "must be an integer, got a float 1.5"),
+    ],
+)
+def test_read_byte_ceiling_rejects_non_positive_and_non_int(
+    reader: Callable[[dict[str, Any]], int],
+    key: str,
+    field: str,
+    default: int,
+    value: object,
+    message: str,
+) -> None:
+    del field, default
+    with pytest.raises(ValueError, match=message) as exc:
+        reader({key: value})
+    assert str(exc.value).startswith(f"[tool.pitloom] {key}: ")
+    assert "\n" not in str(exc.value)
+    assert code_of(exc.value) == "config-invalid"
 
 
 # ---------------------------------------------------------------------------
@@ -62,25 +159,33 @@ def test_read_content_type_settings_explicit_enabled() -> None:
 
 @pytest.mark.parametrize("method", ["auto", "magika", "extension"])
 def test_read_content_type_settings_valid_methods(method: str) -> None:
-    pitloom_data = {"content-type": {"method": method}}
+    pitloom_data = {"content-type": {"detector": method}}
     _, resolved_method, _ = _read_content_type_settings(pitloom_data)
     assert resolved_method == method
 
 
 def test_read_content_type_settings_invalid_method_raises() -> None:
-    pitloom_data = {"content-type": {"method": "mimetypes"}}
-    with pytest.raises(ValueError, match="'method' must be one of"):
+    pitloom_data = {"content-type": {"detector": "mimetypes"}}
+    with pytest.raises(
+        ValueError,
+        match=r"\[tool.pitloom.content-type\] detector: must be one of auto, "
+        r"extension, magika",
+    ):
         _read_content_type_settings(pitloom_data)
 
 
 def test_read_content_type_settings_non_table_raises() -> None:
     """[tool.pitloom.content-type] must be a table."""
-    with pytest.raises(ValueError, match="must be a table"):
+    with pytest.raises(
+        ValueError, match=r"\[tool.pitloom.content-type\]: must be a table"
+    ):
         _read_content_type_settings({"content-type": "not-a-table"})
 
 
 def test_read_content_type_settings_non_bool_enabled_raises() -> None:
-    with pytest.raises(ValueError, match="'enabled' must be a boolean"):
+    with pytest.raises(
+        ValueError, match=r"content-type\] enabled: must be true or false"
+    ):
         _read_content_type_settings({"content-type": {"enabled": "yes"}})
 
 
@@ -117,13 +222,19 @@ def test_read_content_type_settings_override_absent_defaults_empty() -> None:
 def test_read_content_type_settings_override_non_list_raises() -> None:
     """'override' must be an array (of tables)."""
     pitloom_data = {"content-type": {"override": "not-a-list"}}
-    with pytest.raises(ValueError, match="must be an array of tables"):
+    with pytest.raises(
+        ValueError,
+        match=r"\[\[tool.pitloom.content-type.override\]\]: must be an array of tables",
+    ):
         _read_content_type_settings(pitloom_data)
 
 
 def test_read_content_type_settings_override_entry_non_table_raises() -> None:
     pitloom_data = {"content-type": {"override": ["not-a-table"]}}
-    with pytest.raises(ValueError, match="entry must be a table"):
+    with pytest.raises(
+        ValueError,
+        match=r"\[\[tool.pitloom.content-type.override\]\] entry 0: must be a table",
+    ):
         _read_content_type_settings(pitloom_data)
 
 
@@ -131,7 +242,7 @@ def test_read_content_type_settings_override_missing_pattern() -> None:
     pitloom_data = {
         "content-type": {"override": [{"content-type": "image/png"}]},
     }
-    with pytest.raises(ValueError, match="'pattern' must be a non-empty string"):
+    with pytest.raises(ValueError, match=_PATTERN_LINE + "got nothing"):
         _read_content_type_settings(pitloom_data)
 
 
@@ -140,7 +251,7 @@ def test_read_content_type_settings_override_empty_pattern() -> None:
     pitloom_data = {
         "content-type": {"override": [{"pattern": "", "content-type": "image/png"}]},
     }
-    with pytest.raises(ValueError, match="'pattern' must be a non-empty string"):
+    with pytest.raises(ValueError, match=_PATTERN_LINE + "got a string ''"):
         _read_content_type_settings(pitloom_data)
 
 
@@ -148,7 +259,7 @@ def test_read_content_type_settings_override_missing_content_type() -> None:
     pitloom_data = {
         "content-type": {"override": [{"pattern": "*.png"}]},
     }
-    with pytest.raises(ValueError, match="'content-type' must be a MIME type"):
+    with pytest.raises(ValueError, match=_MEDIA_LINE + "got nothing"):
         _read_content_type_settings(pitloom_data)
 
 
@@ -157,26 +268,32 @@ def test_read_content_type_settings_override_malformed_content_type() -> None:
     pitloom_data = {
         "content-type": {"override": [{"pattern": "*.png", "content-type": "PNG"}]},
     }
-    with pytest.raises(ValueError, match="'content-type' must be a MIME type"):
+    with pytest.raises(ValueError, match=_MEDIA_LINE + "got a string 'PNG'"):
         _read_content_type_settings(pitloom_data)
 
 
 # ---------------------------------------------------------------------------
-# _read_ids_file
+# _read_id_registry
 # ---------------------------------------------------------------------------
 
 
-def test_read_ids_file_defaults_none_when_absent() -> None:
-    assert _read_ids_file({}) is None
+def test_read_id_registry_defaults_none_when_absent() -> None:
+    assert _read_id_registry({}) is None
 
 
-def test_read_ids_file_explicit_string() -> None:
-    assert _read_ids_file({"ids-file": "loom-ids.json"}) == "loom-ids.json"
+def test_read_id_registry_explicit_string() -> None:
+    assert (
+        _read_id_registry({"id-registry": "loom-id-registry.json"})
+        == "loom-id-registry.json"
+    )
 
 
-def test_read_ids_file_non_string_raises() -> None:
-    with pytest.raises(ValueError, match="'ids-file' must be a string"):
-        _read_ids_file({"ids-file": 123})
+def test_read_id_registry_non_string_raises() -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"\[tool.pitloom\] id-registry: must be a string, got an integer 123",
+    ):
+        _read_id_registry({"id-registry": 123})
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +310,9 @@ def test_read_enrich_settings_explicit_true() -> None:
 
 
 def test_read_enrich_settings_non_bool_raises() -> None:
-    with pytest.raises(ValueError, match="'enrich' must be a boolean"):
+    with pytest.raises(
+        ValueError, match=r"\[tool.pitloom\] enrich: must be true or false"
+    ):
         _read_enrich_settings({"enrich": "yes"})
 
 
@@ -212,7 +331,9 @@ def test_read_use_lockfile_setting_explicit_false() -> None:
 
 
 def test_read_use_lockfile_setting_non_bool_raises() -> None:
-    with pytest.raises(ValueError, match="'use-lockfile' must be a boolean"):
+    with pytest.raises(
+        ValueError, match=r"\[tool.pitloom\] use-lockfile: must be true or false"
+    ):
         _read_use_lockfile_setting({"use-lockfile": "yes"})
 
 
@@ -231,6 +352,7 @@ def test_parse_pitloom_config_use_lockfile_false() -> None:
 
 
 def test_read_fragments_defaults_empty_when_absent() -> None:
+    # pylint: disable-next=use-implicit-booleaness-not-comparison
     assert _read_fragments({}) == []
 
 
@@ -250,10 +372,10 @@ def test_read_fragments_table_entry_with_all_fields() -> None:
             "files": [
                 {
                     "path": "model.spdx3.json",
-                    "role": "ai_model",
+                    "describes": "ai_model",
                     "description": "fine-tune training provenance",
                     "required": True,
-                    "sha256": "a3f1",
+                    "sha256": "a3f1" * 16,
                     "link-to-main": "trainedOn",
                 }
             ]
@@ -262,20 +384,20 @@ def test_read_fragments_table_entry_with_all_fields() -> None:
     assert _read_fragments(pitloom_data) == [
         FragmentConfig(
             path="model.spdx3.json",
-            role="ai_model",
+            describes="ai_model",
             description="fine-tune training provenance",
             required=True,
-            sha256="a3f1",
+            sha256="a3f1" * 16,
             link_to_main="trainedOn",
         )
     ]
 
 
-def test_read_fragments_unrecognised_role_value_still_parses() -> None:
-    """role is genuinely unvalidated -- any string is accepted."""
-    pitloom_data = {"fragment": {"files": [{"path": "a.json", "role": "widget"}]}}
+def test_read_fragments_unrecognised_describes_value_still_parses() -> None:
+    """describes is genuinely unvalidated -- any string is accepted."""
+    pitloom_data = {"fragment": {"files": [{"path": "a.json", "describes": "widget"}]}}
     assert _read_fragments(pitloom_data) == [
-        FragmentConfig(path="a.json", role="widget")
+        FragmentConfig(path="a.json", describes="widget")
     ]
 
 
@@ -286,19 +408,22 @@ def test_read_fragments_mixes_plain_string_and_table_entries() -> None:
         "fragment": {
             "files": [
                 "plain.spdx3.json",
-                {"path": "table.spdx3.json", "role": "dataset"},
+                {"path": "table.spdx3.json", "describes": "dataset"},
             ]
         }
     }
     assert _read_fragments(pitloom_data) == [
         FragmentConfig(path="plain.spdx3.json"),
-        FragmentConfig(path="table.spdx3.json", role="dataset"),
+        FragmentConfig(path="table.spdx3.json", describes="dataset"),
     ]
 
 
 def test_read_fragments_table_entry_missing_path_raises() -> None:
-    pitloom_data = {"fragment": {"files": [{"role": "ai_model"}]}}
-    with pytest.raises(ValueError, match="valid 'path'"):
+    pitloom_data = {"fragment": {"files": [{"describes": "ai_model"}]}}
+    with pytest.raises(
+        ValueError,
+        match=_FILES + r" entry 0 path: must be a non-empty string, got nothing",
+    ):
         _read_fragments(pitloom_data)
 
 
@@ -308,19 +433,28 @@ def test_read_fragments_plain_string_empty_path_raises() -> None:
     field, validated the same way regardless of which TOML shape it's
     written in."""
     pitloom_data = {"fragment": {"files": [""]}}
-    with pytest.raises(ValueError, match="must not be an empty string"):
+    with pytest.raises(
+        ValueError,
+        match=_FILES + r" entry 0: must be a non-empty string, got a string ''",
+    ):
         _read_fragments(pitloom_data)
 
 
 def test_read_fragments_table_entry_non_bool_required_raises() -> None:
     pitloom_data = {"fragment": {"files": [{"path": "a.json", "required": "yes"}]}}
-    with pytest.raises(ValueError, match="'required' must be a boolean"):
+    with pytest.raises(
+        ValueError, match=_FILES + r" entry 0 required: must be true or false"
+    ):
         _read_fragments(pitloom_data)
 
 
 def test_read_fragments_entry_neither_string_nor_table_raises() -> None:
     pitloom_data = {"fragment": {"files": [42]}}
-    with pytest.raises(ValueError, match="must each be a string or table"):
+    with pytest.raises(
+        ValueError,
+        match=_FILES
+        + r" entry 0: must be a string or an inline table, got an integer 42",
+    ):
         _read_fragments(pitloom_data)
 
 
@@ -330,249 +464,41 @@ def test_read_fragments_files_not_a_list_raises(files: object) -> None:
     absent setting: it raises, as a wrong-shaped [tool.pitloom.provenance]
     or [tool.pitloom.content-type] does, instead of dropping every fragment
     (a ``required`` one included) without a word."""
-    with pytest.raises(ValueError, match="'files' must be an array"):
+    with pytest.raises(ValueError, match=_FILES + ": must be an array, got "):
         _read_fragments({"fragment": {"files": files}})
 
 
 def test_read_fragments_fragment_not_a_table_raises() -> None:
-    with pytest.raises(ValueError, match=r"\[tool.pitloom.fragment\] must be a table"):
+    with pytest.raises(
+        ValueError,
+        match=r"\[tool.pitloom.fragment\]: must be a table, got an integer 3",
+    ):
         _read_fragments({"fragment": 3})
 
 
-def test_read_fragments_table_entry_non_str_role_raises() -> None:
-    pitloom_data = {"fragment": {"files": [{"path": "a.json", "role": 1}]}}
-    with pytest.raises(ValueError, match="'role' must be a string"):
+def test_read_fragments_table_entry_non_str_describes_raises() -> None:
+    pitloom_data = {"fragment": {"files": [{"path": "a.json", "describes": 1}]}}
+    with pytest.raises(ValueError, match=_FILES + r" entry 0 describes: must be a"):
         _read_fragments(pitloom_data)
 
 
 def test_read_fragments_table_entry_non_str_description_raises() -> None:
     pitloom_data = {"fragment": {"files": [{"path": "a.json", "description": ["x"]}]}}
-    with pytest.raises(ValueError, match="'description' must be a string"):
+    with pytest.raises(
+        ValueError, match=_FILES + r" entry 0 description: must be a string"
+    ):
         _read_fragments(pitloom_data)
 
 
 def test_read_fragments_table_entry_non_str_sha256_raises() -> None:
     pitloom_data = {"fragment": {"files": [{"path": "a.json", "sha256": 123}]}}
-    with pytest.raises(ValueError, match="'sha256' must be a string"):
+    with pytest.raises(ValueError, match=_FILES + r" entry 0 sha256: must be a string"):
         _read_fragments(pitloom_data)
 
 
 def test_read_fragments_table_entry_non_str_link_to_main_raises() -> None:
     pitloom_data = {"fragment": {"files": [{"path": "a.json", "link-to-main": False}]}}
-    with pytest.raises(ValueError, match="'link-to-main' must be a string"):
-        _read_fragments(pitloom_data)
-
-
-# ---------------------------------------------------------------------------
-# Old-shaped keys raise instead of being silently ignored (moved-keys guard)
-# ---------------------------------------------------------------------------
-
-
-def test_old_ids_table_raises_instead_of_silently_ignored() -> None:
-    """A leftover [tool.pitloom.ids] table must error, not silently
-    revert ids-file to auto-discovery."""
-    data = {"tool": {"pitloom": {"ids": {"file": "custom-ids.json"}}}}
-    with pytest.raises(ValueError, match=r"\[tool\.pitloom\.ids\] has moved to"):
-        parse_pitloom_config(data)
-
-
-def test_old_fragments_table_raises_instead_of_silently_ignored() -> None:
-    """A leftover plural [tool.pitloom.fragments] table must error, not
-    silently drop every registered fragment from the SBOM."""
-    data = {"tool": {"pitloom": {"fragments": {"files": ["a.json"]}}}}
-    with pytest.raises(ValueError, match=r"\[tool\.pitloom\.fragments\] has moved to"):
-        parse_pitloom_config(data)
-
-
-def test_old_file_headers_table_raises_instead_of_silently_ignored() -> None:
-    """A leftover [tool.pitloom.file-headers] table must error, not
-    silently revert extract-file-header/content-type to their new
-    defaults (the opposite of the project's configured intent)."""
-    data = {
-        "tool": {
-            "pitloom": {"file-headers": {"enabled": False, "detect-content-type": True}}
-        }
-    }
     with pytest.raises(
-        ValueError, match=r"\[tool\.pitloom\.file-headers\] has moved to"
+        ValueError, match=_FILES + r" entry 0 link-to-main: must be a string"
     ):
-        parse_pitloom_config(data)
-
-
-def test_old_enrich_table_raises_instead_of_silently_ignored() -> None:
-    """A leftover table-shaped [tool.pitloom.enrich] must error with a
-    clear message, not the generic 'must be a boolean, got dict' it would
-    otherwise surface."""
-    data = {"tool": {"pitloom": {"enrich": {"local": True}}}}
-    with pytest.raises(ValueError, match=r"\[tool\.pitloom\.enrich\] has moved to"):
-        parse_pitloom_config(data)
-
-
-def test_new_style_config_unaffected_by_moved_keys_guard() -> None:
-    """The guard must not false-positive on the current, correct shape."""
-    data = {
-        "tool": {
-            "pitloom": {
-                "ids-file": "loom-ids.json",
-                "fragment": {"files": ["a.json"]},
-                "extract-file-header": False,
-                "enrich": True,
-                "content-type": {"enabled": True},
-            }
-        }
-    }
-    config = parse_pitloom_config(data)
-    assert config.ids_file == "loom-ids.json"
-    assert config.fragments == [FragmentConfig(path="a.json")]
-    assert config.extract_file_header is False
-    assert config.enrich_local is True
-    assert config.content_type_enabled is True
-
-
-# ---------------------------------------------------------------------------
-# VALID_CONTENT_TYPE_METHODS export (shared by CLI/API, not just config.py)
-# ---------------------------------------------------------------------------
-
-
-def test_valid_content_type_methods_is_public() -> None:
-    assert VALID_CONTENT_TYPE_METHODS == frozenset({"auto", "magika", "extension"})
-
-
-def test_pitloom_config_helper_properties() -> None:
-    """Test PitloomConfig properties convert scalar fields to model objects."""
-    cfg = PitloomConfig(
-        provenance_format="annotation",
-        provenance_schema="spdx3",
-        provenance_detail="full",
-        provenance_preserve_source_metadata="always",
-        provenance_max_source_metadata_bytes=5000,
-        content_type_enabled=True,
-        content_type_method="magika",
-        enrich_local=True,
-        creators=[Creator(name="Alice", type="person")],
-        tools=[Tool(name="Pitloom")],
-        creation_datetime="2026-08-14T00:00:00Z",
-        creation_comment="Test comment",
-    )
-
-    prov = cfg.provenance
-    assert prov.format == "annotation"
-    assert prov.schema == "spdx3"
-    assert prov.detail == "full"
-    assert prov.preserve_source_metadata == "always"
-    assert prov.max_source_metadata_bytes == 5000
-
-    ct = cfg.content_type
-    assert ct.enabled is True
-    assert ct.method == "magika"
-
-    enrich = cfg.enrich
-    assert enrich.local is True
-
-    creation = cfg.creation_metadata
-    assert len(creation.creators) == 1
-    assert creation.creators[0].name == "Alice"
-    assert creation.tools is not None and len(creation.tools) == 1
-    assert creation.creation_datetime == "2026-08-14T00:00:00Z"
-    assert creation.creation_comment == "Test comment"
-
-
-def test_read_provenance_non_table_raises() -> None:
-    data = {"tool": {"pitloom": {"provenance": "string"}}}
-    with pytest.raises(ValueError, match="must be a table"):
-        parse_pitloom_config(data)
-
-
-def test_read_provenance_non_string_key_raises() -> None:
-    data = {"tool": {"pitloom": {"provenance": {"format": 123}}}}
-    with pytest.raises(ValueError, match="must be a string"):
-        parse_pitloom_config(data)
-
-
-def test_read_provenance_invalid_format_raises() -> None:
-    data = {"tool": {"pitloom": {"provenance": {"format": "invalid"}}}}
-    with pytest.raises(ValueError, match="must be one of"):
-        parse_pitloom_config(data)
-
-
-@pytest.mark.parametrize(
-    ("data", "match"),
-    [
-        ({"tool": 3}, r"\[tool\] must be a table"),
-        ({"tool": {"pitloom": 3}}, r"\[tool.pitloom\] must be a table"),
-        (
-            {"tool": {"pitloom": {"creation": "not-a-table"}}},
-            r"\[tool.pitloom.creation\] must be a table",
-        ),
-        (
-            {"tool": {"pitloom": {"creation": {"creation-datetime": 3}}}},
-            "'creation-datetime' must be a string",
-        ),
-        (
-            {"tool": {"pitloom": {"sbom-basename": 3}}},
-            "'sbom-basename' must be a string",
-        ),
-    ],
-    ids=["tool", "pitloom", "creation", "creation-datetime", "sbom-basename"],
-)
-def test_parse_pitloom_config_wrong_shape_raises(
-    data: dict[str, object], match: str
-) -> None:
-    """A present value of the wrong type raises a ValueError naming the key,
-    never degrades to the default (it would silently drop the user's
-    setting) nor crashes later with an AttributeError."""
-    with pytest.raises(ValueError, match=match):
-        parse_pitloom_config(data)
-
-
-def test_parse_pitloom_config_absent_tables_are_defaults() -> None:
-    """Absent is not wrong: no [tool], no [tool.pitloom], an empty
-    ``sbom-basename`` all give the defaults."""
-    assert parse_pitloom_config({}) == parse_pitloom_config({"tool": {}})
-    config = parse_pitloom_config({"tool": {"pitloom": {"sbom-basename": ""}}})
-    assert config.sbom_basename is None
-
-
-def test_parse_pitloom_config_describe_relationship_non_bool_raises() -> None:
-    data = {"tool": {"pitloom": {"describe-relationship": "yes"}}}
-    with pytest.raises(ValueError, match="describe-relationship must be a boolean"):
-        parse_pitloom_config(data)
-
-
-def test_read_provenance_invalid_detail_raises() -> None:
-    data = {"tool": {"pitloom": {"provenance": {"detail": "invalid"}}}}
-    with pytest.raises(ValueError, match="must be one of"):
-        parse_pitloom_config(data)
-
-
-@pytest.mark.parametrize(
-    "value",
-    ["../escaped", "sub/name", "a\\b", "/abs", "C:name", ".", "..", "a\x00b", "  "],
-)
-def test_sbom_basename_must_be_a_file_name(value: str) -> None:
-    """A config -- possibly a third-party sdist's -- must not choose where
-    the SBOM is written."""
-    with pytest.raises(ValueError, match="'sbom-basename' must be a file name"):
-        parse_pitloom_config({"tool": {"pitloom": {"sbom-basename": value}}})
-
-
-def test_sbom_basename_plain_name_is_kept() -> None:
-    data = {"tool": {"pitloom": {"sbom-basename": "demo-1.0..sbom"}}}
-    assert parse_pitloom_config(data).sbom_basename == "demo-1.0..sbom"
-
-
-def test_config_and_embed_flag_share_one_file_name_rule() -> None:
-    """Drift guard: the ``sbom-basename`` key and the embedded name agree."""
-    for name in ("ok", "a:b", "a/b", "..", "a\x00b", "  ", "x.spdx3.json"):
-        data = {"tool": {"pitloom": {"sbom-basename": name}}}
-        try:
-            parse_pitloom_config(data)
-            key_ok = True
-        except ValueError:
-            key_ok = False
-        try:
-            _validate_sbom_filename(name)
-            flag_ok = True
-        except ValueError:
-            flag_ok = False
-        assert key_ok == flag_ok == is_plain_file_name(name), name
+        _read_fragments(pitloom_data)

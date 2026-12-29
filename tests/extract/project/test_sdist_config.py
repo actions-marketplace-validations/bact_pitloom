@@ -9,7 +9,7 @@ The same ``pyproject.toml``/``setup.cfg`` gives the same config (or the same
 failure) whether it is read from a directory or from a ``.tar.gz``/``.zip``
 of it -- one rule, :func:`pitloom.core.config.select_project_config`, picks
 the source for both, by presence of ``[tool.pitloom]``, never by value. Only
-``ids-file`` and fragments differ: they cannot apply to an archive, so they
+``id-registry`` and fragments differ: they cannot apply to an archive, so they
 are dropped (documented, not warned).
 
 See also:
@@ -25,9 +25,17 @@ from pathlib import Path
 
 import pytest
 
-from pitloom.core.config import PitloomConfig, pyproject_config_applies
+from pitloom.core.config import (
+    PitloomConfig,
+    pyproject_config_applies,
+    select_project_config,
+)
 from pitloom.extract.project import read_project, sdist_config_source
-from pitloom.extract.project.sdist import CONFIG_MEMBER_MAX_BYTES, read_sdist
+from pitloom.extract.project._sdist_scan import CONFIG_MEMBER_MAX_BYTES
+from pitloom.extract.project.sdist import read_sdist
+from pitloom.messages import code_of
+from pitloom.messages.files import OVER_CAP
+from tests._message_drift import raised_as
 from tests.assemble.conftest import _make_sdist
 
 _NAMED = '[project]\nname = "demo"\nversion = "1.0.0"\n'
@@ -184,23 +192,23 @@ def test_read_config_false_does_not_parse_the_config(tmp_path: Path) -> None:
     assert config == PitloomConfig() and path is None
 
 
-def test_own_ids_file_is_dropped_silently(
+def test_own_id_registry_is_dropped_silently(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    sdist = _make_sdist(tmp_path, "[tool.pitloom]\nids-file = 'ids.json'\n")
+    sdist = _make_sdist(tmp_path, "[tool.pitloom]\nid-registry = 'ids.json'\n")
     with caplog.at_level(logging.WARNING):
         config = read_sdist(sdist).config
-    assert config.ids_file is None
+    assert config.id_registry is None
     assert not caplog.records
     # the directory keeps it: a deliberate difference (as for fragments)
     _, dir_config, _ = read_project(
         _directory(
             tmp_path,
-            {"pyproject.toml": _NAMED + "[tool.pitloom]\nids-file = 'ids.json'\n"},
+            {"pyproject.toml": _NAMED + "[tool.pitloom]\nid-registry = 'ids.json'\n"},
         )
     )
-    assert dir_config.ids_file is not None
-    assert dataclasses.replace(dir_config, ids_file=None) == config
+    assert dir_config.id_registry is not None
+    assert dataclasses.replace(dir_config, id_registry=None) == config
 
 
 def test_read_project_names_the_member(tmp_path: Path) -> None:
@@ -282,6 +290,13 @@ def test_unreadable_pyproject_raises_and_never_falls_to_setup_cfg(
     assert read_sdist(sdist, read_config=False).metadata.name == "demo"
 
 
+def test_pyproject_at_the_cap_is_read(tmp_path: Path) -> None:
+    """Exactly :data:`CONFIG_MEMBER_MAX_BYTES` is read; one more is not."""
+    raw = _OVERSIZE[:CONFIG_MEMBER_MAX_BYTES]
+    sdist = _make_sdist(tmp_path, members={"pyproject.toml": raw})
+    assert read_sdist(sdist).config.pretty is True
+
+
 @_FMT
 def test_unreadable_pyproject_without_pkg_info_still_raises(
     tmp_path: Path, fmt: str
@@ -297,15 +312,6 @@ def test_unreadable_pyproject_without_pkg_info_still_raises(
         read_sdist(sdist)
 
 
-def test_unreadable_pyproject_without_config_logs_nothing(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    sdist = _make_sdist(tmp_path, members={"pyproject.toml": _OVERSIZE})
-    with caplog.at_level(logging.WARNING):
-        read_sdist(sdist, read_config=False)
-    assert not caplog.records
-
-
 @_FMT
 def test_oversize_first_member_still_wins_over_a_later_one(
     tmp_path: Path, fmt: str
@@ -319,26 +325,42 @@ def test_oversize_first_member_still_wins_over_a_later_one(
         },
         fmt=fmt,
     )
-    with pytest.raises(ValueError, match=rf"{sdist.name}:pyproject.toml: over"):
+    match = f"{sdist.name}:pyproject.toml: larger than the 1048576-byte config-member"
+    with pytest.raises(
+        ValueError, match=match + " cap for the project metadata; not read"
+    ) as caught:
         read_sdist(sdist)
+    assert raised_as(caught.value, OVER_CAP)
 
 
 @_FMT
 @pytest.mark.parametrize(
-    "text",
+    ("text", "code"),
     [
-        "[metadata]\nname = demo\n#" + "x" * CONFIG_MEMBER_MAX_BYTES,  # oversize
-        "[metadata]\nname = demo\n[tool:pitloom]\nsbom-basename = 100% x\n",
-        "no section header\n",  # not INI
+        ("[metadata]\nname = demo\n#" + "x" * CONFIG_MEMBER_MAX_BYTES, "over-cap"),
+        (
+            "[metadata]\nname = demo\n[tool:pitloom]\nsbom-basename = 100% x\n",
+            "config-malformed",
+        ),
+        ("no section header\n", "config-malformed"),  # not INI
     ],
     ids=["oversize", "interpolation", "not-ini"],
 )
 def test_unreadable_setup_cfg_raises_naming_it(
-    tmp_path: Path, fmt: str, text: str
+    tmp_path: Path, fmt: str, text: str, code: str | None
 ) -> None:
+    """Each is catalogued (``code_of``) and names the member once, as
+    ``FILE=``: a coded error is forwarded, never re-prefixed (``config file
+    '...': FILE=...``)."""
     sdist = _sdist(tmp_path, {"setup.cfg": text}, fmt)
-    with pytest.raises(ValueError, match=f"{sdist.name}:setup.cfg"):
+    with pytest.raises(ValueError, match=f"{sdist.name}:setup.cfg") as caught:
         read_sdist(sdist)
+    assert code_of(caught.value) == code
+    message = str(caught.value)
+    assert message.count(f"{sdist.name}:setup.cfg") == 1
+    if code == "config-malformed":  # (the over-cap line has its own wording)
+        assert message.startswith("FILE=")
+        assert "config file" not in message
 
 
 def test_config_source_names_member_and_table(tmp_path: Path) -> None:
@@ -462,7 +484,12 @@ def test_error_names_the_archive_path_as_given(tmp_path: Path) -> None:
     sdist = _make_sdist(nested, "[tool.pitloom]\npretty = 'yes'\n")
     with pytest.raises(ValueError) as info:
         read_sdist(sdist)
-    assert f"config file {sdist}:pyproject.toml:" in str(info.value)
+    message = str(info.value)
+    assert message.startswith(f"FILE={sdist}:pyproject.toml: [tool.pitloom] pretty: ")
+    assert code_of(info.value) == "config-invalid"
+    # Trap T4: one ``FILE=``, never ``config file '...': FILE=...``.
+    assert message.count("FILE=") == 1
+    assert "config file" not in message
 
 
 @_FMT
@@ -485,3 +512,12 @@ def test_unused_invalid_setup_cfg_config_fails_neither_target(
     (tmp_path / "used").mkdir()
     with pytest.raises(ValueError, match="offline"):
         read_sdist(_sdist(tmp_path / "used", members, fmt))
+
+
+def test_a_pyproject_that_does_not_apply_is_still_the_source_alone() -> None:
+    pyproject = PitloomConfig(pretty=True)
+    assert select_project_config(pyproject, False, None) == (
+        pyproject,
+        "pyproject.toml",
+    )
+    assert select_project_config(None, False, None) == (PitloomConfig(), None)

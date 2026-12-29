@@ -17,8 +17,7 @@ test_huggingface_vision_robotics.py.
 from __future__ import annotations
 
 from pitloom.extract.remote.huggingface import read_huggingface
-
-from .hf_patches._hf_patches_vision import (
+from tests.extract.remote.hf_patches._hf_patches_vision import (
     _patch_depth_pro,
     _patch_exaone_path,
     _patch_fibo_edit,
@@ -111,7 +110,7 @@ def test_fibo_edit_arxiv_extracted() -> None:
 def test_fibo_edit_base_model_relation() -> None:
     with _patch_fibo_edit():
         meta = read_huggingface("briaai/Fibo-Edit-RMBG")
-    assert meta.extra_data.get("hf.base_model") == "briaai/Fibo-Edit"
+    assert meta.extra_data.get("hf.base_model") == ["briaai/Fibo-Edit"]
     assert meta.extra_data.get("hf.base_model_relation") == "finetune"
 
 
@@ -150,7 +149,7 @@ def test_flood_image_detect_domain_and_base_model() -> None:
     with _patch_flood_image_detect():
         meta = read_huggingface("prithivMLmods/Flood-Image-Detection")
     assert "image-classification" in meta.usage.domains
-    assert meta.extra_data.get("hf.base_model") == "google/siglip2-base-patch16-512"
+    assert meta.extra_data.get("hf.base_model") == ["google/siglip2-base-patch16-512"]
     assert meta.extra_data.get("hf.base_model_relation") == "finetune"
 
 

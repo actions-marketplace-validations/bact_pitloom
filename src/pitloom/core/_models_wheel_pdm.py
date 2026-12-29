@@ -10,48 +10,88 @@ this backend is registered with ``needs_write_lock=True``, see
 :class:`~pitloom.core._models_wheel_dispatch._RegisteredBackend`),
 :mod:`pitloom.core._models_wheel_types`,
 :mod:`pitloom.core._models_wheel_setuptools` (the other "writer"
-backend, same ``_chdir`` contract); :mod:`pitloom.extract.project.pdm` (the
+backend, same ``discovery_chdir`` contract); :mod:`pitloom.extract.project.pdm` (the
 sibling metadata-side module, sharing this ``Builder``/``Context``
-construction pattern and its custom-build-hook caveat, documented there).
+construction pattern and its custom-build-hook caveat, documented there),
+:mod:`pitloom.core._models_wheel_clone` (what a clone leaves out).
 """
 
 from __future__ import annotations
 
 import logging
-import os
-import tempfile
-import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from importlib.metadata import entry_points
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from pitloom.core._models_wheel_types import IncludedFile, to_posix_distribution_path
+from pitloom.core._models_wheel_clone import warn_build_code_ignored
+from pitloom.core._models_wheel_guard import discovery_chdir, discovery_deadline
+from pitloom.core._models_wheel_types import (
+    IncludedFile,
+    to_posix_distribution_path,
+    warn_discovery_failed,
+)
+from pitloom.core.clone_mark import in_remote_clone
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.temp_dirs import temp_dir
+from pitloom.messages import PDM_FRAME
+
+if TYPE_CHECKING:
+    from pdm.backend.hooks import BuildHookInterface
+    from pdm.backend.wheel import WheelBuilder
 
 log = logging.getLogger(__name__)
 
 
-@contextmanager
-def _chdir(project_dir: Path) -> Iterator[None]:
-    """pdm-backend's own package auto-discovery
-    (``pdm.backend.base._find_top_packages``) globs relative to the
-    process's current working directory, not the ``Builder``'s own
-    ``location`` -- so, like setuptools, discovery needs to run from
-    *project_dir* for the duration of the call.
+def plugin_hooks() -> list[Any]:
+    """The build hooks of the installed PDM plugins (entry points of the
+    ``pdm.build.hook`` group): a hook class made once, or a hook module."""
+    hooks: list[Any] = []
+    for entry_point in entry_points(group="pdm.build.hook"):
+        hook = entry_point.load()
+        try:
+            hooks.append(hook())  # a hook class
+        except TypeError:
+            hooks.append(hook)  # a hook module
+    return hooks
 
-    This process-wide ``os.chdir()`` is only safe because
-    :mod:`pitloom.core._models_wheel_dispatch` -- the sole caller of
-    :func:`discover` -- runs every call to this function under its
-    read/write discovery lock's exclusive write mode (this backend is
-    registered with ``needs_write_lock=True`` there), which keeps it
-    from overlapping any other backend's discovery call; this module
-    holds no lock of its own.
-    """
-    original_cwd = Path.cwd()
-    os.chdir(project_dir)
-    try:
-        yield
-    finally:
-        os.chdir(original_cwd)
+
+def wheel_builder(project_dir: Path, plugins: list[Any] | None = None) -> WheelBuilder:
+    """pdm-backend's ``WheelBuilder`` for *project_dir*; in a Git URL's
+    clone, one that loads none of the repository's own build hooks: the
+    local hook (``pdm_build.py`` or ``custom-hook``), imported when the
+    builder is made, and ``run-setuptools``, which runs ``setup.py`` when
+    the files are listed. The hooks of installed plugins run as usual:
+    *plugins* (:func:`plugin_hooks`, loaded before the working directory
+    is the clone), else loaded when the builder is made."""
+    # pylint: disable-next=import-outside-toplevel
+    from pdm.backend.hooks.setuptools import SetuptoolsBuildHook
+
+    # pylint: disable-next=import-outside-toplevel
+    from pdm.backend.wheel import WheelBuilder
+
+    if not in_remote_clone():
+        return WheelBuilder(project_dir)
+
+    class _CloneWheelBuilder(WheelBuilder):
+        """Loads the hooks :func:`wheel_builder` keeps."""
+
+        def get_hooks(self) -> Iterable[BuildHookInterface]:
+            build = self.config.build_config
+            ignored = [
+                setting
+                for setting, named in (
+                    ("tool.pdm.build.custom-hook", build.custom_hook is not None),
+                    ("tool.pdm.build.run-setuptools", build.run_setuptools),
+                )
+                if named
+            ]
+            warn_build_code_ignored(project_dir, "pyproject.toml", ignored)
+            yield from (h for h in self.hooks if not isinstance(h, SetuptoolsBuildHook))
+            yield from plugin_hooks() if plugins is None else plugins
+
+    return _CloneWheelBuilder(project_dir)
 
 
 def discover(
@@ -59,12 +99,13 @@ def discover(
     *,
     # pylint: disable-next=unused-argument
     pyproject_data: dict[str, object] | None = None,
+    build_dir: Path | None = None,
 ) -> list[IncludedFile] | None:
     """Discover a wheel's file set using pdm-backend's own ``WheelBuilder``.
 
     Uses :class:`~pdm.backend.wheel.WheelBuilder` (not the plain
     ``Builder`` base) so a ``src/``-layout project's ``package-dir``
-    config is normalized away the same way a real PDM wheel would --
+    config is normalised away the same way a real PDM wheel would --
     ``WheelBuilder._collect_files()`` overrides the base class
     specifically to strip that prefix, which the base class alone does
     not do (see the ``physical_path``/``distribution_path`` split every
@@ -100,56 +141,50 @@ def discover(
     ``metadata["version"]``), so skipping ``initialize()`` changes
     nothing about the returned file set either -- only avoids the write.
 
-    ``context.build_dir`` points at a path guaranteed never to exist on
-    disk, never *project_dir* / ``.pdm-build`` itself: the base
-    ``Builder``'s ``get_files()`` unconditionally globs ``build_dir`` for
-    extra files via ``_collect_build_files()``, so pointing it at the
-    project's own ``.pdm-build/`` would leak any *stale* content left
-    over from a real ``pdm build`` the user ran previously (that
-    directory is normally only gitignored, not cleaned up) straight into
-    the returned file list -- a static rescan must reflect the source
-    tree, not whatever a past build happened to leave on disk.
+    ``context.build_dir`` is *build_dir*, an empty directory Pitloom made
+    (the dispatch's, removed once the SBOM is written), never *project_dir*
+    / ``.pdm-build``: the base ``Builder``'s ``get_files()`` globs
+    ``build_dir`` for extra files via ``_collect_build_files()``, so the
+    project's own ``.pdm-build/`` would leak *stale* content of a real
+    ``pdm build`` the user ran earlier into the returned file list. A build
+    hook that writes there (``run-setuptools``, a custom hook, a plugin)
+    adds files the returned list names inside *build_dir*. Without
+    *build_dir* (a direct call), a directory of this call's own is used
+    and removed before it returns, so such files are listed but gone.
 
     Returns ``None`` on any discovery failure (e.g. not a PDM project,
     malformed config) -- the caller falls back accordingly.
+
+    The builder loads the project's own build hook (``pdm_build.py``),
+    whose ``pdm_build_update_files`` runs here, and with ``run-setuptools``
+    runs ``setup.py``: in a Git URL's clone neither is loaded
+    (:func:`wheel_builder`).
 
     *pyproject_data* is accepted, not used, for the same reason
     :mod:`pitloom.core._models_wheel_poetry` ignores it: pdm-backend's
     own ``Config.from_pyproject()`` always re-reads ``pyproject.toml``
     itself, with no variant accepting a pre-parsed mapping.
     """
-    # pylint: disable=import-outside-toplevel,cyclic-import
+    # pylint: disable-next=import-outside-toplevel,cyclic-import
     from pdm.backend.base import Builder as PDMBuilder
+
+    # pylint: disable-next=import-outside-toplevel
     from pdm.backend.hooks.base import Context
-    from pdm.backend.wheel import WheelBuilder
 
     try:
-        with _chdir(project_dir):
-            builder = WheelBuilder(project_dir)
-            context = Context(
-                # A path guaranteed never to exist on disk (a random
-                # UUID under the system temp root, never created) --
-                # guarantees _collect_build_files()'s `if not
-                # context.build_dir.exists()` guard short-circuits, so
-                # it can never pick up stale build output (see
-                # docstring). Deliberately not tempfile.TemporaryDirectory():
-                # that actually creates the directory on disk (a real
-                # mkdtemp()/cleanup round trip) purely to prove
-                # non-existence, which a plain unused path already
-                # guarantees without touching the filesystem -- this
-                # call runs under the discovery dispatcher's exclusive
-                # write lock (see _chdir's docstring), so avoiding the
-                # extra I/O here also shortens how long every other
-                # discoverer is blocked.
-                build_dir=Path(tempfile.gettempdir())
-                / f"pitloom-unused-{uuid.uuid4().hex}",
-                dist_dir=project_dir,
-                kwargs={},
-                builder=builder,
-            )
-            files = list(PDMBuilder.get_files(builder, context))
-            # pylint: disable-next=protected-access
-            files.extend(builder._get_wheel_data(context))
+        plugins = plugin_hooks() if in_remote_clone() else None
+        with discovery_chdir(project_dir), discovery_deadline(project_dir):
+            builder = wheel_builder(project_dir, plugins)
+            with _build_dir_for(build_dir) as context_build_dir:
+                context = Context(
+                    build_dir=context_build_dir,
+                    dist_dir=project_dir,
+                    kwargs={},
+                    builder=builder,
+                )
+                files = list(PDMBuilder.get_files(builder, context))
+                # pylint: disable-next=protected-access
+                files.extend(builder._get_wheel_data(context))
         return [
             IncludedFile(
                 path=str(full_path),
@@ -157,7 +192,19 @@ def discover(
             )
             for rel_path, full_path in files
         ]
-    # pylint: disable=broad-exception-caught
+    # pylint: disable-next=broad-exception-caught
     except Exception as exc:
-        log.warning("PDM file discovery failed for %s: %s", project_dir, exc)
+        reraise_internal(exc)
+        warn_discovery_failed(log, "PDM", project_dir, exc)
         return None
+
+
+@contextmanager
+def _build_dir_for(build_dir: Path | None) -> Iterator[Path]:
+    """*build_dir*, else a temporary directory of the call's own, removed
+    on exit."""
+    if build_dir is not None:
+        yield build_dir
+        return
+    with temp_dir("pitloom-pdm-build-", frame=PDM_FRAME) as own:
+        yield own

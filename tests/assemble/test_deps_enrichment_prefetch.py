@@ -3,14 +3,14 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for the concurrent PyPI release-info prefetch, a live
+"""The concurrent PyPI release-info prefetch, a live
 PyPI JSON API sanity check, and supplier/originator/remote-authors
 handling in ``pitloom.assemble.spdx3.deps``.
 
 See also: test_deps_enrichment_names_versions.py,
 test_deps_enrichment_originator_license.py,
-test_deps_enrichment_pypi_fallback.py -- this module's siblings, split from
-the original test_deps_enrichment.py.
+test_deps_enrichment_pypi_fallback.py -- the siblings for the rest of
+dependency enrichment.
 """
 
 # pylint: disable=protected-access
@@ -18,17 +18,21 @@ the original test_deps_enrichment.py.
 
 from __future__ import annotations
 
-import time
+import http.client
+import io
+import threading
+from email.message import Message
 from importlib.metadata import PackageNotFoundError
 from typing import Any
-from unittest.mock import MagicMock, patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import pytest
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
 from pitloom.assemble.spdx3 import deps_installed as deps_mod
 from pitloom.assemble.spdx3 import deps_originator, deps_pypi
+from pitloom.assemble.spdx3._dep_groups import project_dependencies
+from pitloom.assemble.spdx3._deps_authors_file import resolve_remote_authors_file
 from pitloom.assemble.spdx3.deps import add_dependencies
 from pitloom.assemble.spdx3.deps_pypi import (
     _extract_release_hash,
@@ -37,9 +41,14 @@ from pitloom.assemble.spdx3.deps_pypi import (
 )
 from pitloom.assemble.spdx3.document import _prefetch_combined_release_info
 from pitloom.core.models import _clear_doc_counters, compute_doc_uuid, generate_spdx_id
+from pitloom.core.project import ProjectMetadata
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
+from pitloom.extract._extract_utils import fetch_json
+from tests._fake_opener import answer, fake_opener
+from tests._network import skip_on_network_error
+from tests._network_retry import retry_on_transient_server_error
 
-from .conftest import _FakeMetadata, _make_ci
+from .conftest import _make_ci
 
 
 def _uninstalled(*_args: object, **_kwargs: object) -> None:
@@ -54,22 +63,23 @@ def _uninstalled(*_args: object, **_kwargs: object) -> None:
 def test_prefetch_pypi_release_infos_runs_concurrently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression: add_dependencies used to fetch each dependency from
-    PyPI sequentially -- N dependencies cost N blocking round-trips (each
-    up to _PYPI_TIMEOUT_SECONDS on failure) instead of roughly one."""
+    """add_dependencies fetches dependencies from PyPI concurrently: N
+    dependencies cost roughly one round-trip, not N blocking ones (each up
+    to _PYPI_TIMEOUT_SECONDS on failure)."""
 
-    def _slow_fetch(_name: str, _version: str | None) -> None:
-        time.sleep(0.2)
+    # All six fetches must be running at once to pass the barrier: no clock
+    # decides, and a sequential prefetch breaks the barrier after its timeout.
+    barrier = threading.Barrier(6, timeout=10)
+    met: list[int] = []
 
-    monkeypatch.setattr(deps_pypi, "_fetch_pypi_release_info", _slow_fetch)
+    def _meeting_fetch(_name: str, _version: str | None) -> None:
+        met.append(barrier.wait())
 
-    start = time.monotonic()
+    monkeypatch.setattr(deps_pypi, "_fetch_pypi_release_info", _meeting_fetch)
+
     _prefetch_pypi_release_infos([(f"pkg{i}", "unknown") for i in range(6)])
-    elapsed = time.monotonic() - start
 
-    # Sequential would be >= 1.2s (6 * 0.2s); concurrent should be close to
-    # the single-fetch latency. Generous bound to absorb CI/scheduler noise.
-    assert elapsed < 0.8
+    assert sorted(met) == list(range(6))
 
 
 def test_prefetch_pypi_release_infos_dedupes_same_name_version(
@@ -184,23 +194,41 @@ def test_add_dependencies_uses_prefetch_cache_not_individual_fetches(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.pypi_network
-def test_fetch_pypi_release_info_live_network() -> None:
-    release_info = _fetch_pypi_release_info("packaging", None)
+@pytest.mark.network
+def test_fetch_pypi_release_info_live_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # _fetch_pypi_release_info returns None on any failure, hiding the cause.
+    # Record what the real fetch_json raised so a network cause skips (with
+    # the reason) and anything else fails.
+    raised: list[BaseException] = []
+
+    def _recording_fetch_json(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return fetch_json(*args, **kwargs)
+        except ValueError as exc:
+            raised.append(exc)
+            raise
+
+    monkeypatch.setattr(
+        "pitloom.assemble.spdx3.deps_pypi.fetch_json", _recording_fetch_json
+    )
+
+    def _fetch_or_raise_cause() -> dict[str, Any] | None:
+        raised.clear()
+        found = _fetch_pypi_release_info("packaging", None)
+        if found is None and raised:
+            raise raised[0]
+        return found
+
+    release_info: dict[str, Any] | None = None
+    with skip_on_network_error():
+        release_info = retry_on_transient_server_error(_fetch_or_raise_cause)
     assert release_info is not None
     assert release_info["info"]["name"].lower() == "packaging"
-    digest = _extract_release_hash(release_info)
-    assert digest is not None
-    assert len(digest) == 64  # hex sha256
-
-
-def test_extract_name_email_pairs_parses_comma_separated_names() -> None:
-    meta = _FakeMetadata({"Author": "Alice, Bob and Charlie"})
-    assert deps_originator._resolve_author_or_maintainer(meta) == [
-        ("Alice", None),
-        ("Bob", None),
-        ("Charlie", None),
-    ]
+    found = _extract_release_hash(release_info)
+    assert found is not None
+    assert len(found.digest) == 64  # hex sha256
 
 
 def test_apply_originator_creates_others_external_ref() -> None:
@@ -260,24 +288,17 @@ def test_apply_originator_creates_others_external_ref() -> None:
     assert ref.comment == "Refers to OTHER_AUTHORS.md"
 
 
-def test_resolve_remote_authors_file_offline_and_errors() -> None:
-    """Test offline behavior and network-failure fallback for remote authors
-    files.
-
-    ``ftp://`` as the *repo_url* scheme does not exercise the function's
-    "disallowed scheme" ``ValueError`` branch: ``_resolve_remote_authors_file``
-    only inspects ``netloc`` (which ``urlparse`` populates the same way
-    regardless of scheme) and always builds an ``https://`` raw-content URL
-    for recognized hosts, so a non-http(s) *repo_url* still reaches the real
-    fetch path. This test therefore mocks the fetch instead of relying on a
-    real (and previously unmocked) network call.
-    """
+def test_resolve_remote_authors_file_offline_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test offline behaviour and network-failure fallback for remote authors
+    files."""
     # Test offline returns immediately without trying to fetch
-    locator, ctype, content = deps_originator._resolve_remote_authors_file(
+    locator, ctype, content, *_ = resolve_remote_authors_file(
         "https://github.com/foo/pkg",
         "AUTHORS",
         offline=True,
-        content_type_method="auto",
+        content_type_detector="auto",
     )
     assert locator == "https://github.com/foo/pkg/blob/HEAD/AUTHORS"
     assert ctype is None
@@ -285,74 +306,100 @@ def test_resolve_remote_authors_file_offline_and_errors() -> None:
 
     # Test the URLError/OSError fallback path returns a locator-only result,
     # without making a real network call.
-    with patch("urllib.request.urlopen", side_effect=URLError("simulated failure")):
-        locator, ctype, content = deps_originator._resolve_remote_authors_file(
-            "https://github.com/foo/pkg-offline-fallback",
-            "AUTHORS",
-            offline=False,
-            content_type_method="auto",
-        )
+    def fail(_url: str) -> http.client.HTTPResponse:
+        raise URLError("simulated failure")
+
+    opener = fake_opener(monkeypatch, fail)
+    locator, ctype, content, *_ = resolve_remote_authors_file(
+        "https://github.com/foo/pkg-offline-fallback",
+        "AUTHORS",
+        offline=False,
+        content_type_detector="auto",
+    )
+    assert len(opener.urls) == 1
     assert locator == "https://github.com/foo/pkg-offline-fallback/blob/HEAD/AUTHORS"
     assert ctype is None
     assert content is None
 
-    # Test lru_cache behavior (call twice, check it returns identical)
+    # Test lru_cache behaviour (call twice, check it returns identical)
     # without hitting the network again on the second call.
-    locator2, ctype2, content2 = deps_originator._resolve_remote_authors_file(
+    locator2, ctype2, content2, *_ = resolve_remote_authors_file(
         "https://github.com/foo/pkg-offline-fallback",
         "AUTHORS",
         offline=False,
-        content_type_method="auto",
+        content_type_detector="auto",
     )
     assert locator2 == locator
     assert ctype2 == ctype
     assert content2 == content
+    assert len(opener.urls) == 1
 
 
-@patch("urllib.request.urlopen")
+def test_resolve_remote_authors_file_closes_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 404 on the authors file falls back to the locator and closes the
+    ``HTTPError``, which otherwise warns at garbage collection on 3.14."""
+    exc = HTTPError("https://example.com/x", 404, "Not Found", Message(), io.BytesIO())
+    assert not exc.fp.closed
+    resolve_remote_authors_file.cache_clear()
+
+    def fail(_url: str) -> http.client.HTTPResponse:
+        raise exc
+
+    fake_opener(monkeypatch, fail)
+    locator, _ctype, content, *_ = resolve_remote_authors_file(
+        "https://github.com/foo/pkg-http-404",
+        "AUTHORS",
+        offline=False,
+        content_type_detector="auto",
+    )
+    resolve_remote_authors_file.cache_clear()
+    assert locator == "https://github.com/foo/pkg-http-404/blob/HEAD/AUTHORS"
+    assert content is None
+    assert exc.fp.closed
+
+
 def test_resolve_remote_authors_file_success_and_branches(
-    mock_urlopen: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test successful URL fetch and other repository branches."""
-    # Mock successful response
-    mock_response = MagicMock()
-    mock_response.read.return_value = b"Author1\nAuthor2"
-    mock_urlopen.return_value.__enter__.return_value = mock_response
+    fake_opener(monkeypatch, lambda _url: answer(b"Author1\nAuthor2"))
 
     # Test github.com with successful fetch
-    locator, _ctype, content = deps_originator._resolve_remote_authors_file(
+    locator, _ctype, content, *_ = resolve_remote_authors_file(
         "https://github.com/foo/pkg",
         "AUTHORS",
         offline=False,
-        content_type_method="auto",
+        content_type_detector="auto",
     )
     assert locator == "https://github.com/foo/pkg/blob/HEAD/AUTHORS"
     assert content == "Author1\nAuthor2"
 
     # Test gitlab.com
-    locator, _ctype, content = deps_originator._resolve_remote_authors_file(
+    locator, _ctype, content, *_ = resolve_remote_authors_file(
         "https://gitlab.com/foo/pkg",
         "AUTHORS",
         offline=True,
-        content_type_method="auto",
+        content_type_detector="auto",
     )
     assert locator == "https://gitlab.com/foo/pkg/-/blob/HEAD/AUTHORS"
 
     # Test unknown host
-    locator, _ctype, content = deps_originator._resolve_remote_authors_file(
+    locator, _ctype, content, *_ = resolve_remote_authors_file(
         "https://example.com/foo/pkg",
         "AUTHORS",
         offline=True,
-        content_type_method="auto",
+        content_type_detector="auto",
     )
     assert locator == "https://example.com/foo/pkg"
 
     # Test short path
-    locator, _ctype, content = deps_originator._resolve_remote_authors_file(
+    locator, _ctype, content, *_ = resolve_remote_authors_file(
         "https://github.com/foo",
         "AUTHORS",
         offline=True,
-        content_type_method="auto",
+        content_type_detector="auto",
     )
     assert locator == "https://github.com/foo"
 
@@ -373,7 +420,8 @@ def test_prefetch_pypi_release_infos_worker_exception(
 def test_prefetch_combined_release_info_with_transitive_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_prefetch_combined_release_info resolves and prefetches transitive-only deps."""
+    """_prefetch_combined_release_info fetches the versions the groups resolved,
+    transitive-only dependencies included."""
     calls: list[tuple[str, str]] = []
 
     def _mock_prefetch(pairs: Any) -> dict[Any, Any]:
@@ -384,16 +432,18 @@ def test_prefetch_combined_release_info_with_transitive_only(
         "pitloom.assemble.spdx3._document_locked_deps._prefetch_pypi_release_infos",
         _mock_prefetch,
     )
+    project = ProjectMetadata(name="main", dependencies=["requests>=2.0"])
     _prefetch_combined_release_info(
-        ["requests>=2.0"], ["urllib3==2.0.0"], locked_versions={"requests": "2.31.0"}
+        project_dependencies(project, ["urllib3==2.0.0"], {"requests": "2.31.0"})
     )
     assert ("requests", "2.31.0") in calls
     assert ("urllib3", "2.0.0") in calls
 
-    # Also test locked_versions=None branch
+    # Also test the unlocked branch
     calls.clear()
+    project = ProjectMetadata(name="main", dependencies=["requests==2.31.0"])
     _prefetch_combined_release_info(
-        ["requests==2.31.0"], ["urllib3==2.0.0"], locked_versions=None
+        project_dependencies(project, ["urllib3==2.0.0"], {})
     )
     assert ("requests", "2.31.0") in calls
     assert ("urllib3", "2.0.0") in calls

@@ -1,50 +1,29 @@
 ---
 Created: 2026-09-20
-Last-Modified: 2026-09-20
+Last-Modified: 2026-11-24
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
 ---
 
-# Recurring bug patterns: platform, concurrency, test harness, CI
+# Recurring bug patterns: platform, concurrency, CI
 
 See also: [recurring-bug-patterns.md](recurring-bug-patterns.md) (the
 data-and-semantics half of the same list),
+[recurring-bug-patterns-test-harness.md](recurring-bug-patterns-test-harness.md)
+(test-harness traps, split out of this file on 2026-11-24),
+[recurring-bug-patterns-platform-windows.md](recurring-bug-patterns-platform-windows.md)
+(Windows-only CI findings),
 [CLAUDE.md](../../CLAUDE.md) ("Recurring bug patterns" -- the short
-summary of both files).
+summary of these files).
 
 Failure modes that come from the environment rather than from the data:
 a Python version changing a stdlib promise, a platform lacking a
-function, threads and signals crossing a context manager, a test that
-passes for the wrong reason, a CI leg that fails where no other does.
-Split out of [recurring-bug-patterns.md](recurring-bug-patterns.md) on
-2026-09-20 when that file passed the size limit; nothing was reworded in
-the move.
+function, threads and signals crossing a context manager, a CI leg that
+fails where no other does. Split out of
+[recurring-bug-patterns.md](recurring-bug-patterns.md) on 2026-09-20 when
+that file passed the size limit; nothing was reworded in the move.
 
-- **A hardcoded POSIX-style path literal in a test silently stops
-  exercising the "genuinely absolute path" branch on Windows.**
-  `pathlib.PureWindowsPath.is_absolute()` requires a drive letter --
-  a literal like `"/tmp/xyz"` is *not* absolute under Windows semantics,
-  even though the equivalent real value from `tempfile.mkdtemp()` on
-  Windows always carries a drive letter and is genuinely absolute. Build
-  the literal from the real `tempfile.gettempdir()` at test-run time
-  instead of hand-typing a POSIX path (see `tests/conftest.py`'s
-  `fake_build_and_read_path()`). Surfaced by PR #220's first real
-  `windows-latest` CI run across 7 call sites in 3 test files -- see
-  [windows-macos-ci.md](windows-macos-ci.md).
-- **A bit-for-bit POSIX permission assertion is unwinnable on Windows --
-  NTFS only tracks a single read-only attribute, not owner/group/other
-  bits.** `os.chmod(path, 0o644)` round-trips as `0o666` on Windows, not
-  bit-for-bit; no black-box `stat()`-based check can distinguish
-  "permissions restored" from "never touched" there. Spy on the
-  `os.chmod` call's own arguments instead
-  (`unittest.mock.Mock(wraps=os.chmod)` + `assert_called_once_with(...)`)
-  on Windows, keep the real bit-for-bit `stat()` assertion on POSIX. A
-  first attempt using `current_mode & stat.S_IWRITE` was vacuously true
-  regardless of whether the real chmod-restore call ran -- caught by a
-  later review round, not by the person writing the fix. See
-  [windows-macos-ci.md](windows-macos-ci.md) and
-  `tests/assemble/test_embed_core.py::test_embed_sbom_preserves_file_permissions`.
 - **`Path.exists()`/`.is_file()` do NOT swallow every `OSError` -- only a
   specific errno set.** CPython's `pathlib._ignore_error()` returns
   `False` for genuinely any other failure, e.g. `PermissionError`
@@ -53,7 +32,7 @@ the move.
   `merge_fragments()` (PR #217, `assemble/spdx3/fragments.py`) crashed
   the whole build with an unhandled `PermissionError` on a
   permission-denied fragment path before this was caught. Fix: classify
-  the failure explicitly (`_is_missing_errno()`/`_fragment_is_missing()`)
+  the failure explicitly (now `pitloom.core.path_probe.is_missing_errno()`)
   instead of trusting a bare `.exists()`/`.is_file()` call to degrade
   gracefully on its own.
 - **The POSIX/Windows split in that same classification must `OR` both
@@ -100,19 +79,6 @@ the move.
   *value*, not just a default for the *key*, whenever "valid JSON, wrong
   shape" is a real possibility (any external/user-editable file, as
   opposed to output this codebase generated itself).
-- **A monkeypatched stdlib method's fake must match the real method's
-  actual signature, or mypy --strict silently accepts a runtime-only
-  contract violation.** `pathlib.Path.stat()` is
-  `stat(self, *, follow_symlinks: bool = True)` -- keyword-only, no
-  positional `*args`. A test fake written as
-  `def fake_stat(self, *args: object, **kwargs: object)` runs fine under
-  pytest (nothing calls it with conflicting args in practice) but fails
-  `mypy --strict` the moment the real call site passes
-  `follow_symlinks=...` as a keyword, since `**kwargs: object` can't
-  satisfy a `bool` parameter (PR #217,
-  `test_fragments_merge_required.py`). Write the fake against the real
-  method's actual signature (check it, don't guess), not a generic
-  passthrough shim.
 - **A version floor asserted in many places drifts -- and nothing checks
   it.** `scripts/check_version_consistency.py` covers Pitloom's *own*
   version string only, not dependency floors. The Hatchling floor lives in
@@ -147,19 +113,21 @@ the move.
 - **`gh pr checks` lists job names, not workflow names, and `paths-ignore`
   skips workflows on docs-only commits.** A "missing" check usually
   means a differently-named job of a workflow that did run (`Python 3.10
-  on ubuntu-latest` is `build.yml`; pylint is a step inside `Ruff (Lint &
+  on ubuntu-latest` is `build.yml`; flake8 is a step inside `Ruff (Lint &
   Format)`, not its own check). Confirm with `gh run list --workflow=...`
   before concluding a check didn't run.
-- **A test helper that normalises what it captures hides the bug class
-  under test.** `StubBin.run` used `subprocess.run(text=True)`, whose
-  universal newlines turn CRLF into LF, so every "Windows CR is dropped"
-  assertion in `tests/scripts/action/` passed even with the stripping code
-  deleted. A mutation pass (18 one-line breaks of `action.yml` and
-  `scripts/action/*`, rerun after each fix) exposed it; reviewers had not.
-  Decode bytes without newline translation. Survivors left on purpose:
-  defensive fallbacks, error wording, and the Python-step `if:`
-  expressions (covered only by `action-selftest-install.yml` in CI)
-  (PR #224).
+- **A green linter run can be linting a fraction of the tree.**
+  `tests/__init__.py` makes `tests/` a package, and pylint expands a
+  package only into subfolders that have `__init__.py` -- so `pylint
+  tests/` (with or without `--recursive=y`) skipped every test file under
+  `tests/*/`, ~450 findings unseen. Linting a subfolder directly named its
+  modules by basename, so relative imports misreported (E0402) until
+  `source-roots` gained `"."` (a directory argument only: a single file
+  argument still gets a bare name); astroid still cannot resolve a relative
+  import of a *subdirectory* from a namespace folder (`from .hf_patches.x`),
+  so those became absolute `tests.` imports. CI now runs `pylint ...
+  tests/ tests/*/`. Check a linter's scope by planting a known finding in
+  the deepest folder, not by reading its score.
 - **Workflow-command injection through echoed tool output.** A composite
   step that tees a tool's output to the log lets a line starting `::` run
   as a workflow command. `::stop-commands::<random token>` fences the echo,
@@ -182,6 +150,17 @@ the move.
     version, so no version gate is needed and no leg can disagree.
     `is_sdist_archive()` and `target_settle_plan()` were moved to them
     for exactly this reason.
+  - When a denied path must be *reported*, not treated as absent, use
+    `pitloom.core.path_probe.is_regular_file()`: it raises the
+    `PermissionError` on every version. On 3.14 a bare `is_file()` made
+    a file under a denied directory vanish from the SBOM file scan with
+    no warning ([file-scan-unreadable-file.md](file-scan-unreadable-file.md)).
+  - The directory form of the same hazard: `os.walk()` without
+    `onerror`, `glob` and `Path.glob()` skip an unlistable directory
+    silently on every version. Backend libraries walk this way and take
+    no callback, so discovery records the attempted listings with an
+    audit hook instead
+    ([file-discovery-unlistable-dir.md](file-discovery-unlistable-dir.md)).
   - In tests, gate the raising assertion with
     `if sys.version_info < (3, 14):` and keep a version-independent
     probe (`target.read_bytes()` inside `pytest.raises(PermissionError)`)
@@ -189,27 +168,22 @@ the move.
     that probe the 3.14 branch asserts nothing and passes vacuously --
     the setup could silently stop denying permission and no leg would
     notice.
-- **A `skipif` decorator's condition is evaluated at import time, on
-  every platform, however certain the skip is.**
-  `@pytest.mark.skipif(os.geteuid() != 0, ...)` raises
-  `AttributeError: module 'os' has no attribute 'geteuid'` on Windows
-  while the module is being collected, so the *whole file* errors out
-  before any skip applies -- one red CI leg, every other one green, and
-  the failure names a test that was never meant to run there. Compute a
-  single short-circuited module constant instead and pass that:
-
-  ```python
-  # One condition, not two decorators: a decorator's argument is
-  # evaluated at import time, so a bare os.geteuid() call would fail the
-  # whole module on Windows, where it does not exist.
-  _POSIX_PERMISSION_BITS = sys.platform != "win32" and os.geteuid() != 0
-  ```
-
-  Same trap for any POSIX-only name (`os.getuid`, `signal.SIGKILL`,
-  `os.killpg`) referenced in a decorator argument, a default argument,
-  or a module-level `parametrize` list. Verify by importing the module
-  with `sys.platform` forced to `"win32"` and the attribute deleted,
-  rather than waiting for the Windows leg.
+- **One directory, two spellings: a textual "is it under the project"
+  check misses on a case-insensitive file system.** On macOS
+  `Path.resolve()` keeps the caller's letter case, but `os.getcwd()`
+  after `chdir()` returns the on-disk case, so `loom project stproj`
+  for on-disk `StProj` gives paths that `relative_to(project_dir)`
+  rejects. It hit twice, found in the PR #257 review: the unlistable-
+  directory warning was silently dropped for setuptools (fixed by a
+  `(st_dev, st_ino)` ancestor match after the textual one), and
+  setuptools discovery itself returns absolute `physical_path`s (open in
+  [roadmap.md](../design/roadmap.md)). Any path produced from a
+  `chdir()` + `getcwd()` is suspect. When matching by identity, treat
+  `st_ino == 0` as no identity: Python calls `st_ino` unique only when
+  non-zero, and FAT/exFAT and some network shares report 0 for every
+  file, which makes everything on the volume match. Test the case form
+  where the file system is case-insensitive (skip otherwise), and the
+  identity form portably through a symlinked alias.
 - **A context manager whose `__exit__` can be interrupted must reset its
   shared state in `__enter__`, not in `__exit__`.** `EmbedFileCache`
   (PR #226) cleared its per-batch state on the way out; a
@@ -251,16 +225,25 @@ the move.
   own fix, the fix was reasoned about rather than reproduced -- write a
   live, timeout-bounded repro for any concurrency claim before believing
   either the bug or its fix.
-- **Mutation testing has two silent ways to lie.**
-  - *An equivalent mutant is not a surviving mutant.* Reproducing the
-    bug "in spirit" proves nothing: moving a `clear()` call inside the
-    `try` block it used to precede is semantically equivalent, so the
-    test that was supposed to kill it could not. Reinstate the exact
-    pre-fix shape, character for character, or the check is worthless.
-  - *A lazily-installed side effect makes an assertion blind.*
-    `TerminationGuard` installs its signal handlers at the first
-    `hold()`, so a test asserting "the guard was released" observed
-    nothing at all until it was widened to assert on the *next* block's
-    cleanup fallback. When an assertion cannot distinguish the fix from
-    its absence, the fault is usually that the thing being observed is
-    created later than the test assumes.
+- **`os.killpg` on the group of a process that has exited but is not reaped is
+  `ESRCH` on Linux and `EPERM` on macOS.** A kill that races the exit
+  (output cap, deadline) failed with `PermissionError` on macOS / 3.13 only
+  (#317). Catch both; test with a patched `killpg` raising each.
+- **Start the helper threads inside the `try` whose `except BaseException`
+  kills the child.** `_capture` started a timer and a reader thread before
+  it; a Ctrl-C in `Thread.start()` left git running (flaked on Ubuntu / 3.10,
+  #467). Regression test: a Thread subclass whose `start()` raises
+  `KeyboardInterrupt`, patched into the module under test; assert the child
+  is gone.
+- **`os.kill(pid, 0)` succeeds on a zombie**: use one shared "is it gone"
+  helper (`tests/_pid.py`: `/proc` state `Z` is gone; `tasklist` on Windows).
+  A plausible explanation of a flake is not a diagnosis until a test fails
+  without the fix.
+- **A skipped CI run must not remove the only full run of a leg**: with a
+  platform subset on PRs, skip shrinks the Windows and macOS matrix, never
+  empties it. A workflow that reads a PR label needs the `labeled` trigger in
+  every workflow gating on it, and a per-run concurrency group for unrelated
+  labels (#467).
+- **A POSIX-only fixture name or URL fails on one Windows leg.** `a@b:c` is not a
+  file name there, and `file://D:\x` is not a URL (#317): skip with the reason,
+  keep the behaviour covered on POSIX.

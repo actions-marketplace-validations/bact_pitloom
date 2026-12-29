@@ -21,9 +21,16 @@ import pytest
 
 from pitloom import __main__
 from pitloom.core.build_options import EXTERNAL_SBOM_REASON
+from pitloom.core.option_names import named_reason
+from pitloom.messages import SURFACE_CLI, advice_surface
 from tests.assemble.conftest import _make_dummy_wheel
 from tests.assemble.embed_surfaces_shared import demo_project
+from tests.cli.shared import SAFETENSORS_FIXTURE
 from tests.warning_helpers import count_naming, stderr_warnings
+
+#: The reason as the command line says it, ``--sbom`` named as a flag.
+with advice_surface(SURFACE_CLI):
+    _EXTERNAL_SBOM_REASON = named_reason(EXTERNAL_SBOM_REASON)
 
 
 def _loom(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> int:
@@ -94,26 +101,39 @@ def test_external_sbom_options_warn_with_the_external_reason(
 
     named = [w for w in stderr_warnings(capsys.readouterr().err) if flag in w]
     assert len(named) == 1
-    assert named[0].endswith(EXTERNAL_SBOM_REASON)
+    assert named[0].endswith(f"{_EXTERNAL_SBOM_REASON} [option-no-effect]")
 
 
 @pytest.mark.parametrize(
-    "argv",
-    [["generate", "{wheel}", "-o", "{out}"], ["embed-wheel", "{wheel}"]],
-    ids=["generate-wheel", "embed-wheel"],
+    ("argv", "warned"),
+    [
+        (["generate", "{model}", "-o", "{out}"], 0),  # prints the resolved settings
+        (["embed-wheel", "{wheel}", "--sbom", "{sbom}", "--allow-mismatch"], 1),
+    ],
+    ids=["generate-model", "embed-given-sbom"],
 )
 def test_verbose_without_verbose_output_warns_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     argv: list[str],
+    warned: int,
 ) -> None:
     wheel = _make_dummy_wheel(tmp_path / "w", "demo", "1.0.0")
-    fields = {"wheel": str(wheel), "out": str(tmp_path / "o.json")}
+    sbom = tmp_path / "given.spdx3.json"
+    project = demo_project(tmp_path)
+    given = ["project", str(project), "-o", str(sbom), "--offline"]
+    assert _loom(given, monkeypatch) == 0
+    fields = {
+        "wheel": str(wheel),
+        "out": str(tmp_path / "o.json"),
+        "model": str(SAFETENSORS_FIXTURE),
+        "sbom": str(sbom),
+    }
     command = [part.format(**fields) for part in argv]
 
     assert _loom([*command, "--offline", "-v"], monkeypatch) == 0
-    assert count_naming(stderr_warnings(capsys.readouterr().err), "-v") == 1
+    assert count_naming(stderr_warnings(capsys.readouterr().err), "-v") == warned
     # Non-vacuous: without -v, nothing warns about it.
     assert _loom([*command, "--offline"], monkeypatch) == 0
     assert count_naming(stderr_warnings(capsys.readouterr().err), "-v") == 0
@@ -170,7 +190,9 @@ def test_embed_external_sbom_does_not_read_config_or_project(
 
     err = capsys.readouterr().err
     named = [w for w in stderr_warnings(err) if f" {flag} has no effect" in w]
-    assert len(named) == 1 and named[0].endswith(EXTERNAL_SBOM_REASON)
+    assert len(named) == 1 and named[0].endswith(
+        f"{_EXTERNAL_SBOM_REASON} [option-no-effect]"
+    )
     assert "ERROR:" not in err
     # Non-vacuous: without --sbom the same missing path is an error.
     assert _loom(

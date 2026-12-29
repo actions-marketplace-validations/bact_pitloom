@@ -33,6 +33,8 @@ from pitloom.core import _models_wheel_build_and_read as bar
 from pitloom.core._models_wheel_build_and_read import build_and_read_wheel
 from pitloom.core._models_wheel_build_subprocess import BuildTimeoutError
 from pitloom.core.build_signals import TerminationGuard
+from pitloom.core.temp_dirs import warn_if_left_behind
+from pitloom.messages import Frame
 from tests.build_and_read_shared import (
     EXTRACT_PREFIX,
     RUN_BUILD,
@@ -45,6 +47,9 @@ from tests.build_and_read_shared import (
     spied_raise_signal,
     use_sys_tmp,
 )
+
+#: The ``temp-dir-unwritable`` line after its frame, for a directory name.
+_LEFT = "DIR={}: could not be fully removed; left in the system temp directory"
 
 
 @pytest.fixture(name="fake_build")
@@ -88,8 +93,8 @@ def test_build_and_read_wheel_never_leaks_temp_dirs_on_failure(
 @pytest.mark.parametrize(
     ("tree_terminated", "outcome"),
     [
-        (True, "-- build process tree terminated"),
-        (False, "-- could not confirm the build process tree terminated"),
+        (True, "; its process tree was stopped"),
+        (False, "; could not confirm its process tree stopped"),
     ],
     ids=["confirmed", "unconfirmed"],
 )
@@ -102,7 +107,7 @@ def test_build_and_read_wheel_timeout_returns_none_and_cleans_up(
     outcome: str,
 ) -> None:
     """A :class:`BuildTimeoutError` gets its own ``WARNING:`` (not the
-    generic "discovery failed" one), worded by whether the kill was
+    generic ``build-failed`` one), worded by whether the kill was
     confirmed, and leaks no temp dir."""
     seen: set[str] = set()
     exc = BuildTimeoutError(42, tree_terminated=tree_terminated)
@@ -112,12 +117,11 @@ def test_build_and_read_wheel_timeout_returns_none_and_cleans_up(
         result = build_and_read_wheel(tmp_path, timeout=42)
 
     assert result is None
-    # BuildTimeoutError's own str() also says "timed out after 42s", so
-    # check this branch's wording and the generic one's absence.
-    assert "build-and-read for" in caplog.text
-    assert "timed out after 42s (--build-timeout)" in caplog.text
+    # BuildTimeoutError has no text of its own: check this branch's
+    # wording and the generic one's absence.
+    assert "the build timed out after 42 seconds (BuildOptions.timeout)" in caplog.text
     assert caplog.text.rstrip().endswith(outcome)
-    assert "discovery failed" not in caplog.text
+    assert "its wheel could not be read" not in caplog.text
     assert seen == TEMP_PREFIXES
     assert not list(sys_tmp.iterdir())
 
@@ -162,9 +166,7 @@ def test_build_and_read_wheel_warns_on_leftover_work_dir(
     result[1]()
     (leftover,) = sys_tmp.iterdir()
     assert leftover.name.startswith("plb-")
-    assert f"Build: could not fully remove temporary directory {leftover}" in (
-        caplog.text
-    )
+    assert f"Build: {_LEFT.format(leftover.name)}" in caplog.text
 
 
 def test_build_and_read_wheel_termination_signal_reraised_after_cleanup(
@@ -242,12 +244,12 @@ def test_build_and_read_wheel_survives_raising_work_dir_cleanup(
 
     if outcome == "timeout":
         assert result is None
-        assert "timed out after 42s (--build-timeout)" in caplog.text
+        assert "timed out after 42 seconds (BuildOptions.timeout)" in caplog.text
     else:
         assert result is not None
         assert result[0]
         result[1]()
-    assert "could not fully remove" not in caplog.text
+    assert "could not be fully removed" not in caplog.text
     assert not list(sys_tmp.iterdir())
 
 
@@ -285,9 +287,7 @@ def test_build_and_read_wheel_survives_raising_rmtree(
     leftovers = sorted(p.name for p in sys_tmp.iterdir())
     assert {name.split("-")[0] for name in leftovers} == {"pitloom", "plb"}
     for name in leftovers:
-        assert f"could not fully remove temporary directory {sys_tmp / name}" in (
-            caplog.text
-        )
+        assert _LEFT.format(name) in caplog.text
 
 
 @pytest.mark.usefixtures("fake_build")
@@ -304,6 +304,7 @@ def test_work_dir_removal_raising_still_removes_the_extraction_dir(
         RUN_BUILD,
         raising_build(BuildTimeoutError(42, tree_terminated=True), sys_tmp, set()),
     )
+    # pylint: disable-next=protected-access
     real_removal = bar._remove_work_dir
 
     def interrupted_removal(work: tempfile.TemporaryDirectory[str]) -> None:
@@ -348,7 +349,7 @@ def test_build_and_read_wheel_signal_during_work_dir_removal(
     assert excinfo.value.code == 128 + signal.SIGTERM
     raise_spy.assert_called_once_with(signal.SIGTERM)
     assert not list(sys_tmp.iterdir())
-    assert "could not fully remove" not in caplog.text
+    assert "could not be fully removed" not in caplog.text
     assert "Build: received SIGTERM after the build" in caplog.text
 
 
@@ -390,21 +391,25 @@ def test_build_and_read_wheel_signal_during_extraction_acts_at_once(
         # The interrupted extraction still holds the wheel and one target
         # open, which Windows can't delete: both dirs survive, each named
         # in its own WARNING, never silently.
+        # pylint: disable-next=unbalanced-tuple-unpacking
         (leftover,) = left_at_raise
         assert sorted(p.name.split("-")[0] for p in leftover) == ["pitloom", "plb"]
         for path in leftover:
             assert any(
-                "could not fully remove" in r.getMessage()
+                "could not be fully removed" in r.getMessage()
                 and path.name in r.getMessage()
                 for r in caplog.records
             ), path
     else:
         assert left_at_raise == [[]]
+    calls = [Path(c.args[0]) for c in rmtree.call_args_list]
+    if sys.platform == "win32":
+        # A directory still held open gets a second rmtree after being
+        # made writable (temp_dirs.rmtree_quietly): one removal of it,
+        # two calls. Each directory is still removed, by its own path.
+        calls = list(dict.fromkeys(calls))
     removed = sorted(
-        p
-        for c in rmtree.call_args_list
-        for p in TEMP_PREFIXES
-        if Path(c.args[0]).name.startswith(p)
+        p for path in calls for p in TEMP_PREFIXES if path.name.startswith(p)
     )
     assert removed == sorted(TEMP_PREFIXES)
     assert "Build: received SIGTERM after the build" in caplog.text
@@ -419,17 +424,17 @@ def test_build_and_read_wheel_signal_after_success_removes_extract_dir(
 ) -> None:
     """SIGTERM once the call has succeeded, before it returns: the caller
     never gets to run the cleanup callback, so the guard must."""
-    real_warn = bar._warn_if_left_behind  # pylint: disable=protected-access
     fired: list[bool] = []
 
-    def warn_then_signal(path: Path) -> None:
+    def warn_then_signal(path: Path, *, frame: Frame) -> None:
         # The work dir's leftover check, the last step before returning.
-        real_warn(path)
+        warn_if_left_behind(path, frame=frame)
         if not fired:
             fired.append(True)
             deliver_sigterm()
 
-    monkeypatch.setattr(bar, "_warn_if_left_behind", warn_then_signal)
+    # Patched in bar's globals: that is the name _remove_work_dir calls.
+    monkeypatch.setattr(bar, "warn_if_left_behind", warn_then_signal)
 
     with pytest.raises(SystemExit):
         build_and_read_wheel(tmp_path, timeout=60)
@@ -489,6 +494,4 @@ def test_build_and_read_wheel_warns_on_leftover_extract_dir_on_failure(
 
     (leftover,) = sys_tmp.iterdir()
     assert leftover.name.startswith(EXTRACT_PREFIX)
-    assert f"Build: could not fully remove temporary directory {leftover}" in (
-        caplog.text
-    )
+    assert f"Build: {_LEFT.format(leftover.name)}" in caplog.text

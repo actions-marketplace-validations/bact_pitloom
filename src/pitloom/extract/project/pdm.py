@@ -33,7 +33,9 @@ integration already trusts a project's own ``hatch_build.py`` -- a
 project opting into a custom PDM build hook is explicitly asking for
 code execution as part of its declared build-backend contract, unlike
 setuptools' *implicit* ``setup.py`` fallback. Accepted as consistent with
-the existing Poetry/Hatchling delegation precedent, not a new exception.
+the existing Poetry/Hatchling delegation precedent, not a new exception,
+for a local project; in a Git URL's clone the builder loads no such hook
+(:func:`pitloom.core._models_wheel_pdm.wheel_builder`).
 
 See also: :mod:`pitloom.core._models_wheel_pdm` (the sibling wheel
 file-discovery module, sharing this same ``Builder``/``Context``
@@ -43,14 +45,107 @@ construction pattern); :mod:`pitloom.extract.project.pyproject_dynamic` (the cal
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
 
+from pitloom.core import claim as cm
+from pitloom.core.field_origin import backend_tool
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.legacy_entry import claims_entry
+from pitloom.extract.project._setup_cfg_directives import (
+    listed_file_readable,
+    project_file_source,
+    read_listed_file,
+)
+from pitloom.messages import emit
+from pitloom.messages.dynamic_fields import (
+    DYNAMIC_FIELD_NEEDS_BUILD,
+    DYNAMIC_FIELD_UNUSABLE,
+    PDM_FAILED_LINE,
+    PDM_SOURCE_LINE,
+)
+
 log = logging.getLogger(__name__)
 
 _RESOLVABLE_SOURCES = frozenset({"file", "scm"})
+
+#: The label of the repository a ``source = "scm"`` version is made from
+#: (pdm-backend asks Git, else Mercurial, and does not say which, nor
+#: which repository answered).
+SCM_LABEL = "scm"
+
+#: pdm-backend's own pattern of a version assignment (``source = "file"``
+#: with no ``pattern``), the name it matched kept: the claim's location.
+_VERSION_ASSIGNMENT = re.compile(
+    r"^(__version__|VERSION)\s*=\s*[\"'](.+?)[\"']\s*(?:#.*)?$", re.MULTILINE
+)
+
+
+def _assigned_name(project_dir: Path, options: dict[str, Any]) -> str | None:
+    """The name pdm-backend's default pattern matched in the file of
+    ``source = "file"`` (``__version__`` or ``VERSION``); ``None`` with a
+    ``pattern`` of the project's own, or none found."""
+    if "pattern" in options:
+        return None
+    _, text = read_listed_file(project_dir, options["path"], "tool.pdm.version.path")
+    match = _VERSION_ASSIGNMENT.search(text or "")
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def _pdm_entry(
+    project_dir: Path, source: str, options: dict[str, Any], tool: str
+) -> str:
+    """The entry of a version pdm-backend (*tool*) resolved from *source*:
+    for ``file``, the claim that the file states it, ``parsed`` at the name
+    matched (``module-attribute``); for ``scm``, the version it made from
+    the repository's tags (``vcs-tag``, ``synthesized``, ruled 2026-12-08:
+    ``sbom-tool``, ``inferred``)."""
+    if source == "file":
+        claim = cm.Claim(
+            field="version",
+            source=project_file_source(
+                options["path"], project_dir, _assigned_name(project_dir, options)
+            ),
+            asserter=cm.ORIGINATOR,
+            method=cm.PARSED,
+            technique=cm.TECHNIQUE_MODULE_ATTRIBUTE,
+            tool=tool,
+            basis=cm.DECLARED,
+        )
+    else:
+        claim = cm.Claim(
+            field="version",
+            source=cm.SourceRef(label=SCM_LABEL, kind=cm.KIND_REPOSITORY),
+            asserter=cm.SBOM_TOOL,
+            method=cm.SYNTHESIZED,
+            technique=cm.TECHNIQUE_VCS_TAG,
+            tool=tool,
+            basis=cm.INFERRED,
+        )
+    return claims_entry(claim)
+
+
+def _version_file_inside(project_dir: Path, version_config: dict[str, Any]) -> bool:
+    """Whether pdm-backend may read the ``source = "file"`` *path*: not
+    when it is present but outside *project_dir*, not a regular file or
+    over the cap
+    (:func:`~pitloom.extract.project._setup_cfg_directives.listed_file_readable`,
+    which warns about it). A missing or non-string one is left to
+    pdm-backend to report, as is its encoding."""
+    path = version_config.get("path")
+    if not isinstance(path, str):
+        return True
+    return listed_file_readable(project_dir, path, "tool.pdm.version.path")
+
+
+def _add_version(said: set[str] | None) -> None:
+    if said is not None:
+        said.add("version")
 
 
 def resolve_pdm_dynamic_version(
@@ -59,18 +154,20 @@ def resolve_pdm_dynamic_version(
     dynamic_fields: list[str],
     *,
     quiet: bool = False,
+    said: set[str] | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve PDM's dynamic ``version`` field from ``[tool.pdm.version]``.
 
     Returns ``(version, provenance_source)``, or ``(None, None)`` when
     ``"version"`` isn't dynamic, no ``[tool.pdm.version]`` table is
-    present, the declared ``source`` is ``"call"`` or unrecognized, or
+    present, the declared ``source`` is ``"call"`` or unrecognised, or
     resolution otherwise fails (logged as a ``WARNING:``, never raised --
     the caller falls back to its own generic dynamic-version heuristic).
 
     ``quiet`` suppresses this resolution's own ``WARNING:`` lines (default
     ``False``) -- for a caller re-reading the same file a second time; see
-    :func:`pitloom.extract.project.read_project`'s own ``quiet``.
+    :func:`pitloom.extract.project.read_project`'s own ``quiet``. *said*
+    gets ``"version"`` when such a line tells of it, *quiet* or not.
     """
     if "version" not in dynamic_fields:
         return None, None
@@ -84,22 +181,31 @@ def resolve_pdm_dynamic_version(
         path = version_config.get("path", "")
         source = "file" if path and (project_dir / path).exists() else None
 
-    if source is None:
+    if source is None or (
+        source == "file" and not _version_file_inside(project_dir, version_config)
+    ):
         return None, None
     if source not in _RESOLVABLE_SOURCES:
+        _add_version(said)
         if not quiet:
-            log.warning(
-                "PDM dynamic version source %r for %s is not resolvable "
-                "without executing project code -- version left unresolved",
-                source,
-                project_dir,
+            emit(
+                log,
+                DYNAMIC_FIELD_NEEDS_BUILD,
+                logging.WARNING,
+                line=PDM_SOURCE_LINE,
+                file=project_dir / "pyproject.toml",
+                value=source,
             )
         return None, None
 
-    # pylint: disable=import-outside-toplevel
+    # pylint: disable-next=import-outside-toplevel
     from pdm.backend.hooks.base import Context
+
+    # pylint: disable-next=import-outside-toplevel
     from pdm.backend.hooks.version import DynamicVersionBuildHook
-    from pdm.backend.wheel import WheelBuilder
+
+    # pylint: disable-next=import-outside-toplevel
+    from pitloom.core._models_wheel_pdm import wheel_builder
 
     try:
         # WheelBuilder, not the plain Builder base: Builder never sets
@@ -112,21 +218,19 @@ def resolve_pdm_dynamic_version(
         # a _version.py). WheelBuilder sets target = "wheel", same as
         # the sibling _models_wheel_pdm.py discovery module already
         # uses, so this attribute is always defined.
-        builder = WheelBuilder(project_dir)
+        builder = wheel_builder(project_dir)
         # A plain Context, never through Builder.build_context() -- that
         # helper mkdir()s dist_dir as a build-time side effect. Neither
         # resolve_version_from_file nor resolve_version_from_scm reads
         # dist_dir, so pointing it at project_dir (already on disk, never
         # written to) keeps this a pure declarative read.
         #
-        # build_dir, unlike dist_dir, is never read here either (only
-        # written to by resolve_version_from_scm's write_to option,
-        # which is stripped below) -- pointed at a path guaranteed never
-        # to exist on disk, not project_dir / ".pdm-build" itself, so a
-        # future pdm-backend change that starts *reading* build_dir
-        # (e.g. caching) can't pick up stale content from a real build
-        # the same way the sibling _models_wheel_pdm.py discovery
-        # module's build_dir is already guarded against.
+        # build_dir is not read here either (only written by
+        # resolve_version_from_scm's write_to option, stripped below). It
+        # points at a path that never exists, not project_dir /
+        # ".pdm-build", so a pdm-backend that starts *reading* build_dir
+        # (e.g. caching) cannot pick up stale content from a real build,
+        # the same guard as _models_wheel_pdm.py's build_dir.
         context = Context(
             build_dir=Path(tempfile.gettempdir())
             / f"pitloom-unused-{uuid.uuid4().hex}",
@@ -151,10 +255,19 @@ def resolve_pdm_dynamic_version(
         version = str(method(context, **options))
     # pylint: disable-next=broad-exception-caught
     except Exception as exc:
+        reraise_internal(exc)
+        _add_version(said)
         if not quiet:
-            log.warning(
-                "PDM dynamic version resolution failed for %s: %s", project_dir, exc
+            emit(
+                log,
+                DYNAMIC_FIELD_UNUSABLE,
+                logging.WARNING,
+                line=PDM_FAILED_LINE,
+                file=project_dir / "pyproject.toml",
+                failure=exc,
             )
         return None, None
 
-    return version, f"Source: pyproject.toml | Method: pdm_dynamic_version({source})"
+    return version, _pdm_entry(
+        project_dir, source, options, backend_tool("pdm-backend")
+    )

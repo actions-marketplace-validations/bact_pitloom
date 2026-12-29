@@ -1,31 +1,51 @@
-# ruff: noqa: F403, F405
+# SPDX-FileContributor: Arthit Suriyawongkul
+# SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
+# SPDX-FileType: SOURCE
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for phantom-dependency packages and relationships in build()."""
+
 from __future__ import annotations
 
+import dataclasses
 import json
 
-from pitloom.assemble.spdx3.document import (
-    build,
-)
+import pytest
+
 from pitloom.core.creation import CreationMetadata
 from pitloom.core.document import DocumentModel
-from pitloom.core.project import PhantomDependency, ProjectFile, ProjectMetadata
+from pitloom.core.phantom_dependency import PhantomDependency
+from pitloom.core.project import ProjectFile, ProjectMetadata
+from pitloom.extract.binary import find_phantom_dependencies
+from tests._assembling import build
 
 
-def test_phantom_dependency_creates_package_and_dependency_relationship() -> None:
-    """A phantom dependency produces a software_Package (name/version) and a
-    dependsOn Relationship from the main package to it."""
-    project = ProjectMetadata(name="main-project", version="1.0.0")
+@pytest.mark.parametrize(
+    ("path", "edge"),
+    [
+        (
+            "pkg.libs/libfoo.so",
+            ("LifecycleScopedRelationship", "dependsOn", "runtime"),
+        ),
+        ("pkg/libfoo.so", ("Relationship", "contains", None)),
+    ],
+    ids=["vendoring-directory", "suffix-alone"],
+)
+def test_phantom_dependency_creates_package_and_relationship(
+    path: str, edge: tuple[str, str, str | None]
+) -> None:
+    """A bundled library is a software_Package (name/version), with one
+    edge from the main package: a runtime-scoped ``dependsOn`` when a
+    vendoring tool's directory holds it, ``contains`` when its suffix alone
+    tells it (ruled 2026-12-23)."""
+    file = ProjectFile(
+        physical_path=path, distribution_path=path, digest_sha256="c" * 64
+    )
+    found = find_phantom_dependencies([file])[0]
     doc = DocumentModel(
-        project=project,
+        project=ProjectMetadata(name="main-project", version="1.0.0", files=[file]),
         creation_metadata=CreationMetadata(),
-        phantom_dependencies=[
-            PhantomDependency(
-                name="libfoo",
-                file_path="pkg.libs/libfoo.so",
-                digest_sha256="c" * 64,
-                version="1.2.3",
-            )
-        ],
+        phantom_dependencies=[dataclasses.replace(found, version="1.2.3")],
     )
 
     exporter = build(doc)
@@ -36,44 +56,43 @@ def test_phantom_dependency_creates_package_and_dependency_relationship() -> Non
     assert phantom_pkg["software_packageVersion"] == "1.2.3"
 
     main_package = next(p for p in packages if p["name"] == "main-project")
-    relationships = [e for e in graph if e.get("type") == "Relationship"]
-    depends_on = [
-        r
+    relationships = [e for e in graph if e.get("relationshipType")]
+    to_library = [
+        (r["type"], r["relationshipType"], r.get("scope"))
         for r in relationships
-        if r["relationshipType"] == "dependsOn"
-        and r["from"] == main_package["spdxId"]
-        and phantom_pkg["spdxId"] in r["to"]
+        if r["from"] == main_package["spdxId"] and phantom_pkg["spdxId"] in r["to"]
     ]
-    assert len(depends_on) == 1
+    assert to_library == [edge]
+    # Its file is contained by the library in both cases.
+    (file_id,) = [
+        e["spdxId"]
+        for e in graph
+        if e.get("type") == "software_File" and e["name"] == path
+    ]
+    assert [
+        r["relationshipType"]
+        for r in relationships
+        if r["from"] == phantom_pkg["spdxId"] and file_id in r["to"]
+    ] == ["contains"]
 
-    # Same completeness policy as regular dependencies (add_dependencies):
-    # NOASSERTION for copyright/license rather than a silently absent
-    # field, and the bundled binary's own hash -- already computed
-    # locally -- as its integrity hash.
+    # Same policy as regular dependencies (add_dependencies): NOASSERTION
+    # copyright, no licence claim, and the bundled binary's own hash --
+    # already computed locally -- as its integrity hash.
     assert phantom_pkg["software_copyrightText"] == "NOASSERTION"
     assert phantom_pkg["verifiedUsing"] == [
         {"type": "Hash", "algorithm": "sha256", "hashValue": "c" * 64}
     ]
-    license_rels = [
+    assert not [
         r
         for r in relationships
-        if r["relationshipType"] == "hasDeclaredLicense"
+        if r["relationshipType"] in ("hasDeclaredLicense", "hasConcludedLicense")
         and r["from"] == phantom_pkg["spdxId"]
     ]
-    assert len(license_rels) == 1
-    licenses = {
-        e["spdxId"]: e
-        for e in graph
-        if e.get("type") == "simplelicensing_SimpleLicensingText"
-    }
-    assert (
-        licenses[license_rels[0]["to"][0]]["simplelicensing_licenseText"]
-        == "NOASSERTION"
-    )
 
 
-def test_phantom_dependency_without_version_is_unknown() -> None:
-    """A phantom dependency with no inferred version gets 'unknown'."""
+def test_phantom_dependency_without_version_has_none() -> None:
+    """A phantom dependency with no inferred version gets no version (an
+    earlier release wrote 'unknown')."""
     project = ProjectMetadata(name="main-project", version="1.0.0")
     doc = DocumentModel(
         project=project,
@@ -93,7 +112,7 @@ def test_phantom_dependency_without_version_is_unknown() -> None:
 
     packages = [e for e in graph if e.get("type") == "software_Package"]
     phantom_pkg = next(p for p in packages if p["name"] == "libbar")
-    assert phantom_pkg["software_packageVersion"] == "unknown"
+    assert "software_packageVersion" not in phantom_pkg
 
 
 def test_phantom_dependency_links_to_matching_file() -> None:

@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from pitloom.extract.lock.pylock import extract_pylock_dependencies
+from tests.extract.lock.lock_lines_shared import said
 
 _LOCK_VERSION = 'lock-version = "1.0"\ncreated-by = "test"\n'
 
@@ -30,13 +31,10 @@ def _write_lock(tmp_dir: Path, packages: str = "") -> None:
 
 
 def test_non_default_group_package_excluded() -> None:
-    """Regression: a package needed only for a non-default
-    dependency-group (e.g. `dev`), tagged via PEP 751's `marker` field
-    referencing the `dependency_groups` pseudo-environment variable, must
-    not leak into `locked_dependencies` as an ordinary runtime pin --
-    the same "main"/"default"-group-only policy `poetry.lock`/`pdm.lock`
-    already apply, here expressed as a marker instead of a per-package
-    field."""
+    """A package needed only for a non-default dependency-group (e.g. `dev`),
+    tagged via PEP 751's `marker` referencing `dependency_groups`, does not
+    leak into `locked_dependencies` as a runtime pin (the `poetry.lock`/
+    `pdm.lock` "main"-group-only policy, expressed as a marker)."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         _write_lock(
@@ -69,19 +67,12 @@ def test_default_group_package_included_alongside_excluded_dev_group() -> None:
 
 
 def test_marker_operator_precedence_and_binds_tighter_than_or() -> None:
-    """Regression: PEP 508 gives `and` higher precedence than `or`, but
-    `Marker()._markers` doesn't nest same-precedence terms to reflect
-    that -- an unparenthesized `A or B and C` is one flat list, not
-    `[A, "or", [B, "and", C]]`. A naive left-to-right fold over that flat
-    list would compute `(A or B) and C` instead of the correct
-    `A or (B and C)`. Here `A` is an unevaluated (unknown) environment
-    condition, `B` is a *true* group-membership clause (the group IS
-    active), and `C` is a *false* ordinary condition -- correct PEP 508
-    semantics (`A or (B and C)`) is `unknown or (True and False)` =
-    `unknown or False` = unknown, so the package must still be included
-    (unknown means "can't prove excluded"). The buggy left-fold instead
-    computes `(unknown or True) and False` = `True and False` = False,
-    wrongly excluding it."""
+    """PEP 508 gives `and` higher precedence than `or`, but `Marker()._markers`
+    keeps an unparenthesised `A or B and C` as one flat list. `A` is an
+    unevaluated environment condition, `B` a true group-membership clause,
+    `C` a false ordinary condition: `A or (B and C)` is unknown, so the
+    package is included (unknown means "cannot prove excluded"); a
+    left-to-right fold would give `(unknown or True) and False` = False."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         _write_lock(
@@ -96,7 +87,7 @@ def test_marker_operator_precedence_and_binds_tighter_than_or() -> None:
 
 
 def test_marker_operator_precedence_still_excludes_when_no_or_clause_is_true() -> None:
-    """The precedence fix must not become "always include": when every
+    """Precedence handling is not "always include": when every
     `or`-separated group provably evaluates `False` from the known
     group/extras clauses alone (no unknown clause anywhere), the package
     is still excluded."""
@@ -171,12 +162,12 @@ def test_default_groups_not_a_list_warns_and_treated_as_empty(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result == []
-        assert "'default-groups'" in caplog.text
+        said(caplog, "lock-file-malformed", "FILE=pylock.toml", "default-groups is str")
 
 
 def test_or_combined_group_clauses_evaluated() -> None:
     """The `or` branch of the 3-valued combiner
-    (`_combine_group_results`) is exercised alongside the `and` branch
+    (`_evaluate_group_node`) is exercised alongside the `and` branch
     tested above -- a package needed for *either* of two non-default
     groups is still excluded when neither is active."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -243,7 +234,13 @@ def test_malformed_marker_string_included_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result == ["broken==1.0.0"]
-        assert "'marker'" in caplog.text
+        said(
+            caplog,
+            "lock-entry-malformed",
+            "PACKAGE=broken",
+            "marker 'not a valid marker ((' does not parse",
+            "kept",
+        )
 
 
 def test_default_group_canonicalized_name_matching() -> None:
@@ -284,7 +281,7 @@ def test_malformed_non_string_marker_skipped_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result == []
-        assert "'marker' is int" in caplog.text
+        said(caplog, "lock-entry-malformed", "PACKAGE=broken", "marker is int")
 
 
 def test_marker_not_in_and_not_equal_operators() -> None:

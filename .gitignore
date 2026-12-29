@@ -252,3 +252,11 @@ $RECYCLE.BIN/
 .Trash-*
 .nfs*
 nohup.out
+
+# Credential stores
+.git-credentials
+.netrc
+.pypirc
+
+# Reports of claude plugin eval
+evals/results/

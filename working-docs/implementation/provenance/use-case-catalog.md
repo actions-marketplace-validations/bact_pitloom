@@ -1,31 +1,33 @@
 ---
 Created: 2026-08-25
-Last-Modified: 2026-08-25
+Last-Modified: 2026-12-24
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
 ---
 
-# Use-case catalog
+# Use-case catalogue
 
 See also [annotation-provenance.md](annotation-provenance.md) (canonical
 design rationale, start here),
 [annotation-mechanism.md](annotation-mechanism.md),
 [role-vocabulary.md](role-vocabulary.md),
 [multi-source-conflict.md](multi-source-conflict.md),
-[phase2-native-backfill-handover.md](phase2-native-backfill-handover.md).
+[phase2-native-backfill-handover.md](phase2-native-backfill-handover.md),
+[license-rules.md](../../design/license-rules.md)
+(licence taxonomy still to settle).
 
 The taxonomy of *why* an Annotation earns its place for each use case
 (G1-G4/A1-A2/E1-E2/P1), plus the Phase 2 native-first backfill
 checklist (N1-N6). G2's own implementation depth lives separately in
 [multi-source-conflict.md](multi-source-conflict.md).
 
-## Use-case catalog (why the Annotation earns its place)
+## Use-case catalogue (why the Annotation earns its place)
 
 - **Generation** — G1 inferred/detected/AI-generated qualifier (necessary,
   **implemented**: `licenseid_detection`, `inferred_from_authors` have no
   native assertedness marker); **G2 multi-source disagreement** (necessary
-  on conflict, **implemented for license**, generalized beyond license — see
+  on conflict, **implemented for license**, generalised beyond license — see
   [multi-source-conflict.md](multi-source-conflict.md) for the full
   mechanism); G3 declared constraint vs resolved version (useful,
   **implemented** — SPDX keeps only the resolved version); G4 sub-file
@@ -39,7 +41,7 @@ checklist (N1-N6). G2's own implementation depth lives separately in
   annotated; its fragment origin is Phase-2 `SpdxDocument.imports` territory
   (see N1 below). A2 superseded identity across builds (useful,
   **not implemented — design only**): when file content changes,
-  [`ids.py`](../../../src/pitloom/ids.py) `register_file` mints a fresh
+  [`id_registry`](../../../src/pitloom/id_registry/_registry.py) `register_file` mints a fresh
   `spdxId` and the old one is simply discarded — no supersedes/replaces
   record survives anywhere. Lower priority than A1: it's a cross-build fact
   (comparing this SBOM to a previous one), not something expressible within
@@ -52,22 +54,23 @@ checklist (N1-N6). G2's own implementation depth lives separately in
   rather than a separate "extracted" word (which would have collided with
   `extract/`, Pitloom's own name for the whole read-a-value pipeline
   stage). The `enrich/` subpackage itself so far has one source
-  (`enrich/readme.py`, local frontmatter, always `"detected"`) --
+  (`enrich/readme.py`, local frontmatter: the licence `"declared"`, the
+  card's own statement; datasets `"detected"`) --
   `"inferred"` is exercised by the AI-agent `sbom-enrich` Skill's
   fragment path, not yet by in-process code.
 - **Preservation** — P1 verbatim original AI-model metadata
   (`provenance/artifact-metadata/1`), config-gated, complements the lossy
-  native mapping when the artifact isn't shipped. `raw_metadata` captured
+  native mapping when the artefact isn't shipped. `raw_metadata` captured
   verbatim by the safetensors & GGUF extractors; HF/others fall back to the
   retained `properties`/`extra_data`. **Extrinsic-assertion justification**
   (this is the one borderline case per the test in
   [annotation-mechanism.md](annotation-mechanism.md)): the blob payload
   looks intrinsic, but P1's role stays extrinsic — it is Pitloom witnessing
-  and recording "here is what the source artifact's own header said at
+  and recording "here is what the source artefact's own header said at
   generation time," not Pitloom declaring a new native characteristic of
-  the model. It exists precisely because the artifact won't travel with the
+  the model. It exists precisely because the artefact won't travel with the
   SBOM and can't be re-read later to re-derive this; a shipped, re-extractable
-  artifact gets no P1 blob at all (`preserve-source-metadata = "auto"`),
+  artefact gets no P1 blob at all (`preserve-source-metadata = "auto"`),
   which is itself evidence the role is "preserve what would otherwise be
   lost," not "hold a property."
 
@@ -79,10 +82,10 @@ checklist (N1-N6). G2's own implementation depth lives separately in
   `statement` is a plain `xsd:string` with no spec-mandated limit, so this
   was never a compliance violation, just a real scale gap. `[tool.pitloom.
   provenance] max-source-metadata-bytes` (default `0`, unlimited —
-  unchanged behavior for existing users) now caps it: whole `metadata`
+  unchanged behaviour for existing users) now caps it: whole `metadata`
   keys are dropped, largest first, never a value cut mid-string, and the
-  result carries an explicit `truncated`/`truncatedKeys`/
-  `truncatedKeyCount`/`maxMetadataBytes` marker rather than silently
+  result carries an explicit `truncated`/`truncated_key`/
+  `truncated_key_count` marker rather than silently
   losing data — see [annotation-mechanism.md](annotation-mechanism.md)'s
   "Size-bounded artifact-metadata preservation" section for the full
   design. `preserve-source-metadata = "never"` (or the size cap set to a
@@ -97,12 +100,16 @@ the corresponding Annotation to the residual**.
 - [x] **N1 — Fragment origin** → `SpdxDocument.imports` + `ExternalMap` (per
   source fragment). Residual in Annotation: the unification *criterion* only.
 - [x] **N2 — Declared vs. concluded license** → distinct `hasDeclaredLicense`
-  (author-stated) / `hasConcludedLicense` (Pitloom-detected). Residual: the
-  detection evidence (see [multi-source-conflict.md](multi-source-conflict.md)).
+  (the package's own statement) / `hasConcludedLicense` (a third-party
+  record, the directory's G2 second opinion, or a library caller's
+  `license_concluded`; PR #276, see
+  [license-typing.md](../license-typing.md#declared-or-concluded-whose-statement)).
+  Residual: the detection evidence (see
+  [multi-source-conflict.md](multi-source-conflict.md)).
 - [x] **N3 — Who/when enriched** → a second `CreationInfo` per enrichment
   run, scoped to *new elements* an enrichment run creates. Residual (every
   field an enrichment run changed, new element or in-place fill alike):
-  which field + before/after value + role, via the `provenance/enrichment/1`
+  the claim of each field with its value, via the `provenance/enrichment/2`
   Annotation schema (E1/E2).
 - [x] **N4 — External identifiers** (DOI, arXiv, repo / model-card URL) →
   `ExternalIdentifier` / `ExternalRef` on the AI package. Residual: none

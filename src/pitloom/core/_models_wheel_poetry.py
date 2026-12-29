@@ -15,13 +15,64 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
+from pitloom.core._models_wheel_clone import LeftOut
+from pitloom.core._models_wheel_guard import discovery_deadline
+from pitloom.core._models_wheel_poetry_relay import relay_poetry_core_output
 from pitloom.core._models_wheel_types import (
     IncludedFile,
     to_posix_distribution_path,
+    warn_discovery_failed,
 )
+from pitloom.core.clone_mark import in_remote_clone
+from pitloom.core.internal_error import reraise_internal
 
 log = logging.getLogger(__name__)
+
+
+def _confine(package: Any, project_dir: Path) -> None:
+    """Leave out of the clone's poetry-core *package*, before anything walks
+    them, the ``packages`` whose ``from`` or ``include`` and the
+    ``include`` and ``exclude`` entries that reach out of the clone or into
+    its ``.git``, each named as written in one ``WARNING:``
+    (:class:`~pitloom.core._models_wheel_clone.LeftOut`)."""
+    left = LeftOut(project_dir)
+    package.packages = [
+        item for item in package.packages if not _package_outside(item, left)
+    ]
+    package.include = [
+        item for item in package.include if not _include_outside(item, left)
+    ]
+    package.exclude = left.kept(
+        [str(e) for e in package.exclude], left.pattern_outside, payload=False
+    )
+    left.warn("pyproject.toml")
+
+
+def _package_outside(item: dict[str, Any], left: LeftOut) -> bool:
+    """Whether the ``packages`` entry *item* reads out of the clone or in
+    its ``.git``: by its ``from`` folder, else by its ``include``."""
+    source = item.get("from")
+    with left.adding(_in_wheel(item)):
+        if source is not None and (
+            left.pattern_outside(str(source)) or left.outside(str(source))
+        ):
+            return True
+        return left.pattern_outside(str(item.get("include", "")))
+
+
+def _include_outside(item: dict[str, Any], left: LeftOut) -> bool:
+    """Whether the ``include`` entry *item* reads out of the clone or in its
+    ``.git``."""
+    with left.adding(_in_wheel(item)):
+        return left.pattern_outside(str(item.get("path", "")))
+
+
+def _in_wheel(item: dict[str, Any]) -> bool:
+    """Whether *item* is for the wheel: poetry-core gives each entry its
+    formats (an ``include`` without any is for the sdist only)."""
+    return "wheel" in item.get("format", ["wheel"])
 
 
 def discover(
@@ -29,6 +80,8 @@ def discover(
     *,
     # pylint: disable-next=unused-argument
     pyproject_data: dict[str, object] | None = None,
+    # pylint: disable-next=unused-argument
+    build_dir: Path | None = None,
 ) -> list[IncludedFile] | None:
     """Discover a wheel's file set using poetry-core's own ``WheelBuilder``.
 
@@ -56,27 +109,32 @@ def discover(
     ``pyproject.toml``: poetry-core's ``Factory.create_poetry()`` is the
     only public entry point into ``[tool.poetry]`` resolution and it always
     re-reads the file from *project_dir* itself, with no variant that
-    accepts a pre-parsed mapping. A known, currently-unavoidable extra
-    disk read+parse per call given poetry-core's public API -- not a
-    missed optimization to fix locally.
+    accepts a pre-parsed mapping, so the extra read and parse per call is
+    unavoidable.
     """
-    # pylint: disable=import-outside-toplevel,cyclic-import
+    # pylint: disable-next=import-outside-toplevel,cyclic-import
     from poetry.core.factory import Factory
+
+    # pylint: disable-next=import-outside-toplevel
     from poetry.core.masonry.builders.wheel import WheelBuilder
 
     try:
-        poetry_project = Factory().create_poetry(project_dir)
-        builder = WheelBuilder(poetry_project)
-        return [
-            IncludedFile(
-                path=str(included_file.path),
-                distribution_path=to_posix_distribution_path(
-                    str(included_file.relative_to_target_root())
-                ),
-            )
-            for included_file in builder.find_files_to_add()
-        ]
-    # pylint: disable=broad-exception-caught
+        with relay_poetry_core_output(), discovery_deadline(project_dir):
+            poetry_project = Factory().create_poetry(project_dir)
+            if in_remote_clone():
+                _confine(poetry_project.package, project_dir)
+            builder = WheelBuilder(poetry_project)
+            return [
+                IncludedFile(
+                    path=str(included_file.path),
+                    distribution_path=to_posix_distribution_path(
+                        str(included_file.relative_to_target_root())
+                    ),
+                )
+                for included_file in builder.find_files_to_add()
+            ]
+    # pylint: disable-next=broad-exception-caught
     except Exception as exc:
-        log.warning("Poetry file discovery failed for %s: %s", project_dir, exc)
+        reraise_internal(exc)
+        warn_discovery_failed(log, "Poetry", project_dir, exc)
         return None

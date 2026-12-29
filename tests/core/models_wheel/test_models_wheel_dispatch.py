@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for get_wheel_files() backend dispatch and fallback-warning
-behavior.
+behaviour.
 
 See also: tests/core/models_wheel/test_models_wheel_files.py for
 file-header scanning and content-type detection tests;
@@ -21,7 +21,7 @@ import pytest
 from hatchling.builders.wheel import WheelBuilder
 
 from pitloom.core._models_wheel_hatchling import discover as discover_hatchling
-from pitloom.core._models_wheel_types import IncludedFile
+from pitloom.core._models_wheel_types import IncludedFile, warn_discovery_failed
 from pitloom.core.models import get_wheel_files
 from tests.build_and_read_shared import make_backend_project
 
@@ -63,11 +63,10 @@ def test_get_wheel_files_dispatches_setuptools_backend_to_its_module(
 def test_get_wheel_files_sorts_files_regardless_of_discovery_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression: the returned file list must be sorted by
-    distribution_path even when the backend discoverer returns files in
-    a different (e.g. filesystem-enumeration-dependent, unsorted) order
-    -- both runs of "the same project" must produce a bit-for-bit
-    identical SBOM regardless of discovery order."""
+    """The returned file list is sorted by distribution_path even when the
+    backend discoverer returns files in a different (e.g.
+    filesystem-enumeration-dependent) order, so two runs of one project give
+    a bit-for-bit identical SBOM."""
     make_backend_project(tmp_path, "setuptools.build_meta")
     (tmp_path / "z.py").write_text("z = 1\n", encoding="utf-8")
     (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
@@ -101,7 +100,7 @@ def test_get_wheel_files_setuptools_no_static_config_falls_back_with_warning(
 ) -> None:
     """When the setuptools module can't resolve static config (``None``),
     the facade falls back to the Hatchling heuristic and logs a
-    warning -- not a silent, unexplained accuracy regression."""
+    warning -- not a silent, unexplained accuracy loss."""
     make_backend_project(tmp_path, "setuptools.build_meta")
     monkeypatch.setattr(
         "pitloom.core._models_wheel_setuptools.discover",
@@ -114,8 +113,8 @@ def test_get_wheel_files_setuptools_no_static_config_falls_back_with_warning(
 
     assert root is None
     assert not files
-    assert "setuptools" in caplog.text
-    assert "Hatchling" in caplog.text
+    assert "no static Setuptools config resolvable" in caplog.text
+    assert "Hatchling heuristic used" in caplog.text
 
 
 def test_get_wheel_files_setuptools_no_pyproject_skips_doomed_hatchling_attempt(
@@ -127,7 +126,8 @@ def test_get_wheel_files_setuptools_no_pyproject_skips_doomed_hatchling_attempt(
     table) -- skip that doomed attempt and its confusing
     Hatchling-branded error, logging one clear warning instead of two."""
     (tmp_path / "setup.py").write_text(
-        'from setuptools import setup\nsetup(name="pkg", version="1.0.0")\n',
+        "from setuptools import setup\n"
+        'setup(name="pkg", version="1.0.0", packages=["pkg"])\n',
         encoding="utf-8",
     )
 
@@ -136,7 +136,7 @@ def test_get_wheel_files_setuptools_no_pyproject_skips_doomed_hatchling_attempt(
 
     assert root is None
     assert not files
-    assert "no [project] table present" in caplog.text
+    assert "and no [project] table; file discovery unsupported" in caplog.text
     assert "Hatchling" not in caplog.text
 
 
@@ -144,12 +144,10 @@ def test_get_wheel_files_setuptools_build_system_only_skips_doomed_hatchling_att
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: a pyproject.toml with only [build-system] (metadata
-    and packages both declared imperatively in setup.py -- e.g. real-world
-    certifi) is *also* guaranteed to fail Hatchling's own discovery (it
-    requires a [project] table), same as no pyproject.toml at all --
-    the file-existence-only check previously missed this case, producing
-    a redundant, confusing "Hatchling"-branded error on top of the
+    """A pyproject.toml with only [build-system] (metadata and packages both
+    declared in setup.py, e.g. real-world certifi) is guaranteed to fail
+    Hatchling's own discovery (it requires a [project] table), as with no
+    pyproject.toml at all; no redundant "Hatchling"-branded error follows the
     setuptools warning."""
     (tmp_path / "pyproject.toml").write_text(
         '[build-system]\nrequires = ["setuptools"]\n'
@@ -157,7 +155,8 @@ def test_get_wheel_files_setuptools_build_system_only_skips_doomed_hatchling_att
         encoding="utf-8",
     )
     (tmp_path / "setup.py").write_text(
-        'from setuptools import setup\nsetup(name="pkg", version="1.0.0")\n',
+        "from setuptools import setup\n"
+        'setup(name="pkg", version="1.0.0", packages=["pkg"])\n',
         encoding="utf-8",
     )
 
@@ -166,7 +165,7 @@ def test_get_wheel_files_setuptools_build_system_only_skips_doomed_hatchling_att
 
     assert root is None
     assert not files
-    assert "no [project] table present" in caplog.text
+    assert "and no [project] table; file discovery unsupported" in caplog.text
     assert "Hatchling" not in caplog.text
 
 
@@ -174,17 +173,13 @@ def test_get_wheel_files_unhandled_backend_no_pyproject_skips_doomed_hatchling(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: the no-static-module dispatch path (uv_build today,
-    or any future/unrecognized backend) must apply the same "skip a
-    doomed Hatchling attempt" guard its registered-backend sibling
-    already has (see
+    """The no-static-module dispatch path (uv_build today, or any
+    unrecognised backend) applies the same "skip a doomed Hatchling attempt"
+    guard as its registered-backend sibling (see
     test_get_wheel_files_setuptools_no_pyproject_skips_doomed_hatchling_attempt
-    above) -- Hatchling's WheelBuilder requires a [project] table, so
-    with none present the fallback is guaranteed to fail too. Before
-    this fix, this case fell through unconditionally and logged a
-    second, confusing "Hatchling file discovery failed" error on top of
-    the already-clear "not yet backend-aware" one, for a project that
-    has nothing to do with Hatchling."""
+    above): Hatchling's WheelBuilder requires a [project] table, so with none
+    the fallback is guaranteed to fail, and no second "Hatchling file
+    discovery failed" error follows the "not backend-aware" one."""
     (tmp_path / "pyproject.toml").write_text(
         '[build-system]\nrequires = ["uv_build"]\nbuild-backend = "uv_build"\n',
         encoding="utf-8",
@@ -195,8 +190,8 @@ def test_get_wheel_files_unhandled_backend_no_pyproject_skips_doomed_hatchling(
 
     assert root is None
     assert not files
-    assert "not yet backend-aware" in caplog.text
-    assert "file discovery is unsupported for this project" in caplog.text
+    assert "not backend-aware for build-backend uv_build" in caplog.text
+    assert "and no [project] table; file discovery unsupported" in caplog.text
     # Hatchling never actually runs in this branch -- the warning must
     # not claim it does (a prior version unconditionally said "using
     # Hatchling-based heuristic" even when returning zero files without
@@ -207,11 +202,9 @@ def test_get_wheel_files_unhandled_backend_no_pyproject_skips_doomed_hatchling(
 def test_get_wheel_files_unhandled_backend_falls_back_with_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A backend with no dedicated discovery module (e.g. ``uv_build``,
-    ahead of its own dedicated support landing) still gets a result via
-    the Hatchling heuristic, but now with an explicit warning instead of
-    silently risking an inaccurate file list -- closing the gap for
-    every unhandled backend, not just setuptools."""
+    """A backend with no dedicated discovery module (e.g. ``uv_build``)
+    still gets a result via the Hatchling heuristic, with an explicit
+    warning rather than a silently inaccurate file list."""
     make_backend_project(tmp_path, "uv_build")
 
     with caplog.at_level(logging.WARNING):
@@ -227,12 +220,11 @@ def test_get_wheel_files_unhandled_backend_falls_back_with_warning(
 def test_get_wheel_files_uv_build_fallback_warns_about_wheel_exclude(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Regression: a uv_build project whose pyproject.toml declares
-    [tool.uv.build-backend] wheel-exclude gets a sharpened WARNING:
-    naming the concrete divergence risk and pointing at --allow-build --
-    confirmed empirically (allow-build-validation.md's
-    2026-09-15 round) to be exactly the case where the Hatchling
-    heuristic's file list diverges from a real build's."""
+    """A uv_build project whose pyproject.toml declares
+    [tool.uv.build-backend] wheel-exclude gets a sharpened WARNING: naming
+    the concrete divergence risk and pointing at --allow-build: the case
+    where the Hatchling heuristic's file list diverges from a real build's
+    (see allow-build-validation.md)."""
     make_backend_project(tmp_path, "uv_build")
     with (tmp_path / "pyproject.toml").open("a", encoding="utf-8") as f:
         f.write('\n[tool.uv.build-backend]\nwheel-exclude = ["pkg/vendored/**"]\n')
@@ -241,7 +233,7 @@ def test_get_wheel_files_uv_build_fallback_warns_about_wheel_exclude(
         get_wheel_files(tmp_path)
 
     assert "[tool.uv.build-backend]" in caplog.text
-    assert "--allow-build" in caplog.text
+    assert "set BuildOptions.allow=True" in caplog.text
 
 
 def test_get_wheel_files_uv_build_fallback_no_hint_without_file_filter_keys(
@@ -249,9 +241,9 @@ def test_get_wheel_files_uv_build_fallback_no_hint_without_file_filter_keys(
 ) -> None:
     """A uv_build project with a [tool.uv.build-backend] table present
     but declaring only non-file-filtering keys (e.g. module-root) must
-    not get the sharpened hint -- confirmed empirically (the langfuse
+    not get the sharpened hint (the langfuse
     fixture declares module-root and still matches the heuristic
-    exactly), so warning there would be a false alarm."""
+    exactly), so warning there would be a false alarm)."""
     make_backend_project(tmp_path, "uv_build")
     with (tmp_path / "pyproject.toml").open("a", encoding="utf-8") as f:
         f.write('\n[tool.uv.build-backend]\nmodule-root = ""\n')
@@ -297,10 +289,10 @@ def test_get_wheel_files_dispatches_flit_backend_to_its_module(
 def test_get_wheel_files_flit_discover_accepts_pyproject_data_kwarg(
     tmp_path: Path,
 ) -> None:
-    """Interface-uniformity regression: the Flit discoverer must share
+    """Interface uniformity: the Flit discoverer shares
     :class:`~pitloom.core._models_wheel_types.BackendDiscoverer`'s call
-    signature so the dispatch registry never needs a per-backend special
-    case. Raises ``TypeError`` if the signature ever drops the keyword."""
+    signature, so the dispatch registry needs no per-backend special case.
+    Raises ``TypeError`` if the signature drops the keyword."""
     # pylint: disable-next=import-outside-toplevel
     from pitloom.core._models_wheel_flit import discover as discover_flit
 
@@ -314,10 +306,8 @@ def test_get_wheel_files_dispatches_pdm_backend_to_its_module(
     the PDM discovery module, not the Hatchling heuristic."""
     make_backend_project(tmp_path, "pdm.backend")
 
-    def _fake_discover(
-        project_dir: Path, *, pyproject_data: dict[str, object] | None = None
-    ) -> list[IncludedFile]:
-        del project_dir, pyproject_data
+    def _fake_discover(project_dir: Path, **_: object) -> list[IncludedFile]:
+        del project_dir
         return [IncludedFile(path=str(tmp_path / "a.py"), distribution_path="pkg/a.py")]
 
     (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
@@ -332,7 +322,8 @@ def test_get_wheel_files_dispatches_pdm_backend_to_its_module(
         "pitloom.core._models_wheel_hatchling.discover", _fail_if_called
     )
 
-    _root, files, _ = get_wheel_files(tmp_path)
+    _root, files, cleanup = get_wheel_files(tmp_path)
+    cleanup()
 
     assert not hatchling_called
     assert [f.distribution_path for f in files] == ["pkg/a.py"]
@@ -341,10 +332,10 @@ def test_get_wheel_files_dispatches_pdm_backend_to_its_module(
 def test_get_wheel_files_pdm_discover_accepts_pyproject_data_kwarg(
     tmp_path: Path,
 ) -> None:
-    """Interface-uniformity regression: the PDM discoverer must share
+    """Interface uniformity: the PDM discoverer shares
     :class:`~pitloom.core._models_wheel_types.BackendDiscoverer`'s call
-    signature so the dispatch registry never needs a per-backend special
-    case. Raises ``TypeError`` if the signature ever drops the keyword."""
+    signature, so the dispatch registry needs no per-backend special case.
+    Raises ``TypeError`` if the signature drops the keyword."""
     # pylint: disable-next=import-outside-toplevel
     from pitloom.core._models_wheel_pdm import discover as discover_pdm
 
@@ -385,10 +376,10 @@ def test_get_wheel_files_dispatches_poetry_backend_to_its_module(
 def test_get_wheel_files_poetry_discover_accepts_pyproject_data_kwarg(
     tmp_path: Path,
 ) -> None:
-    """Interface-uniformity regression: the Poetry discoverer must share
+    """Interface uniformity: the Poetry discoverer shares
     :class:`~pitloom.core._models_wheel_types.BackendDiscoverer`'s call
-    signature so the dispatch registry never needs a per-backend special
-    case. Raises ``TypeError`` if the signature ever drops the keyword."""
+    signature, so the dispatch registry needs no per-backend special case.
+    Raises ``TypeError`` if the signature drops the keyword."""
     # pylint: disable-next=import-outside-toplevel
     from pitloom.core._models_wheel_poetry import discover as discover_poetry
 
@@ -400,12 +391,11 @@ def test_get_wheel_files_setuptools_config_present_but_introspection_failed(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: a project with a real ``[tool.setuptools]`` table (no
-    ``[project]``) is statically resolvable -- if setuptools' own
-    discover() still returns ``None`` (a genuine introspection failure,
-    not "nothing declared"), the warning must say so, not claim
-    "packages only resolvable via an imperative setup.py build" (false
-    here: static config *was* present, something else went wrong)."""
+    """A project with a real ``[tool.setuptools]`` table (no ``[project]``)
+    is statically resolvable: if setuptools' own discover() still returns
+    ``None`` (a genuine introspection failure, not "nothing declared"), the
+    warning says so rather than claiming "no static config resolvable"
+    (static config *was* present)."""
     (tmp_path / "pyproject.toml").write_text(
         '[build-system]\nrequires = ["setuptools"]\n'
         'build-backend = "setuptools.build_meta"\n\n'
@@ -423,33 +413,126 @@ def test_get_wheel_files_setuptools_config_present_but_introspection_failed(
     assert root is None
     assert not files
     assert "failed introspection" in caplog.text
-    assert "packages only resolvable via an imperative setup.py build" not in (
-        caplog.text
+    assert "no static" not in caplog.text.lower()
+
+
+@pytest.mark.parametrize(
+    ("pyproject_extra", "expected"),
+    [
+        ('[project]\nname = "pkg"\nversion = "1"\n', "Hatchling heuristic used"),
+        ("", "file discovery unsupported"),
+    ],
+    ids=["project-table", "no-project-table"],
+)
+def test_a_failed_discovery_is_not_followed_by_a_no_config_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pyproject_extra: str,
+    expected: str,
+) -> None:
+    """A discoverer that logged ``file discovery failed`` and gave up: the
+    fallback line names the failure, never "no static config resolvable"
+    (the config was there; discovery failed)."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools"]\n'
+        'build-backend = "setuptools.build_meta"\n' + pyproject_extra,
+        encoding="utf-8",
     )
+
+    def _fails(
+        project_dir: Path,
+        *,
+        # pylint: disable-next=unused-argument
+        pyproject_data: dict[str, object] | None = None,
+    ) -> None:
+        warn_discovery_failed(
+            logging.getLogger(__name__), "Setuptools", project_dir, ValueError("%")
+        )
+
+    monkeypatch.setattr("pitloom.core._models_wheel_setuptools.discover", _fails)
+
+    with caplog.at_level(logging.WARNING):
+        get_wheel_files(tmp_path)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Setuptools file discovery failed;" in m for m in messages)
+    assert any(expected in m and ": file discovery failed" in m for m in messages)
+    assert not any("no static" in m.lower() for m in messages)
+
+
+def test_an_ambiguous_flat_layout_is_not_followed_by_a_no_config_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """setuptools refuses two top-level packages (its own ``WARNING:``, not
+    :func:`warn_discovery_failed`); the fallback line must still not say the
+    config is absent."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools"]\n'
+        'build-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "x"\nversion = "1"\n',
+        encoding="utf-8",
+    )
+    for package in ("a", "b"):
+        (tmp_path / package).mkdir()
+        (tmp_path / package / "__init__.py").write_text("", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        get_wheel_files(tmp_path)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("package auto-discovery is ambiguous" in m for m in messages)
+    assert any(": file discovery failed" in m for m in messages)
+    assert not any("no static" in m.lower() for m in messages)
+
+
+def test_a_stale_failure_report_does_not_reword_the_next_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failure reported earlier on the thread must not make a later
+    "found nothing declared" discoverer say it failed."""
+    warn_discovery_failed(
+        logging.getLogger(__name__), "Flit", tmp_path, ValueError("x")
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools"]\n'
+        'build-backend = "setuptools.build_meta"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "pitloom.core._models_wheel_setuptools.discover",
+        lambda project_dir, *, pyproject_data=None: None,
+    )
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        get_wheel_files(tmp_path)
+
+    assert "no static Setuptools config resolvable" in caplog.text
+    assert ": file discovery failed" not in caplog.text
 
 
 def test_get_wheel_files_hatchling_discover_accepts_pyproject_data_kwarg(
     tmp_path: Path,
 ) -> None:
-    """Interface-uniformity regression: every backend's ``discover()``
-    must share :class:`~pitloom.core._models_wheel_types.BackendDiscoverer`'s
-    call signature so the dispatch registry never needs a per-backend
-    special case -- including Hatchling, which is the implicit
-    (non-registry) fallback and doesn't use the argument itself."""
-    # Raises TypeError if the signature ever drops the keyword again.
+    """Every backend's ``discover()`` shares
+    :class:`~pitloom.core._models_wheel_types.BackendDiscoverer`'s call
+    signature, so the dispatch registry needs no per-backend special case;
+    Hatchling, the implicit (non-registry) fallback, does not use the
+    argument itself."""
+    # Raises TypeError if the signature drops the keyword.
     discover_hatchling(tmp_path, pyproject_data={"project": {"name": "pkg"}})
 
 
 def test_get_wheel_files_relative_project_dir_keeps_physical_path_relative(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression: a relative *project_dir* (as the public library API
-    accepts -- ``generate_project_sbom("myproj")`` never resolves it)
-    must not leak an absolute, machine-local path into
-    ``ProjectFile.physical_path``. Before the fix, ``Path(source)
-    .relative_to(project_dir)`` always raises for an absolute *source*
-    against a relative *project_dir*, silently falling back to the
-    absolute form."""
+    """A relative *project_dir* (as the public library API accepts:
+    ``generate_project_sbom("myproj")`` never resolves it) does not leak an
+    absolute, machine-local path into ``ProjectFile.physical_path``;
+    ``Path(source).relative_to(project_dir)`` always raises for an absolute
+    *source* against a relative *project_dir*."""
     make_backend_project(tmp_path, "setuptools.build_meta")
     (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
 
@@ -481,12 +564,9 @@ def test_get_wheel_files_relative_project_dir_keeps_physical_path_relative(
 def test_get_wheel_files_assume_backend_skips_detection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression: a caller that already knows the backend by
-    construction (e.g. the Hatchling build hook, which is always
-    Hatchling) can pass ``assume_backend`` to skip the
-    ``pyproject.toml`` parse and ``detect_build_backend()`` call
-    entirely, instead of paying for a redundant re-detection of
-    something already known."""
+    """A caller that knows the backend by construction (e.g. the Hatchling
+    build hook) can pass ``assume_backend`` to skip the ``pyproject.toml``
+    parse and ``detect_build_backend()`` call instead of re-detecting."""
     detect_calls: list[Path] = []
     read_calls: list[Path] = []
 
@@ -494,6 +574,8 @@ def test_get_wheel_files_assume_backend_skips_detection(
         detect_calls.append(project_dir)
         return "hatchling"
 
+    # The explicit None is the "no data" signal; mypy requires the return.
+    # pylint: disable-next=useless-return
     def _spy_read(project_dir: Path) -> dict[str, object] | None:
         read_calls.append(project_dir)
         return None

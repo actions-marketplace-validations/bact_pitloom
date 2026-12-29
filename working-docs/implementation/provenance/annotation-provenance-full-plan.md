@@ -1,5 +1,6 @@
 ---
 Created: 2026-08-08
+Last-Modified: 2026-11-27
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -41,12 +42,12 @@ beyond the native value itself.** Two confirmed decisions:
 - **Scope now = doc + generation + aggregation.** Refine the emitter to the boundary,
   implement fragment-unification annotations (that code path exists today), implement
   artifact-metadata preservation for AI models (a generation-time concern, config-gated),
-  and write the use-case catalog into working-docs. Enrichment-override annotations are
+  and write the use-case catalogue into working-docs. Enrichment-override annotations are
   captured as design only (the `enrich/` subpackage is unbuilt).
 
 A second Annotation role emerged beyond provenance-of-extraction: **metadata
-preservation** — keeping the original artifact metadata (e.g. an AI model's own header)
-verbatim, config-gated, precisely when the artifact isn't shipped and can't be
+preservation** — keeping the original artefact metadata (e.g. an AI model's own header)
+verbatim, config-gated, precisely when the artefact isn't shipped and can't be
 re-extracted later. This complements native encoding rather than replacing it, so it sits
 squarely inside the boundary principle.
 
@@ -77,7 +78,7 @@ and which half is genuinely Annotation-only.
 | Provenance fact | Native SPDX home? | Annotation role |
 | --- | --- | --- |
 | name / version / description / download URL / homepage | Yes (`Element.name`, `software_packageVersion`, `description`, `software_downloadLocation`, `software_homePage`) | none in minimal; source-only in full |
-| license *value* | Yes (`hasDeclaredLicense` + `SimpleLicensingText`) | never the value; only "detected vs declared" (G1) |
+| license *value* | Yes (`hasDeclaredLicense` + `LicenseExpression`/`SimpleLicensingText`, or a named individual) | never the value; only "detected vs declared" (G1) |
 | dependency edge | Yes (`dependsOn`) | never on the edge; see G3 on the package |
 | hashes / files / relationships / PURL / ExternalRef | Yes | never |
 | **inferred / detected / AI-generated** qualifier | Partly — see N2 | **G1 — necessary** (assertedness beyond N2) |
@@ -90,7 +91,7 @@ and which half is genuinely Annotation-only.
 | **why two fragments were unified** (criterion: registry-id / sha256 / structural) | **No** (merged-away ids vanish; `imports` can't say *why*) | **A1 — necessary** |
 | **who/when enriched** | **Yes, native, but NOT built** — a second `CreationInfo` per enrichment run | **Phase 2 → N3**; Annotation keeps which-field + before/after |
 | **field overridden A→B by enrichment source Y** | **No** (`CreationInfo` is element-level, no before/after) | **E1/E2 — necessary (design only now)** |
-| **verbatim original artifact metadata blob** (GGUF kv-store, safetensors `__metadata__`, HF `config.json` + model card) | **No** (native mapping is a lossy subset; `ExternalRef` is only a *pointer* that can dangle) | **P1 — useful; necessary when the artifact is not shipped** |
+| **verbatim original artefact metadata blob** (GGUF kv-store, safetensors `__metadata__`, HF `config.json` + model card) | **No** (native mapping is a lossy subset; `ExternalRef` is only a *pointer* that can dangle) | **P1 — useful; necessary when the artefact is not shipped** |
 
 Citations: native inventory — `document.py:60-97,173-281`, `ai.py:124-357`,
 `dataset.py:104-235`, `deps.py:75-347`, `creation_info.py:84-210`. Provenance vocabulary —
@@ -101,7 +102,7 @@ Citations: native inventory — `document.py:60-97,173-281`, `ai.py:124-357`,
 identity). Enrichment — `skills/enrich/SKILL.md:40-60` (`Source: AI agent | Method: inference`
 rides only in `comment`), `sbom-enrichment.md:145-169`.
 
-## Use-case catalog (the deliverable the user asked for)
+## Use-case catalogue (the deliverable the user asked for)
 
 ### Generation
 
@@ -116,7 +117,7 @@ rides only in `comment`), `sbom-enrichment.md:145-169`.
 
 - **G2 — Multi-source disagreement / selection — NECESSARY on conflict, else useful.**
   The same field can come from several sources with priority resolution (setuptools
-  primary/secondary merge; license from `project.license` OR detected LICENSE OR licenseid).
+  primary/secondary merge; license from `project.license` OR detected LICENSE OR LicenseID).
   SPDX records only the winning value — not that alternatives existed, which won, or whether
   they agreed. A declared-vs-detected license *disagreement* is a compliance red flag with
   no native representation.
@@ -126,7 +127,7 @@ rides only in `comment`), `sbom-enrichment.md:145-169`.
   and a build-time-resolution note (`deps.py:52`). SPDX stores only the resolved
   `software_packageVersion=2.28.1`; there is no native field for the original constraint or
   the fact resolution happened from the build environment. Needed to reproduce/re-resolve or
-  analyze version drift; the SBOM should be self-contained rather than sending readers back to
+  analyse version drift; the SBOM should be self-contained rather than sending readers back to
   `pyproject.toml`.
 
 - **G4 — Sub-file extraction location for opaque binary formats — USEFUL.**
@@ -180,17 +181,17 @@ Distinct from the G/A/E provenance-of-*extraction* cases above: this preserves t
 metadata itself**, verbatim, regardless of what Pitloom mapped. Complements native encoding — the
 relevant subset is still emitted as SPDX classes/properties/relationships — rather than replacing it.
 
-- **P1 — Verbatim original artifact metadata blob — USEFUL; NECESSARY when the artifact is not shipped.**
+- **P1 — Verbatim original artefact metadata blob — USEFUL; NECESSARY when the artefact is not shipped.**
   Pitloom's native mapping is deliberately lossy and selective: it lifts a chosen subset of a model's
   GGUF kv-store / safetensors `__metadata__` / ONNX `metadata_props` / HF `config.json` + model-card
-  YAML into `ai_typeOfModel`, `ai_hyperparameter`, `ai_domain`, etc. (`ai.py:124-200`), normalizing or
-  dropping everything else. When the artifact does **not** travel with the SBOM — a remote HF model
+  YAML into `ai_typeOfModel`, `ai_hyperparameter`, `ai_domain`, etc. (`ai.py:124-200`), normalising or
+  dropping everything else. When the artefact does **not** travel with the SBOM — a remote HF model
   referenced by URL, a large weights file excluded from the wheel, a model pulled at deploy time — the
-  original metadata can never be re-extracted from the artifact, and an SPDX `ExternalRef` (used today
+  original metadata can never be re-extracted from the artefact, and an SPDX `ExternalRef` (used today
   for the Croissant URL, `dataset.py:156`) is only a *pointer* that can dangle. Embedding the original
   metadata as-is (in the model's own encoding) in a config-gated Annotation makes the SBOM a
   self-contained, durable record. No native SPDX construct can hold an arbitrary vendor metadata blob.
-  Config-gated because blobs can be large and are redundant when the artifact is bundled and
+  Config-gated because blobs can be large and are redundant when the artefact is bundled and
   re-extractable. Precedent for the extractors already retaining most of this: `properties` /
   `extra_data` maps in `ai_model/gguf.py`, `ai_model/safetensors.py`, `remote/huggingface.py` — see step below on retaining
   the *complete* raw map.
@@ -198,7 +199,7 @@ relevant subset is still emitted as SPDX classes/properties/relationships — ra
 ## Phase 2 (documented now, built after the Annotation work): native-first backfill
 
 Several facts above have a real SPDX 3 home that Pitloom does not yet populate — it records
-them only in a comment/Annotation, or mirrors/normalizes them away. The native-first principle
+them only in a comment/Annotation, or mirrors/normalises them away. The native-first principle
 says the *fact/value* belongs in the native construct; the Annotation should then shrink to only
 the non-native residual. Building these is deferred to a next phase, but documenting the target
 now keeps the two halves coherent and prevents the Annotation from ossifying as the permanent home
@@ -220,7 +221,7 @@ evidence; A1 unification = N1 native `imports` + Annotation criterion; E1/E2 enr
 `CreationInfo` + Annotation before/after. Phase 1 deliberately does **not** pre-empt these — where a
 native home is coming in Phase 2, the Phase-1 Annotation still carries the whole fact for now and is
 trimmed to the residual when N-x lands. Track each N-item as a checklist in
-`working-docs/implementation/annotation-provenance.md` so the trim is not forgotten.
+`working-docs/implementation/provenance/annotation-provenance.md` so the trim is not forgotten.
 
 ## Design changes
 
@@ -230,11 +231,11 @@ Add two keys alongside the existing `format` / `schema`:
 
 - `detail = "minimal" | "full"` — default `"minimal"`.
   - `minimal`: field Annotations only for G1–G4 signals; process Annotations (A1) always.
-  - `full`: also emit the plain per-field source map (current behavior) for exhaustive audit.
+  - `full`: also emit the plain per-field source map (current behaviour) for exhaustive audit.
 - `preserve_source_metadata = "auto" | "always" | "never"` — default `"auto"` (P1).
-  - `auto`: embed the verbatim artifact-metadata blob **only when the artifact is not shipped**
+  - `auto`: embed the verbatim artifact-metadata blob **only when the artefact is not shipped**
     with the distribution (remote HF model, model referenced by URL, weights excluded from the
-    wheel) — i.e. exactly when it can't be re-extracted later. Skip it when the artifact is
+    wheel) — i.e. exactly when it can't be re-extracted later. Skip it when the artefact is
     bundled (re-extractable, blob would be redundant).
     Decidable from data Pitloom already has: an AI model with `format_info.file_path_relative`
     present in the packaged file set is "shipped"; a HF/URL-sourced model with no local file is not.
@@ -248,7 +249,7 @@ Parsed and validated in `src/pitloom/core/config.py` next to `_read_provenance_s
 
 - **Field-level (extraction):** keep the `pitloom/1` envelope
   `{schema, fields: {field: {source, location, method, note}}}`. No shape change; minimal mode
-  simply *filters* which fields appear (see high-signal test below). Formalize the `method`
+  simply *filters* which fields appear (see high-signal test below). Formalise the `method`
   vocabulary already produced by extractors: `dynamic_extraction`, `licenseid_detection`,
   `inferred_from_authors`, `inspect_caller`, `file_directive`, `attr_directive`, plus the
   enrichment-reserved `inference`.
@@ -270,7 +271,7 @@ Parsed and validated in `src/pitloom/core/config.py` next to `_read_provenance_s
 
 > **Decision (2026-07-21):** implemented as a *denylist*, not the allowlist this
 > section originally proposed. For a provenance feature the failure direction
-> matters more than precision: an allowlist ("keep only recognized high-signal
+> matters more than precision: an allowlist ("keep only recognised high-signal
 > patterns") fails **closed** — a new extractor emitting genuinely useful
 > non-native provenance is silently dropped until someone extends the allowlist.
 > A denylist fails **open** — new sources are kept by default; you only lose the
@@ -284,7 +285,7 @@ Parsed and validated in `src/pitloom/core/config.py` next to `_read_provenance_s
 minimal)** only when it was read *verbatim* from a transparent, re-readable
 manifest (`_TRANSPARENT_SOURCES`) with **no** extraction `method`. Everything
 else is kept — any recorded `method` (G1 inference/detection/dynamic/caller/
-directive), a non-manifest `source` (pipdeptree scan, a binary artifact's
+directive), a non-manifest `source` (pipdeptree scan, a binary artefact's
 internal key G4, a synthesized/phantom package, an enrichment), and the raw
 `declared_constraint` (G3, parsed as a note with no manifest source). Applied as
 a filter in `emit_provenance` when `detail == "minimal"`. See §10 of the
@@ -334,7 +335,7 @@ conflict, `fragments.py`), so structured override needs the enricher to run in-p
 - `src/pitloom/assemble/spdx3/{document,dataset,deps}.py`, `assemble/__init__.py`,
   `plugins/hatch.py`, `loom.py` — thread `provenance_detail` (+ preserve flag where AI models flow);
   drop the two relationship annotations.
-- Docs: `working-docs/implementation/annotation-provenance.md` (boundary + use cases + `detail` +
+- Docs: `working-docs/implementation/provenance/annotation-provenance.md` (boundary + use cases + `detail` +
   the **Phase 2 native-backfill checklist N1–N6** with per-item "trim the Annotation to residual"
   notes), `working-docs/design/metadata-provenance.md` (native-first principle), `CHANGELOG.md`.
 - Tests: extend `tests/test_annotation_provenance.py` (high-signal filter, minimal vs full,

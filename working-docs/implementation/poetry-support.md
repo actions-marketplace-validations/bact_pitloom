@@ -1,6 +1,6 @@
 ---
 Created: 2026-05-07
-Last-Modified: 2026-09-01
+Last-Modified: 2026-12-28
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -12,7 +12,7 @@ See also: [setuptools-support.md](setuptools-support.md) (the
 wheel-file-discovery section below mirrors its shape) and
 [hatchling-build-hook.md](hatchling-build-hook.md) (Poetry has no
 equivalent build-time hook -- see "Build-time hook: not attempted"
-below); [backend-file-discovery-validation.md](backend-file-discovery-validation.md)
+below); [backend-file-discovery-validation-hatchling-poetry.md](backend-file-discovery-validation-hatchling-poetry.md)
 for the real-world validation results; `working-docs/design/roadmap.md`'s
 "Non-Hatchling file discovery" section for the backend-priority table
 this work closes item #2 of; [lock-files.md](../design/lock-files.md)
@@ -39,7 +39,7 @@ under `[tool.poetry]`.  Issue [#64].
 | `src/pitloom/extract/project/pyproject.py` | Falls back to / merges Poetry metadata; wires in `poetry.lock` reading |
 | `src/pitloom/core/_models_wheel_poetry.py` | Wheel file discovery, delegating to poetry-core's own `WheelBuilder` |
 | `src/pitloom/assemble/spdx3/deps.py`, `document.py` | Additive locked-transitive-dependency `dependsOn` edges, `completeness` tagging |
-| `tests/extract/project/test_poetry_parsing.py`, `tests/extract/project/test_poetry_extract.py`, `tests/extract/project/test_poetry_pyproject.py` | Unit and integration tests for metadata extraction (originally `tests/test_poetry.py`, later split into these files -- see `working-docs/design/cli-test-coverage-roadmap.md`; `test_poetry_extract.py` holds `extract_poetry_metadata()` tests, split out of `test_poetry_parsing.py` to stay under the file-size soft limit) |
+| `tests/extract/project/test_poetry_parsing.py`, `tests/extract/project/test_poetry_extract.py`, `tests/extract/project/test_poetry_pyproject.py` | Unit and integration tests for metadata extraction (`test_poetry_extract.py` holds the `extract_poetry_metadata()` tests) |
 | `tests/extract/lock/test_poetry.py` | `poetry.lock` parsing unit and integration tests |
 | `tests/core/models_wheel/test_models_wheel_poetry.py` | Wheel file discovery unit tests |
 | `tests/assemble/test_deps_locked_dependencies.py` | Assemble-layer additive-edge/`completeness` tests |
@@ -134,7 +134,7 @@ Any exception (not a Poetry project, malformed config) is caught and
 logged as a `WARNING:`, returning `None` so the caller falls back
 accordingly -- identical error-handling shape to the Hatchling module.
 
-Two poetry-core behaviors worth knowing before extending this:
+Two poetry-core behaviours worth knowing before extending this:
 
 - **A bare `include`/`exclude` string entry defaults to `format =
   ["sdist"]` only.** To apply to wheel builds too (what `discover()`
@@ -175,7 +175,7 @@ CLI application (`poetry lock`/`add`/`update` write it, `poetry install`
 reads it) -- confirmed via poetry-core source (`factory.py` has zero
 references to "lock") that poetry-core's build backend (`poetry build`,
 `pip install .`, `python -m build`) never touches it. That makes it a
-**source-stage-only** artifact per
+**source-stage-only** artefact per
 [sbom-lifecycle-stages.md](sbom-lifecycle-stages.md): appropriate for
 `loom project`/`loom generate` (a static file sitting next to
 `pyproject.toml`), wrong for `loom wheel`/`embed-wheel` (the real
@@ -204,7 +204,7 @@ lock (an unparseable top-level `package` key, or an individual
 `[[package]]` entry missing `name`/`version`) is skipped with a
 `WARNING:`, not silently dropped, per this repo's "no silent
 deviations" rule; two `[[package]]` entries for the same
-PEP 503-canonicalized name that disagree on version (compared under
+PEP 503-canonicalised name that disagree on version (compared under
 PEP 440 equality, not raw string equality) are skipped with a
 `WARNING:` too, rather than one silently overwriting the other.
 
@@ -282,7 +282,16 @@ case for Poetry support (issue [#62]).  It has:
   path -- not statically resolvable at all, the same class of limitation as
   `hatch-vcs` for Hatchling (which Pitloom also cannot statically resolve
   for the version *string*, independent of wheel file discovery). This was
-  previously written up as an unresolved TODO; it isn't one.
+  previously written up as an unresolved TODO; it isn't one. With the plugin
+  enabled, the version of `[tool.poetry]` is a stand-in, not recorded and said
+  (`dynamic-field-needs-build`), when the build backend is
+  `poetry_dynamic_versioning.backend` (its builds replace any version) or the
+  version's release is all zeros. Another backend builds any other version as
+  stated; a static `[project].version` is never replaced; an unpacked sdist's
+  `PKG-INFO` gives the version built (plugin 1.10.2, both ways built). As the
+  plugin, Pitloom takes any `enable` true to Python, even the text `"false"`.
+  The plugin's backend is poetry-core's with a patched version, so it is read
+  as Poetry: `[tool.poetry]` fields and the file list.
 - **Path / git / URL dependencies** -- entries with `path`, `git`, or `url`
   sources are skipped because they cannot be expressed as PEP 508
   specifiers, logging a `WARNING:` naming the dependency and the source
@@ -291,7 +300,7 @@ case for Poetry support (issue [#62]).  It has:
   marked `optional = true` (an extra, not a default runtime dependency),
   are excluded from `locked_dependencies` for the same reason
   (`_main_group_package_or_none()` in `src/pitloom/extract/lock/poetry.py`).
-- **`[tool.poetry.extras]`** -- optional extras are not yet mapped to
-  `ProjectMetadata`. This is a schema-wide gap, not Poetry-specific:
-  `ProjectMetadata` has no extras/optional-dependencies field for any
-  backend (Hatchling and setuptools don't get this either).
+- **`[tool.poetry.extras]`** -- read since #300: an optional dependency is
+  listed once per extra naming it, tagged `extra == "x"`, and its
+  `poetry.lock` pin is applied as an extras pin. Its `markers`/`python` keys
+  are still dropped. See [extras-parity.md](extras-parity.md).

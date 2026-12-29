@@ -1,455 +1,354 @@
 ---
 # Created: 2026-07-05
-# Last-Modified: 2026-09-21
+# Last-Modified: 2026-12-25
 # SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
 name: sbom-generate
 description: >-
-  Use this skill whenever the user asks to generate an SBOM, an SPDX
-  document, a software bill of materials, a dependency inventory, or an AI
-  model bill of materials (AIBOM) -- for a Python project, an sdist archive,
-  a built wheel, a standalone AI/ML model file (GGUF, ONNX, PyTorch,
-  PyTorch PT2/ExecuTorch, Safetensors, Keras, HDF5, NumPy, fastText, or a
-  Hugging Face Hub model), or an
-  installed environment. Trigger phrasings include "generate an SBOM", "give
-  me an SBOM", "gen SBOM of this model", "can we have SBOM of this project",
-  "create an SPDX 3 document", "create a BOM", "make a software bill of
-  materials", "get an SBOM for <artifact>", "list this project's dependency
-  inventory", "generate an AI model BOM / AIBOM", "document this model's
-  provenance", and similar requests for a supply-chain transparency artefact.
-  Also triggers, with enrichment layered on top (see "Combine with
-  enrichment" below), on "generate SBOM and enrich it", "give me a complete
-  SBOM", "create an SBOM and fill in information as much as possible", and
-  "help me get a full SBOM". Also triggers, with a named standard's minimum
-  elements layered on top (see "Combine with a named standard" below), on
-  "give me SBOM with CISA 2026 minimum elements", "generate an SBOM that
-  meets NTIA requirements", and "create an AIBOM compliant with G7 SBOM for
-  AI". Also triggers on requests to embed an SBOM
-  directly into a built wheel per PEP 770 -- "embed the SBOM in this
-  wheel", "embed SBOM to the wheel", "embed SBOM to python wheel",
-  "embed-wheel", "add the SBOM to dist/*.whl", "put the SBOM in the
-  wheel", "create SBOM in the wheel", "create PEP 770 SBOM", "PEP 770
-  wheel embedding", and similar phrasings naming an SBOM together with a
-  wheel/PEP 770 -- see "Embed an SBOM into a wheel (PEP 770)" below.
-  Also triggers on choosing or discussing how long an `--allow-build`
-  build may run -- "generate the SBOM with a real build", "use
-  --allow-build", "limit the build to 30 minutes", "how long should the
-  build timeout be", "the build is taking too long" -- see "Choosing
-  `--build-timeout`" below.
+  Generate an SPDX 3 SBOM/AIBOM with Pitloom for a Python project, sdist,
+  wheel, installed environment, AI model file or folder (GGUF, ONNX,
+  PyTorch/PT2, Safetensors, Keras, HDF5, NumPy .npz, fastText .ftz, CRFsuite,
+  TF Lite, Core ML; unread: Flax, OpenVINO, SavedModel, Orbax), Hugging Face
+  model, Git URL or PyPI URL. Triggers: "generate/create/give me an SBOM/BOM",
+  "software bill of materials", "dependency inventory", "document this model's
+  provenance", "which base model do these weights come from" (Model Provenance
+  Kit). Hand off to sbom-enrich: "generate SBOM and enrich it", "complete/full
+  SBOM", "SBOM meeting NTIA/FSCT/CISA 2026/G7/BSI minimum elements". PEP 770
+  ("embed the SBOM in this wheel", "signed wheel/RECORD.jws",
+  "--allow-signed-wheel"), --allow-build/--build-timeout ("real build", "build
+  too slow"), stable ids ("pin ids", "keep ids stable", "ID registry", "loom
+  id"), usage scan ("which files use this model"), "warns about a
+  credential"/"holds a credential". Checking: sbom-validate.
 license: Apache-2.0
-argument-hint: "[target]"
+compatibility: >-
+  Requires a shell, Python 3.10+ and pitloom >= 0.25.2 (pip, uvx
+  or pipx). AI model targets need pitloom[ai] (or a
+  format extra such as pitloom[gguf]); --allow-build needs pitloom[build];
+  --content-type needs pitloom[content-type]. Needs network access to
+  install pitloom and for PyPI and Hugging Face lookups (not with
+  --offline). Not usable where packages cannot be installed, e.g. Claude
+  API code execution.
 ---
 
 # Generate an SBOM with Pitloom
 
-Pitloom is a command-line tool that generates SPDX 3 JSON SBOMs for
-Python projects, sdist archives, wheels, AI/ML model files, and Python
-environments. This skill drives Pitloom's existing CLI (`loom` / `pitloom`).
+Pitloom generates SPDX 3 JSON SBOMs for Python projects, sdists, wheels,
+AI/ML model files and environments. This skill drives its CLI
+(`loom` / `pitloom`) and hands off to its siblings `sbom-enrich` and
+`sbom-validate` (install all three).
 
-Triggers automatically on natural-language requests (see the trigger
-phrasings above), or invoke it explicitly with `/sbom-generate [target]`
-(`/pitloom:sbom-generate [target]` when installed via the Claude Code
-plugin). `target` is optional -- a project directory, an sdist/wheel path,
-a local model file, or a Hugging Face model ID; omit it to default to the
-current directory.
+Triggers on natural-language requests (see the description) or explicitly
+with `/sbom-generate [target]` (`/pitloom:sbom-generate` via the Claude Code
+plugin; `$sbom-generate` in Codex). `target` is optional: a project
+directory, sdist/wheel path, local model file or folder, Hugging Face model
+ID, `http(s)` Git URL or PyPI project URL (default: the current directory). For more recipes
+(multiple creators, a capped real build), read `references/examples.md`.
 
-See `references/examples.md` for copy-paste recipes (URL in "See also"
-below, for a copy without the `references/` folder).
+## Hard rules
+
+- **`loom generate` needs `-o FILE`** (exit 1 without one). The other
+  commands write a default-named file in the current directory (when you need
+  the names, read `references/examples.md`, "Where the output goes"). `-o -`
+  writes the SBOM to stdout; stdout otherwise holds only
+  `PITLOOM_SBOM_OUTPUT_PATH=<path>`.
+- **Never add `--allow-build`** (or `BuildOptions(allow=True)` via the
+  library API) unless the user asked for it in this conversation. It runs
+  the project's own PEP 517 build backend, i.e. third-party build-time
+  code. Mention it as an option; don't decide to use it yourself.
+- **Never create, edit or pass an ID registry the user did not name** in an
+  unasked run. Asked to pin ids or create one: "Pinning element ids".
+  `sbom-enrich` never does this: it hands the request to this skill.
+- **Scan stderr after every `loom` call** (see "Check stderr").
 
 ## Requirements
 
-- Python >= 3.10, the `loom`/`pitloom` entry point -- `pip install
-  pitloom`, or run ephemeral via `uvx`/`pipx` (see below).
-- AI model targets need the `ai` extra (`pitloom[ai]`) or a
-  format-specific one (`pitloom[huggingface_hub]`, `pitloom[gguf]`,
-  etc. -- see `pyproject.toml`'s `[project.optional-dependencies]`,
+- Python >= 3.10 and **pitloom >= 0.25.2**:
+  `pip install "pitloom>=0.25.2"`, or run ephemeral via `uvx`/`pipx`. Extras
+  take the floor after the extra: `"pitloom[ai]>=0.25.2"`.
+- AI model targets, and any project or wheel that ships model files, need
+  the `ai` extra (`pitloom[ai]`) or a format-specific one
+  (`pitloom[gguf]`, `pitloom[huggingface_hub]`, ...; see
+  `pyproject.toml` extras:
   <https://github.com/bact/pitloom/blob/main/pyproject.toml>).
-- `--allow-build` needs the `build` extra (PyPA `build`);
-  `--content-type` needs the `content-type` extra (`magika`).
+  `--allow-build` needs `build`; `--content-type` needs `content-type`.
+- **Prepare the licence database before the first `loom` run** of a session
+  that reads licences (project, wheel, sdist, model, URL): run
+  `licenseid update --source packaged` (ephemeral: `uvx --from
+  "licenseid>=0.10.5,<0.11" licenseid update --source packaged`). No network,
+  skips when current. Do not generate first and fix after: without the
+  database no `LICENSE` text is matched to an id (a declared value such as `Apache2` is
+  read without it).
+  If it fails, say so once, generate anyway and report the resulting
+  `WARNING:`/`INFO:` line (`license-db-missing` or `-unusable`); never run
+  a network `licenseid update` or regenerate unasked (ask; non-interactive: report only). If the preflight
+  fails or that line appears, read "Licence detection unavailable" in
+  `references/known-limitations-licences.md`.
 
 ## Run without installing anything persistent
 
-Prefer an ephemeral run so the user's environment is not polluted:
+Prefer an ephemeral run, to leave the user's environment alone. Snippets are
+POSIX shell; on Windows use `python` or `py` for `python3` and PowerShell
+equivalents (PowerShell 5.1 has no `&&`: one command per line):
 
 ```bash
-uvx pitloom generate <target> -o sbom.spdx3.json       # Smart auto-detection entrypoint
+uvx --from "pitloom>=0.25.2" loom generate <target> -o sbom.spdx3.json
+pipx run --spec "pitloom>=0.25.2" loom generate <target> -o sbom.spdx3.json
 ```
 
-or
+Install normally only if neither `uv` nor `pipx` is available:
 
 ```bash
-pipx run pitloom generate <target> -o sbom.spdx3.json  # pipx's ephemeral runner
-```
-
-Fall back to a normal install only if neither `uv` nor `pipx` is available:
-
-```bash
-pip install pitloom
+pip install "pitloom>=0.25.2"
 loom generate <target> -o sbom.spdx3.json
 ```
 
-`-o`/`--output` is required for `generate` -- unlike `project`/`wheel`/
-`model`/`env` below, which each know their target type and so have an
-obvious default filename, `generate` dispatches across several target
-types with no single natural default.
+These fetch the newest matching release, not the installed `loom`. Where
+the version matters (a re-run reproducing a base SBOM's ids), pin it:
+`"pitloom==X.Y.Z"` (`loom --version` prints it).
 
-`loom` and `pitloom` are two names for the same console-script entry point.
-
-## Smart Entrypoint: `loom generate`
-
-Use `loom generate` for automatic target detection:
+## Smart entry point: `loom generate`
 
 ```bash
-loom generate . -o sbom.spdx3.json                              # project directory -> Source SBOM
-loom generate mypackage-1.0.0.tar.gz -o sbom.spdx3.json         # sdist archive     -> Source SBOM
-loom generate dist/pkg-1.0-py3-none-any.whl -o sbom.spdx3.json  # wheel package     -> Analyzed SBOM
-loom generate models/model.gguf -o sbom.spdx3.json              # local model file  -> AI Model SBOM
-loom generate mistralai/Mistral-7B-v0.1 -o sbom.spdx3.json      # Hugging Face URL  -> AI Model SBOM
-loom generate env -o sbom.spdx3.json                            # installed venv    -> Deployed SBOM
+loom generate . -o sbom.spdx3.json                  # project directory
+loom generate mypackage-1.0.0.tar.gz -o sbom.spdx3.json         # sdist
+loom generate dist/pkg-1.0-py3-none-any.whl -o sbom.spdx3.json  # wheel
+loom generate models/model.gguf -o sbom.spdx3.json              # model file
+loom generate mistralai/Mistral-7B-v0.1 -o sbom.spdx3.json      # HF model ID
+loom generate env -o sbom.spdx3.json                # installed venv
+loom generate https://gitlab.com/group/project -o sbom.spdx3.json  # Git URL
 ```
 
-## Explicit Target Subcommands
+For CI/CD and sandboxed runners, use the explicit subcommands `loom
+project|wheel|model|env|merge`; for the exact commands, read
+`references/examples.md`.
 
-For deterministic execution in CI/CD and sandboxed runners:
+### A Git URL
 
-```bash
-# 1. Project Directory or Sdist Archive (Source SBOM)
-loom project .
-loom project /path/to/project -o sbom.spdx3.json
-loom project dist/mypackage-1.0.0.tar.gz
+`loom project <url>` / `loom generate <url> -o FILE` take an `http(s)` Git
+URL: the clone URL (best), or a page naming a branch/tag/commit
+and a folder. The repository is untrusted (its `[tool.pitloom]` is ignored,
+**`--allow-build` has no effect**); `ssh://`, `git@host:path` and `file://`
+are refused. A monorepo with no project at the root fails naming the projects
+below it: ask which (non-interactively, report the list). A model file or
+folder URL gives a model SBOM; formats listed unread (`[reader-unsafe/remote]`):
+relay, never clone. For a refusal, redirect or model rule, read
+`references/git-url.md`.
 
-# 2. Built Wheel Package (Analyzed SBOM)
-loom wheel dist/mypackage-1.0.0-py3-none-any.whl -o wheel.spdx3.json
+### A PyPI URL
 
-# 3. AI Model Asset (AIBOM)
-loom model models/model.safetensors
-loom model models/model.gguf --offline      # --offline forbids network calls
-loom model mistralai/Mistral-7B-v0.1        # Hugging Face model ID
+`loom wheel <url>` / `loom generate <url> -o FILE` take
+`https://pypi.org/project/<name>/[<version>/]` and read the wheel that fits the
+running Python and platform (Analyzed SBOM; another platform can give another
+SBOM); `loom project <url>` reads the sdist (Source SBOM).
+For a refusal, a pick, an over-cap file, the provenance record or a follow-up
+(enrich, validate), read `references/pypi-url.md`.
 
-# 4. Deployed Environment (Installed venv)
-loom env -o env.spdx3.json
+## Which base model do these weights come from?
 
-# 5. Fragment Merging
-loom merge .spdx3-fragments/ -o combined.spdx3.json
-```
+Generate (a local or Git URL model needs `--enrich`), then report each `descendantOf`
+as **declared**, not proven by the weights. Before answering, and before
+offering or running the Model Provenance Kit (`--provenance-scan`), read
+`references/base-model.md`.
 
-### Automatic lock file discovery & resolved dependencies
+## Lock files
 
-When generating an SBOM for a project directory (`loom project .` or
-`loom generate .`), Pitloom automatically inspects the project root for lock
-files to discover exact, pinned dependency versions and transitive
-dependencies.
+For a project directory, Pitloom reads a lock file (`pylock.toml`,
+`uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock` or a fully pinned
+`requirements.txt`) for exact and transitive versions; `--no-use-lockfile`
+opts out. For which file wins or why a version differs, read
+`references/lockfile-discovery.md`.
 
-Supported lock formats in priority order:
+## Pinning element ids (the Loom ID registry)
 
-1. `pylock.toml` (PEP 751 standard lock file)
-2. `uv.lock` (uv workspace/resolver)
-3. `poetry.lock` (Poetry resolver)
-4. `pdm.lock` (PDM resolver)
-5. `Pipfile.lock` (Pipenv resolver)
-6. `requirements.txt` (Strictly fully-pinned requirement file)
+Unchanged source and options reproduce the element ids with no registry. A
+Loom ID registry (a JSON file) pins ids across runs whose inputs differ. It is used **only when declared**, never searched for:
+`--id-registry FILE`, else the `id-registry` config key. Nothing declared: no
+registry, silently. Declared but missing, invalid or an old version 3 or 2 file:
+one `ERROR:`, exit 1. No run ever creates one.
 
-When a lock file is present:
+**When the user asks to pin ids** ("pin the ids", "keep ids stable", "create or
+update an ID registry") do it, without asking again: with an up-to-date SBOM,
+`loom id import SBOM -o FILE --project-dir PROJECT` (keeps the ids of what does
+not change, so merged fragments hold); else `loom id generate PATH... -o FILE`
+(new ids: registered fragments break). Report the exact command and every
+`INFO:`/`WARNING:`/`ERROR:` it printed. FILE is the one the user names, else the
+config's, else `loom-id-registry.json` in the project root. A rejected version 3
+or 2 file: ask before deleting it (its pins are lost; non-interactive: stop and
+report the `ERROR:`).
 
-- Direct dependencies declared with version ranges (e.g. `requests>=2.0`)
-  automatically resolve to their exact locked version rather than falling
-  back to host environment introspection.
-- Transitive dependencies from the lock file are emitted as SPDX 3
-  `software_Package` elements connected via `dependsOn` relationships.
-- SHA-256 package hashes are extracted directly from supported lock files
-  for `verifiedUsing` integrity validation, preserved in offline builds and
-  prioritised over PyPI lookups.
-- Relationship completeness is conservatively left unset (`None`) to
-  avoid overstating completeness for partial closures (e.g. omitted
-  VCS/path dependencies or marker-ambiguous variants).
-
-To opt out and fall back to direct dependencies + environment introspection
-only, pass `--no-use-lockfile` (on `project`/`generate`, or on `enrich`
-together with `--project-dir` -- it has no effect on `enrich` without
-`--project-dir`, since no project metadata is read at all in that case) or
-set `[tool.pitloom] use-lockfile = false` in `pyproject.toml`. On by
-default; an explicit CLI flag always wins over the config value.
-
-### Why element ids stay stable across reruns (the Loom ID registry)
-
-Every element's `spdxId` is content-addressed from the resolved file
-set -- regenerating from the same unchanged source normally reproduces
-the same ids, letting a fragment written against one run still merge
-cleanly into a later regeneration (see the `sbom-enrich` skill's
-fragment workflow, which depends on this). `project`/`wheel`/`env`
-harvest newly-minted ids into the registry file after each run
-(`--update-registry`/`--no-update-registry`, on by default). `project`
-finds `loom-ids.json` in the project itself; `wheel`/`env` use one only
-when given `--registry FILE` or a `--config` file with `ids-file`. So
-this is normally automatic -- just don't switch
-`--registry` files between a base-SBOM run and a later
-enrichment/regeneration of the same project, or ids can drift.
-
-Two edge cases need the registry touched manually, via `loom ids
-generate`/`loom ids import` -- **not yet wired into this skill's trigger
-phrasings**: pinning an id ahead of a first run, or reusing ids from a
-pre-existing SBOM not produced by Pitloom's own auto-harvest. If a
-user's request clearly needs one of these, say so and point at
-[docs/cli.md's "Pin ids across fragments"
-section](https://github.com/bact/pitloom/blob/main/docs/cli.md#pin-ids-across-fragments)
-for the exact commands -- don't hand-construct or guess at registry
-file contents.
+**Before generating:** a declared registry is used: name the file, and say a
+run may add new ids to it (`--no-update-id-registry` stops that). None
+declared and ids must stay stable: ask (non-interactively, use none and
+report how to pin). Read
+`references/id-registry.md` before creating a registry, using the `loom.run`
+SDK, or reporting a registry line or namespace mix as a problem.
 
 ## Embed an SBOM into a wheel (PEP 770)
 
-For a request to *embed* an SBOM into a built wheel rather than write it
-as a standalone file -- PEP 770's `.dist-info/sboms/` convention -- use
-`embed-wheel` instead of `wheel`:
+To *embed* an SBOM into a built wheel (`.dist-info/sboms/`) rather than write
+a standalone file, use `embed-wheel`, not `wheel`:
 
 ```bash
-loom embed-wheel dist/mypackage-1.0.0-py3-none-any.whl        # standalone: no project scan
-loom embed-wheel dist/*.whl --project-dir .   # multiple wheels, Build SBOM
+loom embed-wheel dist/mypackage-1.0.0-py3-none-any.whl
+loom embed-wheel dist/*.whl --project-dir .
 ```
 
-`--project-dir` is required to have `embed-wheel` rescan the source
-project (it is never inferred from the current directory, even when the
-shell is already there) -- pass it whenever the user has a project
-directory to scan; omit it only for a genuinely standalone wheel with no
-project of its own.
+`--project-dir` makes `embed-wheel` rescan the source project (never inferred
+from the current directory): pass it whenever the user has one; omit it only
+for a standalone wheel. The `.whl` is changed in place. For `--sbom FILE`, `wheel --embed`, `--output`, `--sbom-basename`,
+`--allow-build` or `--verify --validate` (a pass adds no line; a failure
+prints `ERROR:` and exits 1 after the rewrite), read
+`references/embed-wheel.md`. Checking an embedded wheel later: `sbom-validate`.
 
-Or embed an already-generated SBOM file directly -- its declared subject
-name/version is cross-checked against the wheel's own METADATA first; a
-mismatch aborts the embed (`--allow-mismatch` downgrades to a warning):
+**Signed wheels.** A `RECORD.jws`/`RECORD.p7s` signature would stop verifying
+once `RECORD` changes, so Pitloom refuses the wheel (`ERROR:`,
+untouched). Check first:
+`python3 -I -m zipfile -l <wheel> | grep 'RECORD\.'` (no output and exit 1
+means no signature). If found, **before** embedding read
+`references/known-limitations-wheels.md` ("Signed wheels: what to tell the
+user"), explain it for their wheel, and ask before adding
+`--allow-signed-wheel` (non-interactive: don't; report the refusal and the
+command to re-run). No signature file: embed without asking.
 
-```bash
-loom embed-wheel dist/*.whl --sbom sbom.spdx3.json
-```
+A wheel Pitloom cannot read or place is refused (an `ERROR:` ending `; wheel
+refused` and a `[code]`, nothing written); one `wheel`/`generate` cannot
+identify (no single own `.dist-info`, no `METADATA`) only warns (`identity
+unknown`). Report either and read `references/known-limitations-wheels.md`
+("Refused wheels and unknown identity").
 
-Or embed directly on `loom wheel` for a single wheel's own Analyzed SBOM
-(no project-directory scanning):
+## Flags: what to add, what to leave out
 
-```bash
-loom wheel dist/mypackage-1.0.0-py3-none-any.whl --embed
-```
+Never add these unless the request or the user calls for it:
 
-`embed-wheel` mutates the `.whl` archive in place (RECORD is updated to
-match); it works on any wheel regardless of build backend, since a wheel
-is just a ZIP archive -- unlike the Hatchling-specific build hook. See
-[`docs/cli.md`](https://github.com/bact/pitloom/blob/main/docs/cli.md)
-for the full flag reference, including `--output` (rejected when more
-than one wheel matches) and `--sbom-basename`.
+- `--allow-build` (hard rule above) and `--allow-signed-wheel` ("Signed
+  wheels"): only with the user's agreement.
+- `--trust-model-files`, `--provenance-scan`: only when the user states the
+  files are trusted (a hostile one can crash or hang what reads it).
+- `--scan-model-usage`: only when asked which code loads a model.
+- `--content-type` (MIME data), `--license-variant`,
+  `--read-dependency-license-files`: only when asked.
+- `--enrich`: only for a project directory, model file or Git URL (below).
 
-To check the wheel's embedded SBOM right after this same embed, pass
-`--verify`/`--validate` to `embed-wheel` itself -- both checks share the
-one disk read this embed already did:
+Everything else is on request (`--config FILE`, `--pretty`, `--offline`,
+`-v`, `--creator-*`, `--creation-*`, `--id-registry`, ...). If the user asks
+for one, or an `[option-no-effect]` line names one, read
+`references/cli-flags.md`.
 
-```bash
-loom embed-wheel dist/*.whl --project-dir . --verify --validate
-```
+## Combine with enrichment or a named standard
 
-For checking an already-embedded wheel later (not right after an embed
-in this same command), see the `sbom-validate` skill's "Validate a
-wheel's embedded SBOM" section -- it runs `verify-wheel`/`validate-wheel`
-together (or `verify-wheel` alone with a follow-up question, for a
-presence-only ask).
+Plain "generate an SBOM" just runs the base command; a request may ask for more.
 
-## Useful flags
+- **Light** ("...and enrich it", "with enrichment"): `loom generate <target>
+  --enrich -o sbom.spdx3.json` (Pitloom's own local pass: no prose, no
+  network).
+- **Strong** ("complete", "full SBOM", "as much detail as possible"):
+  generate with `--enrich`, then run `sbom-enrich` on the result for the
+  agentic pass (README/model-card prose, inferred licences and datasets;
+  costs more, outside sources consent-gated).
+- **Named standard** (NTIA 2021, FSCT 2024, CISA 2026, G7 SBOM for AI 2026,
+  BSI TR-03183-2; "meets NTIA requirements", "with CISA 2026 minimum
+  elements"): generate with `--enrich`, then run `sbom-enrich`'s "Complete a
+  standard's minimum elements" on the result.
 
-- `-o FILE` / `--output FILE` -- explicit output path.
-- `--config FILE` -- read `[tool.pitloom]` from *FILE* instead of the
-  target's own `pyproject.toml`. Needed whenever the user wants
-  non-default settings applied to a `wheel`/`env`/`model`/`enrich`
-  target, or an `embed-wheel` without `--project-dir` -- those never
-  read the current directory or the target's own location, so `--config`
-  is the only way to give them a `[tool.pitloom]` at all. On a project
-  target it replaces the project's own config outright, not merges with
-  it.
-- `--pretty` -- indent the JSON for human reading (default: compact).
-- `--offline` -- enforce offline execution across `project`, `wheel`,
-  `model`, `env`, `embed-wheel`, and `generate`.
-- `-v` / `--verbose` -- print effective options and where each came
-  from; source labelling (config file vs. default) only for `project`/
-  `generate` on a project directory or sdist.
-- `--creator-name NAME`, `--creator-email EMAIL` -- name who created the SBOM.
-- `--enrich` / `--no-enrich` -- opt in to (or force off) Pitloom's own
-  deterministic, local, frontmatter-only enrichment pass as part of the
-  same generate call. See "Combine with enrichment" below for when to use
-  this versus the fuller `sbom-enrich` skill.
-- `--extract-file-header` / `--no-extract-file-header` -- per-file SPDX
-  header tag scanning (copyright, contributor, license, file type). On by
-  default; cheap, no need to pass it explicitly.
-- `--content-type` / `--no-content-type` -- per-file content-type
-  detection via `magika`/a filename-extension guess. Off by default and
-  **opt-in only** -- only add this flag when the user's request
-  specifically implies wanting per-file content-type/MIME data, not
-  reflexively on every SBOM request, since it costs real time per file
-  (~5ms/file with `magika`) across potentially thousands of files.
-- `--content-type-method {auto,magika,extension}` -- which detector
-  `--content-type` uses; defaults to `auto` (try `magika`, fall back to
-  the extension guess). Only needed to force a specific detector.
-- `--build-timeout DURATION` -- with `--allow-build`, cap how long the
-  build may run (default 20m, max 7 days; no effect without
-  `--allow-build`). See "Choosing `--build-timeout`" below.
+`--enrich` applies only to a project directory, local model file or Git URL;
+for any other target (a PyPI URL included) skip it and go to the `sbom-enrich`
+hand-off. Fragments merge only into a project-directory SBOM, so for any
+other target the hand-off ends with an unmerged fragment (`sbom-enrich`,
+"Where a fragment can be merged").
 
-## Combine with enrichment
+## Validate the result
 
-Some requests ask for generation *and* enrichment in one breath -- "generate
-SBOM and enrich it", "give me a complete SBOM", "create an SBOM and fill in
-information as much as possible", "help me get a full SBOM". The request's
-own language signals which of two depths to answer with:
-
-- **Light ask** ("...and enrich it", "with enrichment") -- add `--enrich`:
-
-  ```bash
-  loom generate <target> --enrich -o sbom.spdx3.json
-  ```
-
-  Runs Pitloom's own deterministic, local, frontmatter-only pass
-  (`enrich/readme.py`) in the same command -- no prose, no network, no
-  separate skill invocation.
-
-- **Strong ask** ("complete", "as much detail/information as possible",
-  "full SBOM") -- generate with `--enrich` too (it's free), then invoke
-  the `sbom-enrich` skill on the result for the agentic pass: reading
-  README/model-card *prose* and inferring license/dataset relationships
-  neither frontmatter nor static extraction can see. Costs more (agent
-  reasoning, possibly Hugging Face/PyPI network lookups) -- reasonable
-  for an explicit "as much as possible", not a bare "generate an SBOM".
-
-Plain "generate an SBOM" with no enrichment language skips both -- just
-run the base generate command.
-
-## Combine with a named standard (NTIA/CISA/G7)
-
-The same one-breath pattern, naming a standard instead of asking for
-enrichment in general -- "give me SBOM with CISA 2026 minimum elements",
-"generate an SBOM that meets NTIA requirements", "create an AIBOM
-compliant with G7 SBOM for AI": generate the base SBOM first (with
-`--enrich` too, since it's free and the gap analysis benefits from it),
-then invoke `sbom-enrich`'s "Complete a standard's minimum elements"
-section on the result -- don't stop at the base `loom generate` call.
-
-```bash
-loom generate <target> --enrich -o sbom.spdx3.json
-```
-
-## Verify the result
-
-A quick `@graph`-presence sanity check is enough for most runs (see
-`references/examples.md`), but for a schema/shape-level conformance
-check, use the `sbom-validate` skill (see "See also" below for its URL)
-on the output.
+Run `sbom-validate` on the output (schema/SHACL: a missing required
+property, a wrong relationship type). The `@graph` check in
+`references/examples.md` is a fallback only when `pitloom[validate]` cannot be
+installed.
 
 ## Check stderr for INFO:/WARNING:/ERROR: lines
 
-Pitloom logs to stderr with a grep-able `INFO:`/`WARNING:`/`ERROR:`
-prefix -- exactly one of the three, always at the start of the line
-(see AGENTS.md's "CLI output" section,
-<https://github.com/bact/pitloom/blob/main/AGENTS.md#cli-output>, for the
-full convention). `WARNING:` examples: "a config value was too small to
-be useful and got normalised instead", "a requested detector isn't
-installed". `INFO:` covers normal status worth a human seeing, most
-importantly **generation being skipped or scoped down** (e.g. a
-Hatchling build hook run that produced no SBOM because it's disabled or
-the target isn't `wheel`). Neither always fails the command or shows up
-in the output JSON, so after running `loom`, scan the captured stderr
-for all three prefixes and mention any hit to the user -- don't let a
-real warning or a skipped-generation `INFO:` pass by unmentioned just
-because the command exited 0 and (maybe) produced a file.
+Pitloom's own lines start `INFO:`, `WARNING:` or `ERROR:` (argparse usage
+text and a traceback are untagged). Scan stderr for all three after every
+`loom` call and mention any hit, even on exit 0 with a file written; read
+`references/messages.md` for what each level means. An `[option-no-effect]`
+`WARNING:` about a flag *you* added means it did not apply to that target:
+drop it next time.
 
-A `--allow-build` run adds three more prefixes -- exact wording and what
-to tell the user for each is in `references/build-timeout.md` (URL in
-"See also" below):
-
-- `WARNING: Build: ... timed out after <N>s (--build-timeout) -- ...`
-  -- hit the timeout; SBOM still written, from the static fallback.
-- `WARNING: Build: received <SIGNAL> during/after the build -- ...` --
-  build interrupted (SIGTERM/SIGHUP); Ctrl-C shows a traceback instead.
-- `INFO: Build: killed processes ...` / `WARNING: Build: could not
-  confirm the processes ... terminated` -- leftover-process cleanup.
+For `Build: ...` lines from an `--allow-build` run, read
+`references/build-timeout.md`; for `ID registry:` lines,
+`references/id-registry-log-lines.md` (routine unless `ERROR:`). When a line
+ends in a `[code]` (`[lfs-pointer]`, `[over-cap]`), read
+`references/messages.md` for what it means and what to tell the user; relay its advice, never run the fix.
+`[reference-not-found]` (exit 1): a registered enrichment is out of date and the
+file at `-o` is still the old one. Asked to regenerate, follow `sbom-enrich`,
+"Troubleshooting: dangling references". A
+`[file-unreadable]` or `[dir-unlistable]` line means content Pitloom could not
+read is left out: never change permissions, ownership or files yourself.
+A `[credentials-unsafe/written]` `WARNING:` (the SBOM holds a credential, exit
+0) or `[credentials-unsafe/refused]` `ERROR:` (no SBOM, exit 1): read
+`references/url-credentials.md` first; offer the fingerprint only once the
+user confirms the value is no secret.
 
 ## Known limitations -- say so, don't paper over it
 
-Pitloom's dependency/supplier/license extraction is Python-packaging-native:
-it reads `pyproject.toml`/`setup.cfg`/`setup.py`, installed
-`importlib.metadata`, and the PyPI JSON API. Outside that world, coverage
-drops, and the honest move is to tell the user plainly rather than hand
-back a JSON file that looks complete but isn't:
+Pitloom's extraction is Python-packaging-native; outside it, coverage drops.
+Tell the user plainly rather than hand back a JSON file that looks complete
+but isn't. For the wording and bounds of any case, read
+`references/known-limitations.md` (for a model,
+`references/known-limitations-ai-models.md`).
 
-- **No Python packaging markers at all** (only `package.json`,
-  `Cargo.toml`, `go.mod`, `pom.xml`/`build.gradle`, `Gemfile`,
-  `composer.json`, or a `.csproj`/`.sln` -- no
-  `pyproject.toml`/`setup.cfg`/`setup.py` anywhere) -- `loom project`/
-  `loom generate` already refuses outright ("No project configuration
-  found ... Expected pyproject.toml, setup.cfg, or setup.py"). Don't
-  work around this (e.g. hand-authoring a fragment to fake coverage) --
-  tell the user this ecosystem isn't supported yet.
-- **Mixed-ecosystem repos** (`pyproject.toml` alongside
-  `package.json`/`Cargo.toml`/etc.) -- generation *succeeds* here,
-  silently: the SBOM only inventories the Python side
-  (`[project.dependencies]` and what's importable); every non-Python
-  dependency is invisible, no error, no NOASSERTION placeholder. If you
-  see non-Python ecosystem files, say explicitly that the SBOM covers
-  only the Python packaging surface, not the whole repo.
-- **Non-PyPI dependencies** (`git+https://...`, a local path
-  requirement, or a private-index-only package) get a package entry,
-  but supplier/license/hash enrichment has nothing to look up, so those
-  fields land on `NOASSERTION` -- correct and honest for "genuinely
-  unknown", worth naming when a dependency's entry looks sparse.
-- **AI model formats**: broad but not universal (GGUF, ONNX, PyTorch,
-  PyTorch PT2/ExecuTorch, Safetensors, Keras, HDF5, NumPy, fastText,
-  plus Hugging Face Hub). Any other serialisation isn't recognised at
-  all -- same "say so" rule, don't silently skip it.
-- **Unsupported build backend** for `loom project`/`loom generate` --
-  check `pyproject.toml`'s `[build-system] build-backend` *before*
-  generating, not after. Hatchling, setuptools, Poetry, PDM-backend, and
-  Flit-core get accurate file-level discovery (files, hashes, Merkle
-  root) by default; any other backend (`uv_build`, or one still without
-  its own toolchain, e.g. `maturin`/`scikit-build-core`/`meson-python`)
-  falls back to a Hatchling-based heuristic and logs a `WARNING:` that
-  the file list can be silently incomplete or mis-pathed. Project-level
-  metadata (name, version, dependencies, license, authors) is read
-  independently and unaffected either way. Say this upfront, don't wait
-  for the user to ask why the SBOM looks off -- full detail in
-  [docs/cli.md's Generate an SBOM
-  section](https://bact.github.io/pitloom/cli/#generate-an-sbom).
-  `--allow-build` (`loom project`/`loom generate`/`loom embed-wheel`
-  only) closes this gap by invoking the project's own PEP 517 build
-  backend for the real file list -- but it executes third-party
-  build-time code, so **never pass `--allow-build` (or
-  `BuildOptions(allow=True)` via the library API) on the user's behalf
-  unless they have explicitly asked for it in this conversation.**
-  Mention it as an available option; don't decide to use it yourself.
+- **No Python packaging markers** (no `pyproject.toml`/`setup.cfg`/
+  `setup.py`; only `package.json`, `Cargo.toml`, `go.mod`, etc.):
+  `loom project`/`loom generate` refuse with an `ERROR:`. Don't work
+  around it (no hand-authored fragment to fake coverage); say the
+  ecosystem isn't supported yet.
+- **Mixed-ecosystem repos** (`pyproject.toml` beside `package.json`/
+  `Cargo.toml`/etc.): generation succeeds *silently*, Python side only. Say so.
+- **Non-PyPI dependencies** (`git+https://...`, local path, private index)
+  get `NOASSERTION` copyright, no supplier/hash/licence unless installed;
+  name them.
+- **AI model formats** are broad, not universal: say so if one is not
+  scanned.
+- **AI model stubs:** an `ai_AIPackage` whose file's `Source outcome` is
+  `refused` or `failed` (bar a kit run's) was not read; an `ai_*` is a config
+  file's. Its line
+  ends in the cause's code (`[reader-unsafe]`, `[library-missing]`,
+  `[library-unusable]`, `[model-unreadable]`, `[over-cap/...]`);
+  read `references/messages.md` and relay its advice.
+  Never install an extra, raise a ceiling or add `--trust-model-files` on your
+  own. A failed read leaves a stub with a `WARNING:` (exit 0); a file whose
+  header is neither its suffix's nor another format's is no model
+  (`[model-wrong-format]`, no `ai_AIPackage`), and `loom model FILE`/`loom enrich` refuse it (`ERROR:`,
+  exit 1).
+- **Model producer, parameter count** exist for some formats only (no failure
+  when absent); **a name ending `...~<hex>`, missing labels or `\u202e` in
+  text** are Pitloom's caps and escapes (one `WARNING: FORMAT=<fmt>
+  FILE=<path>:` each; the original is in the model file).
+- **Unsupported build backend:** check `[build-system] build-backend`
+  *before* generating. Hatchling, setuptools, Poetry, PDM-backend and
+  Flit-core get accurate file discovery; any other (`uv_build`, `maturin`,
+  `scikit-build-core`, `meson-python`) gets a heuristic and a `WARNING:` that
+  the file list can be incomplete: say so upfront. `--allow-build` closes the
+  gap but is subject to the hard rule.
 
 ### Choosing `--build-timeout`
 
-Only after the user has already explicitly asked for `--allow-build`
-this conversation -- the hard rule above still stands: never add
-`--allow-build` yourself just to be able to use this flag.
+Only after the user has already explicitly asked for `--allow-build` this
+conversation -- never add `--allow-build` yourself just to use this flag.
 
 `--build-timeout DURATION`: bare number = seconds, or `h`/`m`/`s` units
-(`15m`, `1h30m`); default 20m, max 7 days. **In an agent session, always
-pass an explicit value** -- Pitloom's default often outlives a harness's
-own call limit, and a harness that `SIGKILL`s `loom` orphans the build
-process tree.
+(`15m`, `1h30m`); default 20m, max 7 days; no effect without `--allow-build`.
+**In an agent session, always pass an explicit value**: Pitloom's default
+often outlives a harness's own call limit, and a harness that `SIGKILL`s
+`loom` orphans the build process tree.
 
-Full method (estimating build time from read-only signals, sizing
-against harness limits, the interactive/non-interactive question flow,
-and what to do on timeout) is in `references/build-timeout.md` (URL in
-"See also" below); read it before running `--allow-build`.
+Before running `--allow-build`, read `references/build-timeout.md`
+(estimating the build time, sizing against harness limits, the interactive
+and non-interactive question flow, what to do on timeout).
 
 ## See also
 
-- `references/examples.md` -- copy-paste recipes for every target type.
-  <https://github.com/bact/pitloom/blob/main/skills/sbom-generate/references/examples.md>
-- `references/build-timeout.md` -- estimating/choosing a
-  `--build-timeout` value; see "Choosing `--build-timeout`" above.
-  <https://github.com/bact/pitloom/blob/main/skills/sbom-generate/references/build-timeout.md>
-- The sibling `sbom-enrich` skill -- see "Combine with enrichment" above
-  for its agentic enrichment pass, "Combine with a named standard" above
-  for its NTIA/CISA/G7 "Complete a standard's minimum elements" section.
-  <https://github.com/bact/pitloom/blob/main/skills/sbom-enrich/SKILL.md>
-- The sibling `sbom-validate` skill -- schema/shape-level conformance
-  check for any SBOM this skill produces.
-  <https://github.com/bact/pitloom/blob/main/skills/sbom-validate/SKILL.md>
-- `docs/resources.md` -- SPDX 3 spec, ontology, JSON-LD, and JSON Schema
-  links (including the per-minor-version URL pattern) for the exact
-  schema/spec a generated SBOM should conform to.
+- Siblings `sbom-enrich` and `sbom-validate`:
+  <https://github.com/bact/pitloom/tree/main/skills>
+- SPDX 3 spec, ontology and JSON Schema:
   <https://bact.github.io/pitloom/resources/>

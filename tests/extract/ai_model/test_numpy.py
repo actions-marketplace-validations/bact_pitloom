@@ -20,6 +20,7 @@ import pytest
 
 from pitloom.core.ai_metadata import AiModelFormat
 from pitloom.extract.ai_model.numpy import read_numpy
+from tests.extract.ai_model.entry_text import stated
 
 # ---------------------------------------------------------------------------
 # NumPy extractor (mocked)
@@ -67,9 +68,9 @@ def test_read_numpy_npy_shape_and_dtype(tmp_path: Path) -> None:
     mock_np.load.return_value = mock_arr
     with patch.dict("sys.modules", {"numpy": mock_np}):
         meta = read_numpy(model_file)
-    assert len(meta.inputs) == 1
-    assert meta.inputs[0]["shape"] == [3, 4, 5]
-    assert meta.inputs[0]["dtype"] == "float64"
+    assert meta.properties["array_shape"] == "3x4x5"
+    assert meta.properties["array_dtype"] == "float64"
+    assert (meta.inputs, meta.outputs) == ([], [])  # an array is not an input
 
 
 def test_read_numpy_npy_no_name_description_version(tmp_path: Path) -> None:
@@ -87,7 +88,9 @@ def test_read_numpy_npy_no_name_description_version(tmp_path: Path) -> None:
     assert meta.version is None
 
 
-def test_read_numpy_npy_type_of_model(tmp_path: Path) -> None:
+def test_read_numpy_npy_has_no_type_of_model(tmp_path: Path) -> None:
+    """An array file states no type of model: none is written, and no
+    entry (the constant ``numpy array`` was no observed value)."""
     model_file = tmp_path / "array.npy"
     model_file.write_bytes(_make_npy_bytes())
     mock_arr = MagicMock()
@@ -97,7 +100,8 @@ def test_read_numpy_npy_type_of_model(tmp_path: Path) -> None:
     mock_np.load.return_value = mock_arr
     with patch.dict("sys.modules", {"numpy": mock_np}):
         meta = read_numpy(model_file)
-    assert meta.type_of_model == "numpy array"
+    assert meta.type_of_model is None
+    assert "type_of_model" not in meta.provenance
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +177,10 @@ def test_read_numpy_npy_version_in_provenance(tmp_path: Path) -> None:
     mock_np.load.return_value = mock_arr
     with patch.dict("sys.modules", {"numpy": mock_np}):
         meta = read_numpy(model_file)
-    assert "format_version" in meta.provenance
+    assert meta.format_info.format_version == "1.0"
+    assert meta.provenance["format_version"] == stated(
+        "array.npy", "header/version[bytes 6-7]"
+    )
 
 
 def test_read_numpy_npy_invalid_magic(tmp_path: Path) -> None:
@@ -196,6 +203,7 @@ def test_read_numpy_npz_multiple_arrays(tmp_path: Path) -> None:
 
     mock_file_a = MagicMock()
     mock_file_b = MagicMock()
+    mock_file_a.read.side_effect = mock_file_b.read.side_effect = lambda n: b"\0" * n
 
     def mock_zip_open(name: str) -> MagicMock:
         cm = MagicMock()
@@ -211,19 +219,17 @@ def test_read_numpy_npz_multiple_arrays(tmp_path: Path) -> None:
 
     mock_format = MagicMock()
     mock_format.read_magic.return_value = (1, 0)
-    mock_format._read_array_header.side_effect = lambda f, v: (
-        ((10, 5), False, "float32") if f == mock_file_a else ((5,), False, "float32")
-    )
+    headers = iter([((10, 5), False, "float32"), ((5,), False, "float32")])
+    # pylint: disable-next=protected-access
+    mock_format._read_array_header.side_effect = lambda f, v: next(headers)
     mock_np.lib.format = mock_format
 
     with patch.dict("sys.modules", {"numpy": mock_np, "numpy.lib.format": mock_format}):
         meta = read_numpy(model_file)
 
     assert meta.format_info.model_format == AiModelFormat.NUMPY
-    assert len(meta.inputs) == 2
-    names = [inp["name"] for inp in meta.inputs]
-    assert "weights" in names
-    assert "biases" in names
+    assert meta.properties["array_count"] == "2"
+    assert (meta.inputs, meta.outputs) == ([], [])  # arrays are not inputs
 
 
 def test_read_numpy_npz_no_format_version(tmp_path: Path) -> None:
@@ -255,7 +261,7 @@ def test_read_numpy_invalid_file(
             with pytest.raises(ValueError, match="Failed to read NumPy"):
                 read_numpy(model_file)
 
-    # Read failure is now logged at debug level before being re-raised.
+    # Read failure is logged at debug level before being re-raised.
     assert any("bad.npy" in r.message for r in caplog.records)
 
 
@@ -310,11 +316,11 @@ def test_numpy_v1_encoding(fixture_v1: Any) -> None:
 
 
 def test_numpy_v1_shape(fixture_v1: Any) -> None:
-    assert fixture_v1.inputs[0]["shape"] == [2, 2]
+    assert fixture_v1.properties["array_shape"] == "2x2"
 
 
 def test_numpy_v1_dtype(fixture_v1: Any) -> None:
-    assert fixture_v1.inputs[0]["dtype"] == "float32"
+    assert fixture_v1.properties["array_dtype"] == "float32"
 
 
 # --- example-model-v2.npy ---
@@ -333,11 +339,11 @@ def test_numpy_v2_encoding(fixture_v2: Any) -> None:
 
 
 def test_numpy_v2_shape(fixture_v2: Any) -> None:
-    assert fixture_v2.inputs[0]["shape"] == [2, 2]
+    assert fixture_v2.properties["array_shape"] == "2x2"
 
 
 def test_numpy_v2_dtype(fixture_v2: Any) -> None:
-    assert fixture_v2.inputs[0]["dtype"] == "float32"
+    assert fixture_v2.properties["array_dtype"] == "float32"
 
 
 # --- example-model-v3.npy (structured dtype with Unicode field name) ---
@@ -356,11 +362,11 @@ def test_numpy_v3_encoding(fixture_v3: Any) -> None:
 
 
 def test_numpy_v3_shape(fixture_v3: Any) -> None:
-    assert fixture_v3.inputs[0]["shape"] == [2]
+    assert fixture_v3.properties["array_shape"] == "2"
 
 
 def test_numpy_v3_dtype_contains_unicode_field(fixture_v3: Any) -> None:
-    assert "π_weights" in fixture_v3.inputs[0]["dtype"]
+    assert "π_weights" in fixture_v3.properties["array_dtype"]
 
 
 # --- example-model-bundle.npz ---
@@ -371,19 +377,8 @@ def test_numpy_bundle_format(fixture_bundle: Any) -> None:
 
 
 def test_numpy_bundle_array_count(fixture_bundle: Any) -> None:
-    assert len(fixture_bundle.inputs) == 1
-
-
-def test_numpy_bundle_weights_name(fixture_bundle: Any) -> None:
-    assert fixture_bundle.inputs[0]["name"] == "weights"
-
-
-def test_numpy_bundle_weights_shape(fixture_bundle: Any) -> None:
-    assert fixture_bundle.inputs[0]["shape"] == [2, 2]
-
-
-def test_numpy_bundle_weights_dtype(fixture_bundle: Any) -> None:
-    assert fixture_bundle.inputs[0]["dtype"] == "float32"
+    assert fixture_bundle.properties["array_count"] == "1"
+    assert fixture_bundle.inputs == []
 
 
 def test_numpy_bundle_no_format_version(fixture_bundle: Any) -> None:
@@ -398,4 +393,4 @@ def test_numpy_sniff_magic_non_standard_extension(tmp_path: Path) -> None:
     meta = read_numpy(bin_file)
     assert meta.format_info.model_format == AiModelFormat.NUMPY
     assert meta.format_info.format_version == "1.0"
-    assert "type_of_model" in meta.provenance
+    assert "property.header_encoding" in meta.provenance

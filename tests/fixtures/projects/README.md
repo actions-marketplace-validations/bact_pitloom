@@ -37,7 +37,7 @@ dropped via `exclude`.
 ## Setuptools
 
 `sampleproject-setuptools/` is a minimal Python package that exercises
-Pitloom's setuptools metadata extraction (`pitloom.extract.setuptools`)
+Pitloom's setuptools metadata extraction (`pitloom.extract.project.setuptools`)
 and wheel file discovery (`pitloom.core._models_wheel_setuptools`). It
 uses the common transitional layout: `pyproject.toml` for the
 `[build-system]` table only, with all project metadata in `setup.cfg`
@@ -49,7 +49,7 @@ directory leaks into distribution paths.
 discovery module's manifest-analysis path: `package_data` (explicit
 glob) and `include_package_data` + `MANIFEST.in` together, plus the
 no-disk-mutation guarantee (discovery must never leave an `.egg-info`
-artifact behind). Same transitional `pyproject.toml`/`setup.cfg` split
+artefact behind). Same transitional `pyproject.toml`/`setup.cfg` split
 as `sampleproject-setuptools/`.
 
 `sampleproject-setuptools-zeroconfig/` is a bare PEP 621 project --
@@ -73,6 +73,32 @@ so vendored here as a small synthetic fixture instead of a real sdist,
 see `tests/fixtures/real-world-projects/README.md`), confirming it
 parses identically to the more common inline-table form (`license =
 {text = "..."}`).
+
+`setuptools-conflict/` and `setuptools-installed-conflict/` hold metadata
+that disagrees on purpose, for the conflict records
+(`pitloom.extract.project._setuptools_conflicts`,
+`pitloom.core.field_conflict`); neither has a package directory, and
+their `setup.py` is read, never run:
+
+- `setuptools-conflict/` -- `setup.py` and `setup.cfg` state another
+  `name`, `version` and `license` each; `setup.py`'s is kept, one
+  conflict per field.
+- `setuptools-installed-conflict/` -- `setup.py`, `setup.cfg` and an
+  in-tree `.egg-info` each state another `version` and `license`: three
+  candidates for one field, from two comparisons.
+
+## Dependency versions against a lock
+
+`dependency-pin-conflict/` has a hand-written `pylock.toml` (never
+resolved) that disagrees with the declared dependencies on purpose, for
+the dependency-version conflict records
+(`pitloom.assemble.spdx3._dep_version_record`) and the record of a
+package pinned at several versions (`pitloom.core.locked_conflict`): the
+pin `six==1.15.0` against the lock's `1.16.0` (the pin is kept), the
+ranges `idna>=4` and `idna[all]>=5` against `3.6` (the lock is kept: one
+record of three candidates), `certifi>=2020` met by `2024.2.2` (no
+conflict), and `cfgv` at `3.4.0` and `3.5.0` (left out, with a
+`lock-entry-conflict` line and a record on the main package). Its package directory is never built.
 
 ## Flit
 
@@ -100,7 +126,7 @@ fixtures.
 Small, hand-crafted (not real-`pip`-installed) fixtures exercising
 `pitloom.extract.project.installed` -- an in-tree `.egg-info`/`.dist-info`
 byproduct next to `pyproject.toml`, reconciled into the static metadata
-(see `working-docs/design/installed-dist-info-source.md`). Each pairs a
+(see `working-docs/implementation/installed-dist-info-source.md`). Each pairs a
 minimal `pyproject.toml` with one or more marker files
 (`<name>.egg-info/PKG-INFO`, `<name>-<ver>.dist-info/METADATA`):
 

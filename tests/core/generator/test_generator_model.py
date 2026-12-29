@@ -14,21 +14,25 @@ tests/core/generator/test_generator_model_fragments.py for enrich_model() fragme
 tests, id-consistency, and base-model lineage.
 """
 
-# ruff: noqa: F403, F405
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 
-from pitloom.assemble.spdx3.document import build, build_deployed
+import pytest
+
 from pitloom.core.ai_metadata import AiModelFormat, AiModelFormatInfo, AiModelMetadata
 from pitloom.core.creation import CreationMetadata
 from pitloom.core.document import DocumentModel
-from pitloom.core.project import ProjectFile, ProjectMetadata
-from pitloom.ids import IdRegistry
+from pitloom.core.model_usage import ModelUsage, UsageAccess
+from pitloom.core.project import FilesOrigin, ProjectFile, ProjectMetadata
+from pitloom.id_registry import IdRegistry
+from tests._assembling import build, build_deployed
 
 
 def test_assembler_ai_model_with_inputs_outputs() -> None:
-    """Test that AI model metadata with inputs/outputs is serialized into SPDX 3."""
+    """Test that AI model metadata with inputs/outputs is serialised into SPDX 3."""
     project = ProjectMetadata(name="ai-project", version="0.1.0")
     ai_model = AiModelMetadata(
         format_info=AiModelFormatInfo(model_format=AiModelFormat.PYTORCH_PT2),
@@ -38,7 +42,7 @@ def test_assembler_ai_model_with_inputs_outputs() -> None:
         inputs=[{"name": "x"}],
         outputs=[{"name": "linear"}],
         hyperparameters={"trainable": True},
-        provenance={"inputs": "Source: model.pt2 | Field: models/model.json"},
+        provenance={"input": "Source: model.pt2 | Field: models/model.json"},
     )
     doc = DocumentModel(
         project=project, creation_metadata=CreationMetadata(), ai_models=[ai_model]
@@ -55,12 +59,12 @@ def test_assembler_ai_model_with_inputs_outputs() -> None:
     assert pkg["software_packageVersion"] == "1.0.0"
     assert pkg["ai_typeOfModel"] == ["linear regression"]
 
-    info = json.loads(pkg["ai_informationAboutApplication"])
-    assert info["inputs"] == [{"name": "x"}]
-    assert info["outputs"] == [{"name": "linear"}]
+    assert pkg["ai_informationAboutApplication"] == (  # RFC 8785
+        '{"input":[{"name":"x"}],"output":[{"name":"linear"}]}'
+    )
 
     hp = pkg["ai_hyperparameter"]
-    assert any(e["key"] == "trainable" and e["value"] == "True" for e in hp)
+    assert any(e["key"] == "trainable" and e["value"] == "true" for e in hp)
 
     # profileConformance must include "ai"
     spdx_docs = [e for e in graph if e.get("type") == "SpdxDocument"]
@@ -72,9 +76,9 @@ def test_assembler_ai_model_with_inputs_outputs() -> None:
     assert len(contains_rels) == 1
     assert any(pkg["spdxId"] in r["to"] for r in contains_rels)
 
-    # no license relationship *from the AI package* when ai_model.license is
+    # no licence relationship *from the AI package* when ai_model.license is
     # not set (the main project package gets its own NOASSERTION fallback
-    # when it has no declared license either -- see build()'s license block
+    # when it has no declared licence either -- see build()'s license block
     # -- which is a separate, expected relationship, not this one).
     ai_pkg_license_rels = [
         r
@@ -85,11 +89,20 @@ def test_assembler_ai_model_with_inputs_outputs() -> None:
     assert not ai_pkg_license_rels
 
 
-def test_assembler_usage_file_hasdatafile_is_lifecycle_scoped_runtime() -> None:
-    """The ``hasDataFile`` relationship from a usage file (e.g. predict.py,
-    which loads the model at inference time) to the model file must be a
-    ``LifecycleScopedRelationship`` with ``scope: runtime`` -- contrast with
-    ``pitloom.loom``'s ``generates`` edges, which are scoped ``build``."""
+@pytest.mark.parametrize(
+    "access",
+    list(UsageAccess),
+    ids=[access.name.lower() for access in UsageAccess],
+)
+def test_assembler_usage_file_hasdatafile_is_lifecycle_scoped_runtime(
+    access: UsageAccess,
+) -> None:
+    """The ``hasDataFile`` relationship from a usage file (e.g. predict.py)
+    to the model file is a ``LifecycleScopedRelationship`` with ``scope:
+    runtime`` whatever the access: opening a file carries no intention, so a
+    write is not scoped ``build`` (contrast with ``pitloom.loom``'s
+    ``generates`` edges, which declare theirs). Its ``comment`` is the
+    access, in a fixed vocabulary."""
     project = ProjectMetadata(
         name="ai-project",
         version="0.1.0",
@@ -113,7 +126,7 @@ def test_assembler_usage_file_hasdatafile_is_lifecycle_scoped_runtime() -> None:
             model_format=AiModelFormat.PYTORCH_PT2,
         ),
         name="usage-model",
-        usage_files=["pkg/predict.py"],
+        usage_files=[ModelUsage("pkg/predict.py", access)],
     )
     doc = DocumentModel(
         project=project, creation_metadata=CreationMetadata(), ai_models=[ai_model]
@@ -131,6 +144,7 @@ def test_assembler_usage_file_hasdatafile_is_lifecycle_scoped_runtime() -> None:
     ]
     assert len(has_data_file) == 1
     assert has_data_file[0]["scope"] == "runtime"
+    assert has_data_file[0]["comment"] == access.value
 
     # Plain "Relationship"-typed elements must not include a hasDataFile
     # edge -- it was reclassified, not duplicated.
@@ -140,29 +154,38 @@ def test_assembler_usage_file_hasdatafile_is_lifecycle_scoped_runtime() -> None:
     )
 
 
-def test_assembler_ai_model_reuses_registry_entity_by_physical_path() -> None:
-    """A scan-discovered AI model must reuse a registry entity's spdxId when
-    its physical path (project-root-relative, e.g. "src/pkg/model.bin") is
-    registered -- the same string a pitloom.loom fragment's
-    run.set_model(model_file_path, ...) call would have used, so the two
-    become the same element once merged instead of yielding a second,
-    duplicate ai_AIPackage."""
-    project = ProjectMetadata(name="ai-project", version="0.1.0")
+def test_assembler_ai_model_reuses_registry_entity_by_file_key(
+    tmp_path: Path,
+) -> None:
+    """A scan-discovered AI model reuses the registry id held under its
+    own file's key (its path from the registry's root, e.g.
+    "src/sentimentdemo/model.bin", as a loom ``set_model(path=...)`` keys
+    it), so the two become one element once merged."""
+    sha = hashlib.sha256(b"model").hexdigest()
+    model_file = ProjectFile(
+        "src/sentimentdemo/model.bin", "sentimentdemo/model.bin", digest_sha256=sha
+    )
+    project = ProjectMetadata(name="ai-project", version="0.1.0", files=[model_file])
     ai_model = AiModelMetadata(
         format_info=AiModelFormatInfo(
             file_name="model.bin",
+            file_path_relative="sentimentdemo/model.bin",
             physical_path="src/sentimentdemo/model.bin",
             model_format=AiModelFormat.FASTTEXT,
         ),
     )
     doc = DocumentModel(
-        project=project, creation_metadata=CreationMetadata(), ai_models=[ai_model]
+        project=project,
+        creation_metadata=CreationMetadata(),
+        ai_models=[ai_model],
+        files_origin=FilesOrigin(project_dir=tmp_path),
     )
 
-    registry = IdRegistry.new("ai-project")
-    registered_id = registry.register_entity(
-        "src/sentimentdemo/model.bin", "ai_AIPackage"
+    registry = IdRegistry.new("ai-project", project_root=tmp_path)
+    registered_id = registry.register(
+        "ai_AIPackage", "src/sentimentdemo/model.bin", sha256=sha
     )
+    registry.register("ai_AIPackage", "model", sha256=sha)  # a stem: never used
 
     exporter = build(doc, registry=registry)
     data = json.loads(exporter.to_json(pretty=True))
@@ -174,9 +197,9 @@ def test_assembler_ai_model_reuses_registry_entity_by_physical_path() -> None:
 
 
 def test_assembler_ai_model_reuses_registry_entity_by_file_stem() -> None:
-    """Falls back to the model file's stem (mirroring the lookup
-    generate_model_sbom performs for loom model/--registry) when no
-    physical_path or name match is registered."""
+    """A model whose file is not among the document's files, in a document
+    with no project directory, is keyed by its name: the file's stem when
+    it names none."""
     project = ProjectMetadata(name="ai-project", version="0.1.0")
     ai_model = AiModelMetadata(
         format_info=AiModelFormatInfo(
@@ -189,7 +212,7 @@ def test_assembler_ai_model_reuses_registry_entity_by_file_stem() -> None:
     )
 
     registry = IdRegistry.new("ai-project")
-    registered_id = registry.register_entity("model", "ai_AIPackage")
+    registered_id = registry.register("ai_AIPackage", "model")
 
     exporter = build(doc, registry=registry)
     graph = json.loads(exporter.to_json())["@graph"]
@@ -215,7 +238,7 @@ def test_assembler_ai_model_no_registry_match_mints_fresh_id() -> None:
     )
 
     registry = IdRegistry.new("ai-project")
-    unrelated_id = registry.register_entity("some-other-model", "ai_AIPackage")
+    unrelated_id = registry.register("ai_AIPackage", "some-other-model")
 
     exporter = build(doc, registry=registry)
     graph = json.loads(exporter.to_json())["@graph"]
@@ -243,7 +266,7 @@ def test_build_deployed_reuses_registry_entity_by_name() -> None:
     ]
 
     registry = IdRegistry.new("deployed-environment")
-    registered_id = registry.register_entity("requests", "software_Package")
+    registered_id = registry.register("software_Package", "requests@2.31.0")
 
     exporter = build_deployed(doc, env_tree, registry=registry)
     graph = json.loads(exporter.to_json())["@graph"]
@@ -251,6 +274,35 @@ def test_build_deployed_reuses_registry_entity_by_name() -> None:
     packages = [e for e in graph if e.get("type") == "software_Package"]
     requests_pkg = next(p for p in packages if p["name"] == "requests")
     assert requests_pkg["spdxId"] == registered_id
+
+
+def test_build_deployed_reuses_registry_entity_by_canonicalized_name() -> None:
+    """An entry registered under a package's declared name (``"PyYAML"``,
+    as ``--entity`` writes it) is found by the deployed lookup, which
+    shows and looks the package up by its PEP 503 name (``"pyyaml"``):
+    the registry canonicalizes both sides
+    (:func:`pitloom.id_registry._types._element_key`)."""
+    project = ProjectMetadata(name="deployed-environment", version="0.0.0")
+    doc = DocumentModel(project=project, creation_metadata=CreationMetadata())
+    env_tree = [
+        {
+            "package": {
+                "key": "pyyaml",
+                "package_name": "PyYAML",
+                "installed_version": "6.0",
+            }
+        }
+    ]
+
+    registry = IdRegistry.new("deployed-environment")
+    registered_id = registry.register("software_Package", "PyYAML@6.0")
+
+    exporter = build_deployed(doc, env_tree, registry=registry)
+    graph = json.loads(exporter.to_json())["@graph"]
+
+    packages = [e for e in graph if e.get("type") == "software_Package"]
+    pyyaml_pkg = next(p for p in packages if p["name"] == "pyyaml")
+    assert pyyaml_pkg["spdxId"] == registered_id
 
 
 def test_build_deployed_no_registry_match_mints_fresh_id() -> None:
@@ -269,7 +321,7 @@ def test_build_deployed_no_registry_match_mints_fresh_id() -> None:
     ]
 
     registry = IdRegistry.new("deployed-environment")
-    unrelated_id = registry.register_entity("some-other-package", "software_Package")
+    unrelated_id = registry.register("software_Package", "some-other-package")
 
     exporter = build_deployed(doc, env_tree, registry=registry)
     graph = json.loads(exporter.to_json())["@graph"]

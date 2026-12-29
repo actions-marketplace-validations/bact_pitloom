@@ -9,8 +9,10 @@ cache a multi-wheel batch shares.
 
 Split out of :mod:`pitloom.embed` to keep it under the file-size limit.
 
-See also: :mod:`pitloom.embed` (the public embed API, which calls
-:func:`_build_sbom_from_project_and_wheel` and re-exports
+See also: :mod:`pitloom._embed_overlay` (what the SBOM takes from the
+project directory onto the wheel's metadata), :mod:`pitloom._embed_generate`
+(which calls :func:`build_sbom_from_project_and_wheel`),
+:mod:`pitloom.embed` (the public embed API, which re-exports
 :class:`EmbedFileCache`) and :mod:`pitloom.core.build_signals` (the
 termination guard keeping a build-and-read result from leaking).
 """
@@ -18,7 +20,7 @@ termination guard keeping a build-and-read result from leaking).
 from __future__ import annotations
 
 import contextlib
-import dataclasses
+import functools
 import threading
 from collections.abc import Callable, Hashable
 from pathlib import Path
@@ -27,6 +29,10 @@ from typing import TypeVar, cast
 
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
+from pitloom._embed_overlay import add_project_licences as _add_project_licences
+from pitloom._embed_overlay import adopt_project_authors as _adopt_project_authors
+from pitloom._embed_overlay import mark_other_bytes
+from pitloom._embed_overlay import merge_file_extras as _merge_file_extras
 from pitloom.assemble.spdx3.document import build as assemble_spdx3
 from pitloom.assemble.spdx3.fragments import merge_fragments
 from pitloom.core.build_options import BuildOptions
@@ -34,71 +40,33 @@ from pitloom.core.build_signals import TerminationGuard
 from pitloom.core.config import PitloomConfig
 from pitloom.core.creation import CreationMetadata
 from pitloom.core.document import DocumentModel
-from pitloom.core.models import _build_merkle_tree, get_wheel_files
+from pitloom.core.enrich_config import EnrichConfig
+from pitloom.core.inert_options import EMBED_PROJECT
+from pitloom.core.internal_error import InternalError
+from pitloom.core.models import get_wheel_files, merkle_root_of_files
 from pitloom.core.project import ProjectFile, ProjectMetadata
-from pitloom.enrich import run_enrichers_for_models
+from pitloom.core.run_route import run_settings_of
+from pitloom.core.walk_rules import warn_registry_left_out, without_registry_copies
+from pitloom.enrich import kit_runner, run_enrichers_for_models
+from pitloom.enrich.provenance_kit import KitRunner
+from pitloom.extract.authors import AuthorSplit, warn_author_splits
 from pitloom.extract.binary import find_phantom_dependencies
-from pitloom.extract.scanner import scan_project_for_ai_models
-from pitloom.ids import IdRegistry
+from pitloom.extract.scanner_project import scan_project_for_ai_models
+from pitloom.extract.wheel import wheel_document_identity
+from pitloom.id_registry import IdRegistry, registry_copy, registry_file_path
 
 _T = TypeVar("_T")
+#: The batch memo key of the registry left-out warning.
+_REGISTRY_LEFT_OUT = ("registry-left-out",)
+#: The batch memo key of the unknown-identity INFO.
+_IDENTITY_UNKNOWN = ("identity-unknown",)
 
 
-def _merge_file_extras(
-    wheel_files: list[ProjectFile], project_files: list[ProjectFile]
-) -> list[ProjectFile]:
-    """Layer re-scanned content-type/header data onto the wheel's own files.
-
-    ``wheel_files`` (from :func:`pitloom.extract.wheel.read_wheel`) is the
-    source of truth for what the already-built wheel actually contains --
-    including ``.dist-info/*`` entries and any build-hook-injected files
-    that never existed in ``project_dir`` -- so it is kept intact,
-    including its hashes computed from the wheel's own bytes.
-    ``project_files`` (from :func:`~pitloom.core.models.get_wheel_files`)
-    only supplies the content-type/file-header extras it computed by
-    re-scanning the sources, adopted for files present in both lists.
-    """
-    extras_by_path = {f.distribution_path: f for f in project_files}
-    merged: list[ProjectFile] = []
-    for wheel_file in wheel_files:
-        extra = extras_by_path.get(wheel_file.distribution_path)
-        if extra is None:
-            merged.append(wheel_file)
-            continue
-        merged.append(
-            dataclasses.replace(
-                wheel_file,
-                copyright_text=extra.copyright_text,
-                copyright_source=extra.copyright_source,
-                file_contributors=extra.file_contributors,
-                file_type=extra.file_type,
-                spdx_license_identifier=extra.spdx_license_identifier,
-                content_type=extra.content_type,
-                content_type_method=extra.content_type_method,
-            )
-        )
-    return merged
-
-
-def _compute_wheel_merkle_root(files: list[ProjectFile]) -> str | None:
-    """Merkle root over *files*' own digests -- the wheel's truth, not a rescan.
-
-    Mirrors :func:`pitloom.core._models_wheel.get_wheel_files`'s ordering
-    (sort by ``distribution_path``) and hashing convention so the result is
-    reproducible the same way, but computed from files whose
-    ``digest_sha256`` already reflects the wheel's own bytes (post-merge)
-    instead of a fresh ``project_dir`` rescan that can diverge from them.
-    """
-    if not files:
-        return None
-    ordered = sorted(files, key=lambda f: f.distribution_path)
-    # ProjectFile.digest_sha256 is Optional to accommodate
-    # get_wheel_files(skip_merkle_root=True), but `files` here is always
-    # _merge_file_extras()'s output, which inherits every entry's digest
-    # from wheel_metadata.files (the wheel's own real hashes) -- never
-    # from the skip-hashing rescan -- so it's always populated.
-    leaf_hashes = [bytes.fromhex(cast(str, f.digest_sha256)) for f in ordered]
-    return _build_merkle_tree(leaf_hashes)
+def _left_out(settled: dict[Hashable, object], registry: Path) -> None:
+    """Discovery's registry warning, marked in the batch memo *settled* (the
+    lock is held: no :meth:`EmbedFileCache.first_use`)."""
+    settled[_REGISTRY_LEFT_OUT] = None
+    warn_registry_left_out(registry)
 
 
 class EmbedFileCache:
@@ -125,9 +93,10 @@ class EmbedFileCache:
     interrupted once that discovery is already cached.
 
     Every call in a batch must use the same project directory, file-scan
-    settings and build options: :meth:`resolve` raises :class:`ValueError`
-    otherwise. Using it outside the block, or entering it twice, raises
-    :class:`RuntimeError`. After the block it can be entered again and
+    settings and build options: :meth:`resolve` raises
+    :class:`~pitloom.core.internal_error.InternalError` (a programming error)
+    otherwise. Using it outside the block, or entering it twice, raises it
+    too. After the block it can be entered again and
     resolves afresh.
     """
 
@@ -144,7 +113,7 @@ class EmbedFileCache:
 
     def __enter__(self) -> EmbedFileCache:
         if self._guard is not None:
-            raise RuntimeError("EmbedFileCache is already entered")
+            raise InternalError("EmbedFileCache is already entered")
         # Start clean rather than trust the last block to have finished:
         # an interrupted exit leaves its batch behind on purpose, since
         # that state belongs to whichever thread holds the lock at the
@@ -224,22 +193,26 @@ class EmbedFileCache:
         project_dir: Path,
         pitloom_config: PitloomConfig,
         build_options: BuildOptions,
+        exclude_path: Path | None = None,
     ) -> list[ProjectFile]:
-        """Return the cached file list, running discovery on first use.
+        """Return the cached file list (without *exclude_path*, the
+        declared registry), running discovery on first use.
 
-        Raises :class:`RuntimeError` outside a ``with`` block, and
-        :class:`ValueError` when a later call in the block asks for a
-        different project directory, file-scan settings or build options
-        than the first -- the cached list would silently not match it.
+        Raises :class:`~pitloom.core.internal_error.InternalError`
+        outside a ``with`` block, and when a later call in the block asks for a
+        different project directory, file-scan settings, build options
+        or excluded file than the first -- the cached list would not match.
         """
         content_type = pitloom_config.content_type
         resolved_from = (
             project_dir,
             pitloom_config.extract_file_header,
             content_type.enabled,
-            content_type.method,
+            content_type.detector,
             content_type.overrides,
+            tuple(o.origin for o in content_type.overrides),  # not in their ==
             build_options,
+            exclude_path,
         )
         with self._lock:
             # Inside the lock: the block may have closed while another
@@ -251,10 +224,12 @@ class EmbedFileCache:
                     project_dir,
                     scan_file_headers=pitloom_config.extract_file_header,
                     detect_content_type=content_type.enabled,
-                    content_type_method=content_type.method,
+                    content_type_detector=content_type.detector,
                     content_type_overrides=content_type.overrides,
                     skip_merkle_root=True,
                     build_options=build_options,
+                    exclude_path=exclude_path,
+                    on_left_out=functools.partial(_left_out, self._settled),
                 )
                 if self._guard is not block:
                     # The block this discovery was started for closed
@@ -266,16 +241,16 @@ class EmbedFileCache:
                     # may be handed a result it never asked for.
                     cleanup()
                     self._require_block("resolve")
-                    raise RuntimeError(
+                    raise InternalError(
                         "EmbedFileCache.resolve() outlived its with-block: "
                         "the batch it was called for ended while it ran"
                     )
                 self._resolved = (project_files, cleanup)
                 self._resolved_from = resolved_from
             elif resolved_from != self._resolved_from:
-                raise ValueError(
+                raise InternalError(
                     "EmbedFileCache: every call in one batch must use the same "
-                    "project directory, file-scan settings and build options"
+                    "project directory, file-scan settings, build options and registry"
                 )
             return self._resolved[0]
 
@@ -290,7 +265,8 @@ class EmbedFileCache:
         calls, so each ineffective flag warns once for the batch. A call
         with other options or another reason settles (and warns) itself.
 
-        Raises :class:`RuntimeError` outside a ``with`` block.
+        Raises :class:`~pitloom.core.internal_error.InternalError`
+        outside a ``with`` block.
         """
         return self.once(
             ("build_options", build_options, reason),
@@ -310,7 +286,8 @@ class EmbedFileCache:
         logged once for the batch. The caller keys on everything the result
         depends on.
 
-        Raises :class:`RuntimeError` outside a ``with`` block.
+        Raises :class:`~pitloom.core.internal_error.InternalError`
+        outside a ``with`` block.
         """
         with self._lock:
             self._require_block(method)
@@ -323,26 +300,88 @@ class EmbedFileCache:
                 settled[key] = compute()
             return cast(_T, settled[key])
 
+    def kit_runner(self, config: EnrichConfig) -> KitRunner | None:
+        """The batch's Model Provenance Kit runner of *config*
+        (:func:`~pitloom.enrich.kit_runner`), made on the first call in
+        this block and shared after, so the kit is looked for, and its
+        version said, once per batch, and each run is done once. A caller
+        that makes it before the first embed (``loom embed-wheel``) stops
+        the batch there when the kit is not there.
+
+        Raises:
+            pitloom.core.internal_error.InternalError: Outside a ``with``
+                block.
+            pitloom.messages.CodedFileNotFoundError: As
+                :func:`~pitloom.enrich.kit_runner` (not kept: a later call
+                looks again).
+            pitloom.messages.CodedValueError: As
+                :func:`~pitloom.enrich.kit_runner`.
+            pitloom.messages.CodedRuntimeError: As
+                :func:`~pitloom.enrich.kit_runner`.
+        """
+        key = ("kit-runner", config.provenance_scan, config.offline)
+        return self.once(key, lambda: kit_runner(config), "kit_runner")
+
+    def first_use(self, key: Hashable) -> bool:
+        """Whether this is the first call with *key* in this block, so a
+        once-per-batch message is emitted by exactly one caller. Shares
+        :meth:`once`'s key space: use a key no :meth:`once` caller uses.
+
+        Raises :class:`~pitloom.core.internal_error.InternalError`
+        outside a ``with`` block.
+        """
+        ran: list[bool] = []
+        self.once(key, lambda: ran.append(True), "first_use")
+        return bool(ran)
+
+    def registry_warning_due(self) -> bool:
+        """Whether the in-tree registry ``WARNING:`` is still due in this
+        block: one per batch, discovery's included.
+
+        Raises :class:`~pitloom.core.internal_error.InternalError`
+        outside a ``with`` block.
+        """
+        return self.first_use(_REGISTRY_LEFT_OUT)
+
+    def identity_info_due(self) -> bool:
+        """Whether the unknown-identity ``INFO:`` is still due in this
+        block: one per batch.
+
+        Raises :class:`~pitloom.core.internal_error.InternalError`
+        outside a ``with`` block.
+        """
+        return self.first_use(_IDENTITY_UNKNOWN)
+
     def _require_block(self, method: str) -> None:
         if self._guard is None:
-            raise RuntimeError(
+            raise InternalError(
                 f"EmbedFileCache.{method}() outside its with-block: "
                 "use 'with EmbedFileCache() as cache:' around the batch"
             )
 
 
-# pylint: disable-next=too-many-arguments
-def _build_sbom_from_project_and_wheel(
+# pylint: disable-next=too-many-arguments,too-many-locals
+def build_sbom_from_project_and_wheel(
     project_dir: Path,
     wheel_metadata: ProjectMetadata,
     pitloom_config: PitloomConfig,
     registry: IdRegistry | None,
     creation_metadata: CreationMetadata | None,
     *,
+    wheel_path: Path,
     build_options: BuildOptions = BuildOptions(),
     file_cache: EmbedFileCache | None = None,
+    author_splits: list[AuthorSplit] | None = None,
 ) -> str:
     """Generate a canonical Build SBOM from project sources and wheel files.
+
+    *author_splits* holds the wheel ``Author``/``Author-email`` strings
+    split into several entries (:func:`~pitloom.extract.wheel.read_wheel`),
+    warned about only when the project's own authors do not replace the
+    wheel's.
+
+    *wheel_path* is the wheel *wheel_metadata* was read from (see
+    :func:`~pitloom.extract.wheel.wheel_document_identity`).
 
     *build_options* is a separate parameter, not read off
     ``pitloom_config``: it deliberately has no ``[tool.pitloom]`` cascade
@@ -354,9 +393,8 @@ def _build_sbom_from_project_and_wheel(
     private to this call, cleaned up before it returns.
     """
     # merkle_root (the rescan's own, over project_dir's on-disk bytes) is
-    # deliberately discarded here -- see _compute_wheel_merkle_root below,
-    # which recomputes it from the wheel's own (post-merge) file hashes so
-    # it can't diverge from what merged_files actually reports. Per-file
+    # discarded here: merkle_root_of_files below recomputes it from the
+    # wheel's own (post-merge) file hashes, so it matches merged_files. Per-file
     # digest_sha256 is skipped for the same reason: _merge_file_extras
     # below only adopts project_files' content-type/header extras, never
     # its digest, so hashing every file here would be wasted I/O too.
@@ -371,14 +409,27 @@ def _build_sbom_from_project_and_wheel(
         if file_cache is not None
         else EmbedFileCache()
     ) as cache:
-        project_files = cache.resolve(project_dir, pitloom_config, build_options)
+        # Before discovery and any --allow-build build: a kit that is not
+        # there stops the embed before any work.
+        runner = cache.kit_runner(pitloom_config.enrich)
+        project_files = cache.resolve(
+            project_dir, pitloom_config, build_options, registry_file_path(registry)
+        )
         # Layer content-type/file-header extras onto the wheel's own
         # file records rather than replacing them outright: replacing
-        # would drop .dist-info entries and any build-hook-injected
-        # files (e.g. compiled extensions, auditwheel-repaired shared
-        # libraries) that read_wheel() found in the actual wheel but
-        # that a source-tree rescan can't see.
-        merged_files = _merge_file_extras(wheel_metadata.files, project_files)
+        # would drop any build-hook-injected files (e.g. compiled
+        # extensions, auditwheel-repaired shared libraries) that
+        # read_wheel() found in the actual wheel but that a source-tree
+        # rescan can't see.
+        # An in-tree registry's copy in the wheel is no file of it.
+        merged_files = _merge_file_extras(
+            without_registry_copies(
+                wheel_metadata.files,
+                registry_copy(registry, project_dir),
+                warn=cache.registry_warning_due,
+            ),
+            project_files,
+        )
         # replace_with_fresh_containers(), not a bare
         # dataclasses.replace() or an in-place `.files =` assignment:
         # every dict/list field NOT given here (provenance,
@@ -390,18 +441,34 @@ def _build_sbom_from_project_and_wheel(
         project_metadata = wheel_metadata.replace_with_fresh_containers(
             files=merged_files
         )
-        merkle_root = _compute_wheel_merkle_root(merged_files)
-        ai_models = scan_project_for_ai_models(project_dir, project_files)
-        enrichment_results = run_enrichers_for_models(
-            ai_models, pitloom_config.enrich, project_dir
+        _add_project_licences(project_metadata, Path(project_dir))
+        if not _adopt_project_authors(
+            project_metadata,
+            Path(project_dir),
+            quiet=not cache.first_use(("adopt-authors", str(project_dir))),
+        ):
+            warn_author_splits(author_splits or [])
+        merkle_root = merkle_root_of_files(merged_files)
+        ai_models = scan_project_for_ai_models(
+            project_dir,
+            project_files,
+            scan_usage=pitloom_config.scan_model_usage is True,
+            # A batch hints once: every wheel shares this project's models.
+            usage_hint=lambda: (
+                pitloom_config.scan_model_usage is None
+                and cache.first_use(("scan-usage-hint", str(project_dir)))
+            ),
         )
-    phantom_deps = find_phantom_dependencies(merged_files)
-
+        mark_other_bytes(ai_models, project_files, merged_files, Path(project_dir))
+        enrichment_results = run_enrichers_for_models(
+            ai_models, pitloom_config.enrich, project_dir, runner=runner
+        )
     doc = DocumentModel(
         project=project_metadata,
         creation_metadata=creation_metadata or CreationMetadata(),
         ai_models=ai_models,
-        phantom_dependencies=phantom_deps,
+        phantom_dependencies=find_phantom_dependencies(merged_files),
+        **wheel_document_identity(wheel_metadata, wheel_path, project_dir),
     )
     exporter = assemble_spdx3(
         doc,
@@ -409,11 +476,20 @@ def _build_sbom_from_project_and_wheel(
         sbom_type=spdx3.software_SbomType.build,
         registry=registry,
         enrichment_results_by_model=enrichment_results,
+        identity_info_due=(
+            file_cache.identity_info_due if file_cache is not None else None
+        ),
         **pitloom_config.assemble_options,
+        run_settings=run_settings_of(
+            pitloom_config,
+            EMBED_PROJECT,
+            has_registry=registry is not None,
+            build_options=build_options,
+        ),
     )
     # Fragments merge only into a project directory's SBOM, as for
     # `loom project` (assemble/_generators.py): not an sdist's, even from
     # an explicit --config.
     if Path(project_dir).is_dir():
         merge_fragments(project_dir, pitloom_config.fragments, exporter)
-    return exporter.to_json(pretty=False)
+    return exporter.to_json(pretty=False, credentials=pitloom_config.credential_policy)

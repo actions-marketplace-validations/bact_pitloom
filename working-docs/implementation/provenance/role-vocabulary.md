@@ -1,6 +1,6 @@
 ---
 Created: 2026-08-25
-Last-Modified: 2026-08-25
+Last-Modified: 2026-12-24
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -15,12 +15,14 @@ design rationale, start here),
 [multi-source-conflict.md](multi-source-conflict.md). The scattered
 `method` (extraction-method) vocabulary is *not* covered here -- see
 [working-docs/design/provenance-enrichment-vocabulary.md](../../design/provenance-enrichment-vocabulary.md)
-§1 (parked, deferred).
+§1 (parked, deferred). Settling roles, their mapping to SPDX relationships
+and the source classes is a prerequisite for systematic licence rules:
+[license-rules.md](../../design/license-rules.md).
 
 The `role` vocabulary is general-purpose -- it is reused by G2
 (multi-source disagreement), E1/E2 (enrichment lineage), and
 file-header extraction alike -- so it gets its own file. For G2's own
-implementation depth (schema, normalization logic, what's built), see
+implementation depth (schema, normalisation logic, what's built), see
 [multi-source-conflict.md](multi-source-conflict.md).
 
 **`role` vocabulary** — an epistemic-process label (*whose* determination
@@ -34,10 +36,10 @@ method category):
 - `detected` — Pitloom's own independent-verification *procedure*'s
   determination, whatever the input's origin (locality of the *input*
   never matters; locality of the *determination* does — Pitloom fetching a
-  remote file and running its own `licenseid` match on it is still
+  remote file and running its own LicenseID match on it is still
   `detected`). "Procedure," not "algorithm ran": the license implementation
   (`detect_independent_license`) is a multi-step search — `CITATION.cff`,
-  then `codemeta.json`, then license files, applying `licenseid` text
+  then `codemeta.json`, then license files, applying LicenseID text
   matching only where a value isn't already a bare SPDX id — and a step
   that resolves via a direct bare-id read still counts as `detected`,
   because it was Pitloom's own independently-consulted secondary source,
@@ -62,7 +64,7 @@ method category):
 - `sbomAuthorSupplied` — asserted directly by the human operating Pitloom
   (or an agent on their behalf), through any channel: a CLI flag,
   `[tool.pitloom]` config, or an answer typed in an interactive
-  `sbom-enrich` session. Not `declared` (that's the *artifact's*
+  `sbom-enrich` session. Not `declared` (that's the *artefact's*
   author/vendor, not the SBOM's author); not `inferred` (nothing was
   derived — the value was simply relayed, and Pitloom can no more verify
   it than a `declared` value). Applies only when the human states the
@@ -116,19 +118,24 @@ any of these):
 - `sbomAuthorSupplied` — `"Source: SBOM author | Role:
   sbomAuthorSupplied | Date: <ISO 8601 date>"` for the human-interactive
   case (still a Skill-level convention, future — see above); **built**
-  for the content-type-override case, using the file itself as `Source:`
-  rather than `"SBOM author"` since there's a concrete subject to name:
-  `"Source: <file> | Role: sbomAuthorSupplied"` (no `Date:` segment —
-  unlike an interactive answer, there's no distinct point-in-time
-  assertion to record beyond the SBOM's own creation timestamp). Same
+  for the content-type-override case, a claim with `Asserter: sbom-author`
+  whose source is the configuration file (no `Date:` — unlike an
+  interactive answer, there's no distinct point-in-time assertion to
+  record beyond the SBOM's own creation timestamp). Same
   unverifiable trust model as `inferred`, just a different answerer.
 
 **Role → native relationship mapping is today's default policy, not an
 inherent law.** For license (G2's concrete example, see
-[multi-source-conflict.md](multi-source-conflict.md)): `declared` →
-`hasDeclaredLicense`, `detected` → `hasConcludedLicense` (the only place
-the word "concluded" appears — as SPDX's own relationship-type name,
-applied to the `detected` candidate). This is a policy choice made
+[multi-source-conflict.md](multi-source-conflict.md)): in two-candidate
+mode (the manifest states a licence and the directory's detection is a
+second opinion), `declared` → `hasDeclaredLicense`, `detected` →
+`hasConcludedLicense` (SPDX's own relationship-type name, applied to the
+`detected` candidate). A single value is not mapped by role: it is `hasDeclaredLicense`, a detected
+`LICENSE` with no manifest licence, a PyPI record and a library caller's
+value alike. The detected second opinion
+above and a library caller's `license_concluded` slot are concluded too.
+See
+[license-typing.md](../license-typing.md). This is a policy choice made
 *because* Pitloom's detector has no confidence score today — its one
 output is the only candidate determination available to call
 "concluded," not because a detected value is inherently more
@@ -139,4 +146,7 @@ detectors or confidence scoring exist, this mapping is where a smarter
 policy would plug in (e.g. falling back to `declared` when `detected`
 confidence is low) — future work, not built. `externalReported`,
 `inferred`, and `sbomAuthorSupplied` never map to a native relationship
-for license (no 3rd/4th/5th native slot exists).
+for license (no 3rd/4th/5th native slot exists). Open: one mapping table
+for single and two-candidate values, and whether every licence value
+carries a role (today only a conflict candidate or an enrichment entry has
+one).

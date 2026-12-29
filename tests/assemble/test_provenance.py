@@ -84,13 +84,16 @@ path = "src/mypackage/__about__.py"
 
         # Check that provenance tracks the dynamic version source
         assert "version" in metadata.provenance
-        assert "src/mypackage/__about__.py" in metadata.provenance["version"]
-        assert "dynamic_extraction" in metadata.provenance["version"]
+        assert metadata.provenance["version"] == (
+            "Source: src/mypackage/__about__.py | Kind: package-file | "
+            "Location: __version__ | Asserter: originator | Method: parsed | "
+            "Technique: module-attribute | Basis: declared"
+        )
 
 
 def test_provenance_in_sbom_output() -> None:
     """In the default minimal mode, provenance appears for high-signal fields
-    (e.g. the inferred copyright) but NOT for trivially-native ones (name,
+    (e.g. the copyright found) but NOT for trivially-native ones (name,
     which is already ``Element.name`` read verbatim from pyproject.toml)."""
     pyproject_content = """
 [project]
@@ -105,6 +108,7 @@ authors = [{name = "Jane Doe"}]
         tmppath = Path(tmpdir)
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
+        (tmppath / "LICENSE").write_text("Copyright (c) 2024 Jane Doe\n")
 
         sbom_json = generate_project_sbom(
             tmppath,
@@ -119,10 +123,10 @@ authors = [{name = "Jane Doe"}]
         )
         comment = main_package["comment"]
 
-        # High-signal (inferred) copyright provenance is kept ...
-        assert "Metadata provenance:" in comment
+        # High-signal copyright provenance (a method) is kept ...
+        assert "Metadata provenance/2:" in comment
         assert "copyright_text:" in comment
-        assert "inferred_from_authors" in comment
+        assert "Technique: copyright-lines" in comment
         # ... but the trivial name/version field-source is dropped in minimal.
         assert "project.name" not in comment
 
@@ -153,10 +157,12 @@ dependencies = ["numpy==1.24.0", "pandas>=1.5.0"]
         ]
         assert len(dep_packages) == 2
 
-        for dep_pkg in dep_packages:
-            assert "comment" in dep_pkg
-            assert "Metadata provenance:" in dep_pkg["comment"]
-            assert "declared_constraint:" in dep_pkg["comment"]
+        # numpy's exact pin is parsed from the list (a claim with a method,
+        # kept on the comment line); the requirement text has no entry.
+        comments = {pkg["name"]: pkg.get("comment", "") for pkg in dep_packages}
+        assert comments["numpy"].startswith("Metadata provenance/2: version: ")
+        assert "Method: parsed" in comments["numpy"]
+        assert "declared_constraint" not in "".join(comments.values())
 
 
 def test_provenance_not_recorded_on_relationships() -> None:
@@ -209,15 +215,14 @@ authors = [
         # Check that provenance tracks authors
         assert "authors" in metadata.provenance
         assert "pyproject.toml" in metadata.provenance["authors"]
-
-        # Check that copyright provenance is tracked
-        assert "copyright_text" in metadata.provenance
-        assert "inferred_from_authors" in metadata.provenance["copyright_text"]
+        # No licence file: no copyright text, nor its provenance
+        assert metadata.copyright_text is None
+        assert "copyright_text" not in metadata.provenance
 
 
 def test_provenance_emitted_as_annotation_in_sbom_output() -> None:
     """The default provenance_format ("both") records high-signal provenance as
-    a Core Annotation in addition to the legacy comment (see
+    a Core Annotation in addition to the comment (see
     test_annotation_provenance_emit.py and the implementation design doc)."""
     pyproject_content = """
 [project]
@@ -231,6 +236,7 @@ authors = [{name = "Jane Doe"}]
         tmppath = Path(tmpdir)
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
+        (tmppath / "LICENSE").write_text("Copyright (c) 2024 Jane Doe\n")
 
         sbom_json = generate_project_sbom(tmppath)
         sbom_data = json.loads(sbom_json)
@@ -252,11 +258,9 @@ authors = [{name = "Jane Doe"}]
         assert annotations[0]["annotationType"] == "other"
         assert annotations[0]["contentType"] == "application/json"
         statement = json.loads(annotations[0]["statement"])
-        # Only the high-signal (inferred) field is present in minimal mode.
-        assert set(statement["fields"]) == {"copyright_text"}
-        assert (
-            statement["fields"]["copyright_text"]["method"] == "inferred_from_authors"
-        )
+        # Only the high-signal field (a method) is present in minimal mode.
+        assert set(statement["field"]) == {"copyright_text"}
+        assert statement["field"]["copyright_text"]["technique"] == "copyright-lines"
 
-        # "both" (the default) still writes the legacy comment too.
-        assert "Metadata provenance:" in main_package["comment"]
+        # "both" (the default) writes the comment too.
+        assert "Metadata provenance/2:" in main_package["comment"]

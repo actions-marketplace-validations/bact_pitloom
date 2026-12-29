@@ -6,16 +6,18 @@ name: Build wheels + validate SBOM
 on:
   push:
     branches: [main, develop]
+    # CITATION.cff and codemeta.json are not ignored: they are the
+    # concluded-licence sources "Check SBOM licence" below guards.
     paths-ignore: &ignore-paths
       - "docs/**"
       - "**/*.md"
       - "LICENSE*"
-      - "CITATION.cff"
-      - "codemeta.json"
       - ".gitignore"
   pull_request:
     branches: [main, develop]
     paths-ignore: *ignore-paths
+    # labeled: the `test-all-os` label builds on Windows and macOS too.
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       spdx_version:
@@ -32,7 +34,9 @@ on:
 permissions: read-all
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # An unrelated label starts a run of its own (its job is skipped), so it
+  # cannot cancel the run that is building the branch.
+  group: ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'test-all-os' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -50,8 +54,39 @@ env:
   SPDX_ANNOTATION_URL_3_1: "https://spdx.github.io/spdx-spec/v3.1/rdf/spdx-json-serialize-annotations.ttl"
 
 jobs:
+  # Pull requests only: whether the PR has the `test-all-os` label when the
+  # job runs (the event payload may predate the label; see the action).
+  labels:
+    name: Read the test-all-os label
+    if: >-
+      ${{ github.event_name == 'pull_request'
+      && (github.event.action != 'labeled'
+      || github.event.label.name == 'test-all-os') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      all-os: ${{ steps.read.outputs.all-os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+
+      - id: read
+        uses: ./.github/actions/test-all-os
+        with:
+          token: ${{ github.token }}
+
   build-wheel:
     name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    needs: labels
+    # A `labeled` event runs the job only for the `test-all-os` label.
+    # labels is skipped on a push and may fail: !cancelled() lets the job run.
+    if: >-
+      ${{ !cancelled()
+      && (github.event.action != 'labeled'
+      || github.event.label.name == 'test-all-os') }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -59,16 +94,24 @@ jobs:
       run:
         shell: bash
     strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            python-version: "3.10"
-          - os: windows-latest
-            python-version: "3.11"
-          - os: macos-latest
-            python-version: "3.12"
-          - os: ubuntu-latest
-            python-version: "3.14"
+      # 3.15: not run, since the `ai` extra's wheels (such as onnx) are
+      # not available for 3.15 yet; the core code is expected to work.
+      # A pull request builds on Linux only, unless it has the `test-all-os`
+      # label (read by the labels job; an empty output builds on every OS);
+      # a push to main or develop, and a manual run, also build on
+      # Windows and macOS (the platform tests in test.yml cover those systems
+      # on a pull request).
+      matrix: >-
+        ${{ fromJSON(github.event_name == 'pull_request'
+        && needs.labels.outputs.all-os == 'false'
+        && '{"include":[
+        {"os":"ubuntu-latest","python-version":"3.10"},
+        {"os":"ubuntu-latest","python-version":"3.14"}]}'
+        || '{"include":[
+        {"os":"ubuntu-latest","python-version":"3.10"},
+        {"os":"windows-latest","python-version":"3.11"},
+        {"os":"macos-latest","python-version":"3.12"},
+        {"os":"ubuntu-latest","python-version":"3.14"}]}') }}
       fail-fast: true
 
     steps:
@@ -84,7 +127,7 @@ jobs:
         uses: ./.github/actions/install-pitloom
         with:
           extra-packages: editables build==1.6.1 spdx3-validate==0.0.7
-          package-spec: "."
+          package-spec: ".[content-type]"
           editable: "true"
 
       - name: Build wheel
@@ -115,28 +158,50 @@ jobs:
         if: steps.build.outcome == 'success'
         run: |
           loom verify-wheel --fail-on-mismatch "dist/${{ steps.build.outputs.wheel_name }}"
+          # Same check as pypi-publish.yml: one SBOM, RECORD-matched, magika
+          python scripts/extract_wheel_sbom.py dist "${RUNNER_TEMP}/sbom" --require-magika
         continue-on-error: true
 
       - name: Display wheel SBOM verification error
         if: steps.build.outcome == 'success' && steps.verify_wheel_sbom.outcome == 'failure'
         run: |
-          echo "::error title=Embedded SBOM Verification Failed::loom verify-wheel rejected the wheel's embedded SBOM (missing, ambiguous, misplaced, or a name/version mismatch against the wheel's own METADATA). See the 'Verify SBOM embedded in wheel' step's log for the exact reason."
+          echo "::error title=Embedded SBOM Verification Failed::loom verify-wheel rejected the wheel's embedded SBOM (missing, ambiguous, misplaced, a name/version mismatch against the wheel's own METADATA, a RECORD hash mismatch, or a content type not detected by magika). See the 'Verify SBOM embedded in wheel' step's log for the exact reason."
 
       - name: Validate embedded wheel SBOM
         # Schema/SHACL check on the SBOM the build hook actually embedded
         # -- distinct from "Validate SBOM with spdx3-validate" below,
         # which checks a separately generated standalone SBOM from a
-        # different code path (see CLAUDE.md's "Usage surfaces").
+        # different code path (see AGENTS.md's "Usage surfaces").
+        # Fetches the SPDX schema/context too: retried and classified as
+        # in "Validate SBOM with spdx3-validate" below.
         id: validate_wheel_sbom
         if: steps.verify_wheel_sbom.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          WHEEL_PATH: dist/${{ steps.build.outputs.wheel_name }}
         run: |
-          loom validate-wheel "dist/${{ steps.build.outputs.wheel_name }}"
+          rc=0
+          python scripts/retry_network.py --attempts 3 --delay 10 -- \
+            loom validate-wheel "${WHEEL_PATH}" || rc=$?
+          case "${rc}" in
+            0) failure=none ;;
+            75) failure=network ;;
+            *) failure=invalid ;;
+          esac
+          echo "failure=${failure}" >> "$GITHUB_OUTPUT"
+          exit "${rc}"
         continue-on-error: true
 
       - name: Display embedded wheel SBOM validation error
         if: steps.verify_wheel_sbom.outcome == 'success' && steps.validate_wheel_sbom.outcome == 'failure'
+        env:
+          FAILURE: ${{ steps.validate_wheel_sbom.outputs.failure }}
         run: |
-          echo "::error title=Embedded SBOM Validation Failed::loom validate-wheel rejected the wheel's embedded SBOM content (schema/SHACL). See the 'Validate embedded wheel SBOM' step's log for the exact reason."
+          case "${FAILURE}" in
+            network) echo "::error title=Embedded SBOM Validation Network Failure::loom validate-wheel could not download the SPDX schema/context after 3 attempts, so conformance is unknown. Re-run the job." ;;
+            invalid) echo "::error title=Embedded SBOM Validation Failed::loom validate-wheel rejected the wheel's embedded SBOM content (schema/SHACL). See the 'Validate embedded wheel SBOM' step's log for the exact reason." ;;
+            *) echo "::error title=Embedded SBOM Validation Incomplete::loom validate-wheel did not finish (step timed out or was cancelled). See the 'Validate embedded wheel SBOM' step's log." ;;
+          esac
 
       - name: Generate SBOM
         id: sbom
@@ -159,9 +224,33 @@ jobs:
         run: |
           echo "::error title=SBOM Generation Failed::SBOM generation failed for Python ${{ matrix.python-version }}. Verify that the project structure is correct."
 
+      - name: Check SBOM licence
+        # Same gate as pypi-publish.yml, which fails a release on it. Like
+        # that job, this one has no LicenseID database, so the concluded
+        # licence must come from CITATION.cff/codemeta.json, not LICENSE
+        # text detection -- a PR that drops it fails here, not at release.
+        id: license
+        if: steps.sbom.outcome == 'success'
+        env:
+          WHEEL_PATH: dist/${{ steps.build.outputs.wheel_name }}
+          SBOM_PATH: ${{ steps.sbom.outputs.sbom_path }}
+        run: |
+          python scripts/check_sbom_license.py --license Apache-2.0 \
+            "${WHEEL_PATH}" "${SBOM_PATH}"
+        continue-on-error: true
+
+      - name: Display SBOM licence error
+        if: steps.sbom.outcome == 'success' && steps.license.outcome == 'failure'
+        run: |
+          echo "::error title=SBOM Licence Check Failed::The SBOM does not declare and conclude Apache-2.0. See the 'Check SBOM licence' step's log for the reason."
+
       - name: Validate SBOM with spdx3-validate
         id: validate
         if: steps.sbom.outcome == 'success'
+        # Retries sleep 10 s + 30 s; each attempt is capped at 300 s.
+        timeout-minutes: 20
+        env:
+          SBOM_PATH: ${{ steps.sbom.outputs.sbom_path }}
         run: |
           # Determine which URLs to use based on SPDX version
           SPDX_VER="${{ env.SPDX_VERSION }}"
@@ -191,27 +280,39 @@ jobs:
           echo "  - Annotation: ${ANNOTATION_URL}"
           echo ""
 
-          # Run spdx3-validate auto-detecting version
-          # Note: --spdx-version is omitted due to a bug in spdx3-validate (AttributeError on args.version)
+          # Version auto-detected; --spdx-version is omitted (spdx3-validate
+          # 0.0.7 raises AttributeError on args.version). The console
+          # entry point, not -m: spdx3-validate's __main__ exits 0 on an
+          # invalid document. retry_network.py retries only a network
+          # failure and exits 75 when every attempt hit one; that is a
+          # failure, never a pass.
           echo "Validating SPDX SBOM (auto-detecting version) for ${SPDX_VER}..."
-          VALIDATE_CMD="spdx3-validate --json ${{ steps.sbom.outputs.sbom_path }}"
-
-          if $VALIDATE_CMD; then
-            echo ""
-            echo "✅ SBOM validation passed!"
+          rc=0
+          python scripts/retry_network.py --attempts 3 --delay 10 -- \
+            python -c "import sys; from spdx3_validate.main import main; sys.exit(main())" \
+            --json "${SBOM_PATH}" || rc=$?
+          case "${rc}" in
+            0) failure=none ;;
+            75) failure=network ;;
+            *) failure=invalid ;;
+          esac
+          echo "failure=${failure}" >> "$GITHUB_OUTPUT"
+          if [ "${rc}" -eq 0 ]; then
             echo "::notice title=Validation Success::SBOM successfully validated against SPDX ${SPDX_VER}"
-            exit 0
-          else
-            echo ""
-            echo "❌ SBOM validation failed!"
-            exit 1
           fi
+          exit "${rc}"
         continue-on-error: true
 
       - name: Display validation error
         if: steps.sbom.outcome == 'success' && steps.validate.outcome == 'failure'
+        env:
+          FAILURE: ${{ steps.validate.outputs.failure }}
         run: |
-          echo "::error title=Validation Failed::SBOM validation failed for Python ${{ matrix.python-version }}. The SBOM does not conform to SPDX specification."
+          case "${FAILURE}" in
+            network) echo "::error title=Validation Network Failure::spdx3-validate could not download the SPDX schema/context after 3 attempts, so conformance is unknown. Re-run the job." ;;
+            invalid) echo "::error title=Validation Failed::SBOM validation failed for Python ${{ matrix.python-version }}. The SBOM does not conform to SPDX specification." ;;
+            *) echo "::error title=Validation Incomplete::spdx3-validate did not finish (step timed out or was cancelled). See the 'Validate SBOM with spdx3-validate' step's log." ;;
+          esac
 
       - name: Extract SBOM metadata for summary
         id: metadata
@@ -221,7 +322,8 @@ jobs:
         if: |
           steps.validate.outcome == 'success' &&
           steps.verify_wheel_sbom.outcome == 'success' &&
-          steps.validate_wheel_sbom.outcome == 'success'
+          steps.validate_wheel_sbom.outcome == 'success' &&
+          steps.license.outcome == 'success'
         run: |
           python << 'EOF'
           import json
@@ -279,7 +381,8 @@ jobs:
         if: |
           steps.validate.outcome == 'success' &&
           steps.verify_wheel_sbom.outcome == 'success' &&
-          steps.validate_wheel_sbom.outcome == 'success'
+          steps.validate_wheel_sbom.outcome == 'success' &&
+          steps.license.outcome == 'success'
         run: |
           # Determine which URLs were used based on SPDX version
           SPDX_VER="${{ env.SPDX_VERSION }}"
@@ -328,6 +431,7 @@ jobs:
           | JSON Schema | ✅ Validated | [Schema](${JSON_SCHEMA_URL}) |
           | SHACL | ✅ Validated | [Ontology](${OWL_ONTOLOGY_URL}) |
           | JSON-LD Context | ✅ Validated | [Context](${JSONLD_CONTEXT_URL}) |
+          | Licence | ✅ Declared and concluded | Apache-2.0 |
           | Specification | ✅ Conforms | SPDX 3.0 |
 
           ---
@@ -341,7 +445,8 @@ jobs:
           always() && (steps.build.outcome == 'failure' ||
           steps.verify_wheel_sbom.outcome == 'failure' ||
           steps.validate_wheel_sbom.outcome == 'failure' ||
-          steps.sbom.outcome == 'failure' || steps.validate.outcome == 'failure')
+          steps.sbom.outcome == 'failure' || steps.validate.outcome == 'failure' ||
+          steps.license.outcome == 'failure')
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" << EOF
           ## ❌ Build Failed - Python ${{ matrix.python-version }}
@@ -351,9 +456,10 @@ jobs:
           | :--- | :--- | :--- |
           | Build Wheel | ${{ steps.build.outcome == 'failure' && '❌ Failed' || '✅ Passed' }} | ${{ steps.build.outcome == 'failure' && 'Wheel build failed. Check build logs above.' || 'Successfully built wheel.' }} |
           | SBOM Embedded in Wheel | ${{ steps.verify_wheel_sbom.outcome == 'failure' && '❌ Failed' || steps.verify_wheel_sbom.outcome == 'success' && '✅ Passed' || '⊘ Skipped' }} | ${{ steps.verify_wheel_sbom.outcome == 'failure' && 'loom verify-wheel rejected the SBOM (missing, ambiguous, misplaced, or a name/version mismatch) -- see its log for the reason.' || steps.verify_wheel_sbom.outcome == 'success' && 'SBOM found in .dist-info/sboms/, name/version match the wheel.' || 'Skipped due to build failure.' }} |
-          | Embedded SBOM Content Valid | ${{ steps.validate_wheel_sbom.outcome == 'failure' && '❌ Failed' || steps.validate_wheel_sbom.outcome == 'success' && '✅ Passed' || '⊘ Skipped' }} | ${{ steps.validate_wheel_sbom.outcome == 'failure' && 'loom validate-wheel rejected the embedded SBOM content (schema/SHACL) -- see its log for the reason.' || steps.validate_wheel_sbom.outcome == 'success' && 'Embedded SBOM content validated.' || 'Skipped due to a previous failure.' }} |
+          | Embedded SBOM Content Valid | ${{ steps.validate_wheel_sbom.outcome == 'failure' && '❌ Failed' || steps.validate_wheel_sbom.outcome == 'success' && '✅ Passed' || '⊘ Skipped' }} | ${{ steps.validate_wheel_sbom.outputs.failure == 'network' && 'Network failure: could not download the SPDX schema/context after 3 attempts; conformance unknown. Re-run the job.' || steps.validate_wheel_sbom.outputs.failure == 'invalid' && 'loom validate-wheel rejected the embedded SBOM content (schema/SHACL) -- see its log for the reason.' || steps.validate_wheel_sbom.outcome == 'failure' && 'Did not finish (step timed out or was cancelled) -- see its log.' || steps.validate_wheel_sbom.outcome == 'success' && 'Embedded SBOM content validated.' || 'Skipped due to a previous failure.' }} |
           | Generate SBOM (standalone) | ${{ steps.sbom.outcome == 'failure' && '❌ Failed' || steps.sbom.outcome == 'success' && '✅ Passed' || '⊘ Skipped' }} | ${{ steps.sbom.outcome == 'failure' && 'SBOM generation failed. Verify project structure.' || steps.sbom.outcome == 'success' && 'Successfully generated SBOM.' || 'Skipped due to build failure.' }} |
-          | Validate SBOM (spdx3-validate) | ${{ steps.validate.outcome == 'failure' && '❌ Failed' || steps.validate.outcome == 'success' && '✅ Passed' || '⊘ Skipped' }} | ${{ steps.validate.outcome == 'failure' && 'SBOM validation failed. SBOM does not conform to SPDX spec.' || steps.validate.outcome == 'success' && 'Successfully validated SBOM.' || 'Skipped due to previous failure.' }} |
+          | SBOM Licence (Apache-2.0) | ${{ steps.license.outcome == 'failure' && '❌ Failed' || steps.license.outcome == 'success' && '✅ Passed' || '⊘ Skipped' }} | ${{ steps.license.outcome == 'failure' && 'The wheel or standalone SBOM does not declare and conclude Apache-2.0 -- see its log for the reason.' || steps.license.outcome == 'success' && 'Both SBOMs declare and conclude Apache-2.0.' || 'Skipped due to a previous failure.' }} |
+          | Validate SBOM (spdx3-validate) | ${{ steps.validate.outcome == 'failure' && '❌ Failed' || steps.validate.outcome == 'success' && '✅ Passed' || '⊘ Skipped' }} | ${{ steps.validate.outputs.failure == 'network' && 'Network failure: could not download the SPDX schema/context after 3 attempts; conformance unknown. Re-run the job.' || steps.validate.outputs.failure == 'invalid' && 'SBOM validation failed. SBOM does not conform to SPDX spec.' || steps.validate.outcome == 'failure' && 'Did not finish (step timed out or was cancelled) -- see its log.' || steps.validate.outcome == 'success' && 'Successfully validated SBOM.' || 'Skipped due to previous failure.' }} |
 
           ### 💡 Troubleshooting Tips
 
@@ -369,10 +475,21 @@ jobs:
           - Check that project metadata is properly configured
           ' || '' }}
 
-          ${{ steps.validate.outcome == 'failure' && '**Validation Failed:**
+          ${{ steps.license.outcome == 'failure' && '**Licence Check Failed:**
+          - The concluded licence comes from CITATION.cff license, else codemeta.json license; it must say Apache-2.0
+          - LICENSE text detection is off: CI and the release build have no licenseid database
+          - The declared licence comes from pyproject.toml project.license; it must say Apache-2.0 too
+          ' || '' }}
+
+          ${{ steps.validate.outputs.failure == 'invalid' && '**Validation Failed:**
           - Review the SBOM content for SPDX compliance issues
           - Check that all required SPDX fields are present
           - Verify the SBOM structure matches SPDX 3.0 specification
+          ' || '' }}
+
+          ${{ (steps.validate.outputs.failure == 'network' || steps.validate_wheel_sbom.outputs.failure == 'network') && '**Network Failure (not a validation verdict):**
+          - The SPDX schema/context download failed on all 3 attempts
+          - Re-run the job; the SBOM was not judged either way
           ' || '' }}
 
           ---
@@ -383,7 +500,7 @@ jobs:
 
       - name: Upload wheel artifact
         if: steps.build.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: wheel-${{ matrix.os }}-py${{ matrix.python-version }}
           path: dist/*.whl
@@ -391,7 +508,7 @@ jobs:
 
       - name: Upload SBOM artifact
         if: steps.validate.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: sbom-${{ matrix.os }}-py${{ matrix.python-version }}
           path: dist/*.spdx3.json
@@ -409,12 +526,14 @@ jobs:
           VALIDATE_WHEEL_SBOM_STATUS="${{ steps.validate_wheel_sbom.outcome }}"
           SBOM_STATUS="${{ steps.sbom.outcome }}"
           VALIDATE_STATUS="${{ steps.validate.outcome }}"
+          LICENSE_STATUS="${{ steps.license.outcome }}"
 
           echo "Build: ${BUILD_STATUS}"
           echo "Verify SBOM in wheel: ${VERIFY_WHEEL_SBOM_STATUS}"
           echo "Validate embedded SBOM content: ${VALIDATE_WHEEL_SBOM_STATUS}"
           echo "SBOM (standalone): ${SBOM_STATUS}"
           echo "spdx3-validate: ${VALIDATE_STATUS}"
+          echo "SBOM licence: ${LICENSE_STATUS}"
           echo ""
           echo "::endgroup::"
 
@@ -436,6 +555,10 @@ jobs:
           fi
           if [ "$VALIDATE_STATUS" != "success" ]; then
             echo "::error title=Workflow Failed::SBOM validation step failed for Python ${{ matrix.python-version }}"
+            exit 1
+          fi
+          if [ "$LICENSE_STATUS" != "success" ]; then
+            echo "::error title=Workflow Failed::SBOM licence check failed for Python ${{ matrix.python-version }}"
             exit 1
           fi
 

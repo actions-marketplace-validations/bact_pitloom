@@ -1,6 +1,6 @@
 ---
 Created: 2026-02-07
-Last-Modified: 2026-08-26
+Last-Modified: 2026-12-24
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -14,7 +14,11 @@ for still-open questions (CreationInfo future enhancements; the
 unbounded artifact-metadata-blob question was resolved 2026-08-26 -- see
 below). The user-facing explainer lives at
 [docs/metadata-provenance.md](../../../docs/metadata-provenance.md) and
-[docs/creation-metadata.md](../../../docs/creation-metadata.md).
+[docs/creation-metadata.md](../../../docs/creation-metadata.md). Licence
+provenance keys and whose statement a licence is:
+[license-typing.md](../license-typing.md#provenance); what is still to
+settle:
+[license-rules.md](../../design/license-rules.md).
 
 This document describes how Pitloom implements metadata provenance
 tracking and uses SPDX 3 CreationInfo for transparency and auditability.
@@ -22,15 +26,14 @@ tracking and uses SPDX 3 CreationInfo for transparency and auditability.
 > **Status (2026-08):** Provenance is now recorded as SPDX 3 Core
 > `Annotation` elements -- systematic and machine-readable -- with the
 > original `comment`-based format kept for back-compat. The native-first
-> backfill (Phase 2) has also landed for five of six items -- declared vs.
+> backfill (Phase 2) has landed for all six items -- declared vs.
 > concluded license, external identifiers (DOI/arXiv/URL), base-model
-> lineage, dataset creator, and fragment-origin `imports` are now emitted
-> as native SPDX constructs with no provenance residual for the value
-> itself; only enrichment `CreationInfo` (N3) remains, blocked on the
-> unbuilt `enrich/` subpackage. G2 (multi-source disagreement detection)
-> is now implemented for license, and generalized to any field for when
-> future candidate sources land. A2 (superseded identity across builds)
-> remains design-only. See
+> lineage, dataset creator, fragment-origin `imports` and enrichment
+> `CreationInfo` (N3, with the `enrich/` MVP) are emitted as native SPDX
+> constructs with no provenance residual for the value itself. G2
+> (multi-source disagreement detection) is now implemented for license, and
+> generalised to any field for when future candidate sources land. A2
+> (superseded identity across builds) remains design-only. See
 > [`annotation-provenance.md`](annotation-provenance.md)
 > §10 for the full design, current status, and code citations for all
 > pending items, and
@@ -50,7 +53,7 @@ value), `subject` pointing at the element's `spdxId`, and a JSON `statement`
 ```json
 {
   "type": "Annotation",
-  "spdxId": "https://spdx.org/spdxdocs/mypackage-.../#Annotation-1",
+  "spdxId": "https://spdx.org/spdxdocs/mypackage-.../#Annotation-fields-1",
   "annotationType": "other",
   "contentType": "application/json",
   "subject": "https://spdx.org/spdxdocs/mypackage-.../#Package-1",
@@ -77,7 +80,7 @@ no native home at all and are always recorded: **fragment-unification**
 rationale (which criterion merged two elements) and **artifact-metadata
 preservation** (an AI model's verbatim original metadata, config-gated to when
 the model is not shipped and can't be re-extracted). See §10 of the
-implementation plan for the use-case catalog and the Phase 2 native-backfill
+implementation plan for the use-case catalogue and the Phase 2 native-backfill
 checklist.
 
 **Size, bounded (2026-08-26):** artifact-metadata preservation
@@ -88,10 +91,10 @@ metadata verbatim into a single `Annotation.statement` -- for a real
 production model with a large vocabulary (e.g. a GGUF LLM's 32K-128K+
 token list), that field alone could inflate a single Annotation into the
 multi-megabyte range. `[tool.pitloom.provenance] max-source-metadata-bytes`
-(default `0`, unlimited -- unchanged behavior unless a project opts in)
-now caps the serialized statement's size: whole `metadata` keys are
+(default `0`, unlimited -- unchanged behaviour unless a project opts in)
+now caps the serialised statement's size: whole `metadata` keys are
 dropped, largest first, and the reduction is marked explicitly
-(`truncated`/`truncatedKeys`/`truncatedKeyCount`/`maxMetadataBytes`)
+(`truncated`/`truncated_key`/`truncated_key_count`)
 rather than silently losing data. See
 [annotation-mechanism.md](annotation-mechanism.md)'s "Size-bounded
 artifact-metadata preservation" section for the full algorithm and edge
@@ -131,7 +134,7 @@ class SoftwarePackage:
 
 Both the comment text and each Annotation field's source string share one
 consistent, machine-parsable pattern
-(parsed by `pitloom.assemble.spdx3.provenance.parse_provenance_value`):
+(parsed by `pitloom.core.provenance.parse_provenance_value`):
 
 **Format**: `Source: [location] | Field: [field_name]` or
            `Source: [location] | Method: [method_name]`
@@ -141,8 +144,14 @@ consistent, machine-parsable pattern
 - Static extraction: `Source: pyproject.toml | Field: project.name`
 - Dynamic extraction: `Source: src/pkg/__about__.py | Method: dynamic_extraction`
 - Inferred data: `Source: Pitloom generator | Method: inferred_from_authors`
+- Detected licence: `Source: LICENSE | Method: licenseid_detection |
+  Tool: licenseid==<version>`
+- Rewritten licence: `... | Normalized-From: <raw> | Tool:
+  licenseid==<version>` (also `Method`, `Resolution-1`, `Expansion-1`,
+  `Deprecated-License-Id`; `Normalizer: py-spdx-license==` until #440)
 - Tracking SDK:
-  `Source: src/eval.py | Method: inspect_caller (tool: pitloom.loom, function: evaluate)`
+  `Source: src/eval.py | Kind: caller | Location: evaluate | Asserter: sbom-tool |
+  Method: derived | Technique: caller-frame | Tool: pitloom.loom | Basis: measured`
 
 ### 4. Tracked metadata fields
 
@@ -164,7 +173,14 @@ Pitloom tracks provenance for the following metadata fields:
 - **authors**: Package authors
   - Source: `pyproject.toml` -> `project.authors`
 - **license**: License information
-  - Source: `pyproject.toml` -> `project.license`
+  - Source: the package's own fields (`project.license`, then its
+    `License ::` classifiers; the Core Metadata, `setup.cfg` and
+    `setup.py` equivalents), else the project directory (`CITATION.cff`,
+    `codemeta.json`, a licence file); for a dependency its installed
+    metadata, then PyPI. Per surface:
+    [license-pipeline.md](../license-pipeline.md)
+- **license_concluded**: the G2 second opinion (directory detection) or a
+  library caller's value; always `hasConcludedLicense`
 - **copyright_text**: Copyright information
   - Source: Pitloom generator (inferred from authors)
 
@@ -179,7 +195,7 @@ The Annotation `statement` (JSON, per field) is the primary machine-readable
 form -- parse it with a standard JSON decoder, no bespoke parsing needed.
 The `comment` string (kept for `format = "comment"`/`"both"`) uses the
 `"Source: X | Field: Y"` pattern above; Pitloom's own parser for that pattern
-is `pitloom.assemble.spdx3.provenance.parse_provenance_value`, reproduced here
+is `pitloom.core.provenance.parse_provenance_value`, reproduced here
 for reference:
 
 ```python

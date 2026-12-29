@@ -23,7 +23,7 @@ from pitloom.extract.ai_model import (
     detect_ai_model_format,
     read_ai_model,
 )
-from pitloom.extract.ai_model.reader import _sniff_format
+from pitloom.messages import code_of
 
 
 def _magic(fmt: AiModelFormat) -> bytes:
@@ -221,20 +221,25 @@ def test_detect_format_bin_without_file_is_unknown() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Magic-byte sniffing (_sniff_format / detect_ai_model_format with real files)
+# Magic-byte sniffing (read_ai_model_header / detect_ai_model_format with real files)
 # ---------------------------------------------------------------------------
 
 
-def test_sniff_gguf_magic(tmp_path: Path) -> None:
-    f = tmp_path / "model.bin"  # wrong extension -- magic wins
-    f.write_bytes(_magic(AiModelFormat.GGUF) + b"\x00" * 20)
-    assert detect_ai_model_format(f) == AiModelFormat.GGUF
-
-
-def test_sniff_fasttext_magic(tmp_path: Path) -> None:
+@pytest.mark.platform
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        AiModelFormat.GGUF,
+        AiModelFormat.FASTTEXT,
+        AiModelFormat.NUMPY,
+        AiModelFormat.HDF5,
+    ],
+)
+def test_sniff_magic_beats_wrong_extension(tmp_path: Path, fmt: AiModelFormat) -> None:
     f = tmp_path / "model.bin"
-    f.write_bytes(_magic(AiModelFormat.FASTTEXT) + b"\x00" * 20)
-    assert detect_ai_model_format(f) == AiModelFormat.FASTTEXT
+    # a GGUF version 3 (off its suffix GGUF needs one); the rest ignore it
+    f.write_bytes(_magic(fmt) + b"\x03" + b"\x00" * 19)
+    assert detect_ai_model_format(f) == fmt
 
 
 def test_sniff_safetensors_magic(tmp_path: Path) -> None:
@@ -253,38 +258,10 @@ def test_sniff_unknown_returns_extension_fallback(tmp_path: Path) -> None:
     assert detect_ai_model_format(f) == AiModelFormat.ONNX
 
 
-def test_sniff_empty_file_falls_back_to_extension(tmp_path: Path) -> None:
+def test_sniff_empty_file_is_not_a_model(tmp_path: Path) -> None:
     f = tmp_path / "model.ftz"
     f.write_bytes(b"")
-    assert detect_ai_model_format(f) == AiModelFormat.FASTTEXT
-
-
-def test_sniff_format_direct_gguf(tmp_path: Path) -> None:
-    f = tmp_path / "x"
-    f.write_bytes(_magic(AiModelFormat.GGUF) + b"\x00" * 5)
-    assert _sniff_format(f) == AiModelFormat.GGUF
-
-
-def test_sniff_format_direct_fasttext(tmp_path: Path) -> None:
-    f = tmp_path / "x"
-    f.write_bytes(_magic(AiModelFormat.FASTTEXT) + b"\x00" * 5)
-    assert _sniff_format(f) == AiModelFormat.FASTTEXT
-
-
-def test_sniff_format_nonexistent_returns_unknown() -> None:
-    assert _sniff_format(Path("/no/such/file")) == AiModelFormat.UNKNOWN
-
-
-def test_sniff_numpy_npy_magic(tmp_path: Path) -> None:
-    f = tmp_path / "array.bin"  # wrong extension -- magic wins
-    f.write_bytes(_magic(AiModelFormat.NUMPY) + b"\x00" * 20)
-    assert detect_ai_model_format(f) == AiModelFormat.NUMPY
-
-
-def test_sniff_hdf5_magic(tmp_path: Path) -> None:
-    f = tmp_path / "model.bin"  # wrong extension -- magic wins
-    f.write_bytes(_magic(AiModelFormat.HDF5) + b"\x00" * 20)
-    assert detect_ai_model_format(f) == AiModelFormat.HDF5
+    assert detect_ai_model_format(f) == AiModelFormat.UNKNOWN
 
 
 # ---------------------------------------------------------------------------
@@ -331,10 +308,12 @@ def test_extract_metadata_file_not_found() -> None:
 
 
 def test_extract_metadata_unsupported_format(tmp_path: Path) -> None:
+    """No reader reads it: the refusal every single-file surface gives."""
     model_file = tmp_path / "model.xyz"
     model_file.write_bytes(b"unknown format")
-    with pytest.raises(ValueError, match="Unsupported model format"):
+    with pytest.raises(ValueError, match="not an AI model file of a supported") as e:
         read_ai_model(model_file)
+    assert code_of(e.value) == "model-wrong-format"
 
 
 # ---------------------------------------------------------------------------

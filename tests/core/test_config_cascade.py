@@ -34,6 +34,7 @@ from typing import Any
 import pytest
 
 from pitloom.assemble import generate_project_sbom
+from pitloom.core import provenance as core_provenance
 from pitloom.core.config import PitloomConfig
 from pitloom.core.config_cascade import (
     ConfigOverrides,
@@ -42,13 +43,22 @@ from pitloom.core.config_cascade import (
     resolve_standalone_config,
 )
 from pitloom.core.provenance import ProvenanceConfig
+from pitloom.logging_config import CODE_ATTR
+from pitloom.messages import CodedValueError, code_of
 
 
-def test_apply_overrides_full() -> None:
-    """Test apply_overrides applies all CLI override parameters."""
+def test_apply_overrides_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test apply_overrides applies all CLI override parameters (a schema a
+    later encoder may register taken as known)."""
+    known = core_provenance.KNOWN_PROVENANCE_SCHEMAS
+    monkeypatch.setattr(
+        core_provenance,
+        "KNOWN_PROVENANCE_SCHEMAS",
+        known | {"https://example.com/schema"},
+    )
     cfg = PitloomConfig()
     prov = ProvenanceConfig(
-        format="fields",
+        format="annotation",
         schema="https://example.com/schema",
         detail="full",
         preserve_source_metadata="always",
@@ -60,25 +70,31 @@ def test_apply_overrides_full() -> None:
             enrich=True,
             extract_file_header=False,
             content_type=True,
-            content_type_method="extension",
+            content_type_detector="extension",
+            license_variant="or-later",
             offline=True,
         ),
     )
-    assert overridden.provenance_format == "fields"
+    assert overridden.provenance_format == "annotation"
     assert overridden.provenance_schema == "https://example.com/schema"
     assert overridden.provenance_detail == "full"
     assert overridden.provenance_preserve_source_metadata == "always"
     assert overridden.enrich_local is True
     assert overridden.extract_file_header is False
     assert overridden.content_type.enabled is True
-    assert overridden.content_type.method == "extension"
+    assert overridden.content_type.detector == "extension"
+    assert overridden.license_variant == "or-later"
     assert overridden.offline is True
 
-    with pytest.raises(ValueError, match="content_type_method must be one of"):
+    with pytest.raises(ValueError, match="^content_type_detector: must be one of"):
         apply_overrides(
             cfg,
-            ConfigOverrides(content_type_method="invalid_method"),
+            ConfigOverrides(content_type_detector="invalid_method"),
         )
+    with pytest.raises(CodedValueError, match="^license_variant: must be one of"):
+        apply_overrides(cfg, ConfigOverrides(license_variant="later"))
+    with pytest.raises(CodedValueError, match="^license_variant: must be one of"):
+        apply_overrides(PitloomConfig(license_variant="later"), ConfigOverrides())
 
 
 # Each boolean override and the PitloomConfig field it lands on. Two fields
@@ -86,11 +102,13 @@ def test_apply_overrides_full() -> None:
 _BOOL_OVERRIDE_TO_CONFIG = {
     "enrich": "enrich_local",
     "extract_file_header": "extract_file_header",
+    "read_dependency_license_files": "read_dependency_license_files",
+    "scan_model_usage": "scan_model_usage",
     "content_type": "content_type_enabled",
     "offline": "offline",
     "pretty": "pretty",
     "describe_relationship": "describe_relationship",
-    "update_registry": "update_registry",
+    "update_id_registry": "update_id_registry",
 }
 
 
@@ -99,9 +117,15 @@ def test_every_config_overrides_field_is_accounted_for() -> None:
     both-ways test below), rather than silently going uncovered."""
     non_bool = {
         "provenance",
-        "content_type_method",
+        "content_type_detector",
+        "license_variant",
         "max_source_metadata_bytes",
+        "max_model_extract_bytes",
+        "max_download_bytes",
         "build_options",
+        "trust_model_files",  # no config key, like build_options
+        "credentials",  # a policy united with the config list, no bool field
+        "provenance_scan",  # no config key: tests/enrich/provenance_kit/
     }
     assert set(_BOOL_OVERRIDE_TO_CONFIG) | non_bool == {
         f.name for f in dataclasses.fields(ConfigOverrides)
@@ -134,9 +158,11 @@ def test_invalid_method_from_the_config_alone_is_rejected() -> None:
     """``apply_overrides`` validates the effective method, not just the
     override, so a hand-built config cannot smuggle one past a caller that
     overrode nothing. Only the public library API can reach this: the TOML
-    reader and the CLI's ``choices=`` both reject it earlier."""
-    with pytest.raises(ValueError, match="content_type_method must be one of"):
-        apply_overrides(PitloomConfig(content_type_method="bogus"), ConfigOverrides())
+    reader and the CLI's ``choices=`` both reject it earlier: a library
+    caller's value, so ``option-invalid``."""
+    with pytest.raises(ValueError, match="^content_type_detector: must be one of") as e:
+        apply_overrides(PitloomConfig(content_type_detector="bogus"), ConfigOverrides())
+    assert code_of(e.value) == "option-invalid"
 
 
 def test_load_config_file_reads_every_key(tmp_path: Path) -> None:
@@ -154,32 +180,32 @@ def test_load_config_file_reads_every_key(tmp_path: Path) -> None:
     assert [creator.name for creator in config.creators] == ["Team"]
 
 
-def test_load_config_file_resolves_ids_file_against_its_own_directory(
+def test_load_config_file_resolves_id_registry_against_its_own_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A relative ``ids-file`` means the same file whatever directory
+    """A relative ``id-registry`` means the same file whatever directory
     Pitloom runs from -- the one beside the config, never the cwd's."""
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     path = config_dir / "pyproject.toml"
-    path.write_text('[tool.pitloom]\nids-file = "ids/loom.json"\n', encoding="utf-8")
+    path.write_text('[tool.pitloom]\nid-registry = "ids/loom.json"\n', encoding="utf-8")
     monkeypatch.chdir(elsewhere)
 
     config = load_config_file(path)
 
-    assert config.ids_file is not None
-    assert Path(config.ids_file) == (config_dir / "ids" / "loom.json").resolve()
+    assert config.id_registry is not None
+    assert Path(config.id_registry) == (config_dir / "ids" / "loom.json").resolve()
 
 
-def test_load_config_file_keeps_an_absolute_ids_file(tmp_path: Path) -> None:
+def test_load_config_file_keeps_an_absolute_id_registry(tmp_path: Path) -> None:
     target = tmp_path / "abs.json"
     path = tmp_path / "pyproject.toml"
     path.write_text(
-        f"[tool.pitloom]\nids-file = {json.dumps(str(target))}\n", encoding="utf-8"
+        f"[tool.pitloom]\nid-registry = {json.dumps(str(target))}\n", encoding="utf-8"
     )
-    assert load_config_file(path).ids_file == str(target)
+    assert load_config_file(path).id_registry == str(target)
 
 
 @pytest.mark.parametrize("shape", ["missing", "directory"])
@@ -201,14 +227,14 @@ def test_load_config_file_fails_for_invalid_toml(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "code"),
     [
-        b"[tool.pitloom\ninvalid",
-        b"\xff\xfe[tool.pitloom]\n",
-        b'[tool.pitloom]\npretty = "yes"\n',
-        b"[tool.pitloom]\nfragment = []\n",
-        b"tool = 3\n",
-        b"[tool]\npitloom = 3\n",
+        (b"[tool.pitloom\ninvalid", "config-malformed"),
+        (b"\xff\xfe[tool.pitloom]\n", "file-unreadable/not-utf8"),
+        (b'[tool.pitloom]\npretty = "yes"\n', "config-invalid"),
+        (b"[tool.pitloom]\nfragment = []\n", "config-invalid"),
+        (b"tool = 3\n", "config-invalid"),
+        (b"[tool]\npitloom = 3\n", "config-invalid"),
     ],
     ids=[
         "invalid-toml",
@@ -219,14 +245,20 @@ def test_load_config_file_fails_for_invalid_toml(tmp_path: Path) -> None:
         "pitloom-int",
     ],
 )
-def test_load_config_file_error_names_the_file(tmp_path: Path, payload: bytes) -> None:
+def test_load_config_file_error_names_the_file(
+    tmp_path: Path, payload: bytes, code: str
+) -> None:
     """Undecodable bytes or a wrong table shape are a ValueError too, never
-    a bare UnicodeDecodeError/AttributeError traceback, and the message says
-    which file."""
+    a bare UnicodeDecodeError/AttributeError traceback; it is coded, and its
+    one ``FILE=`` says which file (never ``config file`` ahead of it)."""
     path = tmp_path / "team.toml"
     path.write_bytes(payload)
-    with pytest.raises(ValueError, match="team.toml"):
+    with pytest.raises(ValueError, match="team.toml") as exc:
         load_config_file(path)
+    assert code_of(exc.value) == code
+    text = str(exc.value)
+    assert text.startswith(f"FILE={path}")
+    assert text.count("FILE=") == 1
 
 
 @pytest.mark.parametrize(
@@ -242,25 +274,31 @@ def test_load_config_file_warns_without_a_pitloom_table(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, content: str, warns: bool
 ) -> None:
     """A named file with no [tool.pitloom] table gives the defaults and one
-    warning (a wrong path must not pass unnoticed); an empty table is a
-    real, empty config and stays quiet."""
+    ``option-no-effect`` warning (a wrong path must not pass unnoticed); an
+    empty table is a real, empty config and stays quiet."""
     path = tmp_path / "team.toml"
     path.write_text(content, encoding="utf-8")
     with caplog.at_level(logging.WARNING):
         assert load_config_file(path) == PitloomConfig()
     named = [r for r in caplog.records if "[tool.pitloom]" in r.getMessage()]
     assert len(named) == int(warns)
+    for record in named:
+        assert getattr(record, CODE_ATTR) == "option-no-effect"
+        assert record.levelno == logging.WARNING
+        assert f"FILE={path}: --config has no [tool.pitloom] table" in (
+            record.getMessage()
+        )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
-def test_load_config_file_ids_file_follows_the_link_not_its_target(
+def test_load_config_file_id_registry_follows_the_link_not_its_target(
     tmp_path: Path,
 ) -> None:
-    """A relative ids-file resolves beside the path the user named."""
+    """A relative id-registry resolves beside the path the user named."""
     real = tmp_path / "real"
     real.mkdir()
     (real / "team.toml").write_text(
-        '[tool.pitloom]\nids-file = "loom.json"\n', encoding="utf-8"
+        '[tool.pitloom]\nid-registry = "loom.json"\n', encoding="utf-8"
     )
     link_dir = tmp_path / "link"
     link_dir.mkdir()
@@ -268,7 +306,7 @@ def test_load_config_file_ids_file_follows_the_link_not_its_target(
 
     config = load_config_file(link_dir / "team.toml")
 
-    assert config.ids_file == str(link_dir / "loom.json")
+    assert config.id_registry == str(link_dir / "loom.json")
 
 
 def test_resolve_standalone_config_uses_only_explicit_sources(
@@ -321,23 +359,16 @@ def test_max_source_metadata_bytes_zero_clears_the_config_cap() -> None:
     assert merged.provenance_max_source_metadata_bytes == 0
 
 
-def test_max_source_metadata_bytes_too_small_warns_once(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with caplog.at_level(logging.WARNING):
-        merged = apply_overrides(
-            PitloomConfig(), ConfigOverrides(max_source_metadata_bytes=-1)
-        )
-    assert merged.provenance_max_source_metadata_bytes == 0
-    assert caplog.text.count("too small") == 1
+def test_max_source_metadata_bytes_too_small_is_an_error() -> None:
+    with pytest.raises(ValueError, match="of at least 8, got an integer 5") as exc:
+        apply_overrides(PitloomConfig(), ConfigOverrides(max_source_metadata_bytes=5))
+    assert code_of(exc.value) == "option-invalid"  # an override is a parameter
 
 
 def _serialisation_signals(sbom_json: str) -> tuple[bool, bool]:
     """(pretty-printed, relationships described) for one SBOM."""
     relationships = [
-        node
-        for node in json.loads(sbom_json)["@graph"]
-        if node.get("type") == "Relationship"
+        node for node in json.loads(sbom_json)["@graph"] if "relationshipType" in node
     ]
     assert relationships, "fixture must produce relationships to describe"
     return "\n  " in sbom_json, any("description" in r for r in relationships)

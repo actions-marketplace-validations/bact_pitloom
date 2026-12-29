@@ -11,6 +11,8 @@ See also:
 - :mod:`tests.core.test_loom_registry` for registry and script file / generates tests.
 """
 
+# pylint: disable=protected-access
+
 from __future__ import annotations
 
 import json
@@ -27,20 +29,19 @@ from pitloom.core.models import _ID_COUNTERS
 from .conftest import _relationships
 
 
-def test_get_caller_info_exception_logs_and_returns_fallback(
+def test_get_caller_exception_logs_and_gives_no_caller(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """When inspect.stack() itself raises, _get_caller_info() catches it,
+    """When inspect.stack() itself raises, _get_caller() catches it,
     logs via warn_once() (WARNING the first time in this process, DEBUG
-    after), and returns the same fallback."""
+    after), and gives no caller."""
     with patch(
         "pitloom._loom_caller.inspect.stack", side_effect=RuntimeError("no frames")
     ):
         with caplog.at_level(logging.DEBUG, logger="pitloom.loom"):
-            # pylint: disable=protected-access
-            result = _loom_active_run._get_caller_info()
+            result = _loom_active_run._get_caller()
 
-    assert result == "Source: unknown | Method: inspect_caller (tool: pitloom.loom)"
+    assert result is None
     assert any("caller info" in r.message for r in caplog.records)
 
 
@@ -197,10 +198,9 @@ def test_loom_run_clears_id_counters_on_success() -> None:
     """A ``loom.Run``'s ``doc_uuid`` is a fresh ``uuid4`` per run (unlike
     the deterministic doc_uuids other document builders use), so nothing
     will ever revisit it to clear stale ``_ID_COUNTERS`` entries the way
-    those builders' "clear right before reuse" pattern does. Regression
-    test: ``Run.__exit__`` must explicitly clear its run's counters, or
-    every run leaks its ``_ID_COUNTERS`` entries for the rest of the
-    process."""
+    those builders' "clear right before reuse" pattern does.
+    ``Run.__exit__`` must explicitly clear its run's counters, or every run
+    leaks its ``_ID_COUNTERS`` entries for the rest of the process."""
     with tempfile.TemporaryDirectory() as tmpdir:
         output_file = Path(tmpdir) / "test_fragment_counters.json"
 

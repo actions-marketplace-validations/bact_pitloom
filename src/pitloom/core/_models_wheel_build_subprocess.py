@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import subprocess  # nosec B404
 import sys
 import time
@@ -42,8 +41,17 @@ from pitloom.core._models_wheel_build_kill import (
     kill_leftover_descendants,
     kill_process_tree,
 )
-from pitloom.core._models_wheel_types import BUILD_LOG_PREFIX
 from pitloom.core.build_signals import TerminationGuard
+from pitloom.core.optional_libraries import BUILD, missing
+from pitloom.core.terminal_text import terminal_text
+from pitloom.log_masking import masked_lines
+from pitloom.messages import BUILD_FRAME
+from pitloom.messages.build import (
+    BUILD_EXIT_LINE,
+    BUILD_INTERPRETER_LINE,
+    BUILD_WHEEL_COUNT_LINE,
+    build_error,
+)
 
 log = logging.getLogger(__name__)
 
@@ -56,11 +64,6 @@ _LOG_FILE_NAME = "build.log"
 _WAIT_SLICE_SECONDS = 0.25
 
 _LOG_TAIL_BYTES = 8192
-_MESSAGE_MAX_CHARS = 200
-
-# CSI escape sequences (colours, cursor moves), then any other C0/C1 control.
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class BuildTimeoutError(Exception):
@@ -70,16 +73,14 @@ class BuildTimeoutError(Exception):
     *tree_terminated* is whether the kill was confirmed: false when a
     process in the tree was still alive after the kill (or, on Windows,
     ``taskkill`` could not report success).
+
+    No text of its own: the caller says ``build-timeout``'s line from these.
     """
 
     def __init__(self, timeout: int, *, tree_terminated: bool) -> None:
-        super().__init__(f"build timed out after {timeout}s")
+        super().__init__()
         self.timeout: int = timeout
         self.tree_terminated: bool = tree_terminated
-
-
-class BuildSubprocessError(Exception):
-    """The build process finished but did not produce exactly one wheel."""
 
 
 def build_wheel_command(
@@ -116,14 +117,15 @@ def run_build_subprocess(
     :class:`~pitloom.core.build_signals.TerminationSignal`
     when *termination* records a signal before the build has finished
     (likewise),
-    :class:`BuildSubprocessError` on a non-zero exit or when the output
-    directory holds anything other than exactly one wheel, and
-    :class:`RuntimeError` when PyPA ``build`` or the interpreter path is
-    unavailable.
+    :class:`~pitloom.messages.build.BuildFailedError` (``build-failed``)
+    when the interpreter path is unavailable, on a non-zero exit, or when
+    the output directory holds anything other than exactly one wheel, and
+    :class:`~pitloom.messages.CodedImportError` (``library-missing``) when
+    PyPA ``build`` is not installed.
     """
     _require_build_package()
     if not sys.executable:
-        raise RuntimeError("cannot locate the Python interpreter to run PyPA 'build'")
+        raise build_error(BUILD_INTERPRETER_LINE, dir=project_dir)
 
     out_dir = work_dir / _OUT_DIR_NAME
     tmp_dir = work_dir / _TMP_DIR_NAME
@@ -148,29 +150,31 @@ def run_build_subprocess(
         raise
     if returncode != 0:
         tail = _debug_log_tail(log_path)
-        raise BuildSubprocessError(
-            f"build exited with code {returncode}: {_last_message_line(tail)}"
+        raise build_error(
+            BUILD_EXIT_LINE,
+            dir=project_dir,
+            exit_code=returncode,
+            output=_last_message_line(tail),
         )
     wheels = sorted(out_dir.glob("*.whl"))
     if len(wheels) != 1:
         _debug_log_tail(log_path)
-        raise BuildSubprocessError(
-            f"build produced {len(wheels)} wheels, expected exactly 1"
-        )
+        raise build_error(BUILD_WHEEL_COUNT_LINE, dir=project_dir, number=len(wheels))
     return wheels[0]
 
 
 def _require_build_package() -> None:
-    """Raise :class:`RuntimeError` unless PyPA ``build`` is importable.
+    """Raise the ``library-missing`` error unless PyPA ``build`` is
+    importable.
 
     Checked here: in the child, a missing module is just exit code 1.
     """
-    spec = find_spec("build")
+    spec = find_spec(BUILD.module)
     # A namespace package (no origin) is a bare "build/" directory on
     # sys.path, e.g. setuptools' output dir in the cwd -- not PyPA build,
     # and the child (cwd=work_dir) would not see it anyway.
     if spec is None or spec.origin is None:
-        raise RuntimeError("PyPA 'build' is not installed -- install pitloom[build]")
+        raise missing(BUILD)
 
 
 def _child_env(tmp_dir: Path) -> dict[str, str]:
@@ -226,7 +230,7 @@ def _run_with_timeout(
             # Unconditional, not only while the direct child still runs: it
             # may exit just after the deadline and leave grandchildren behind.
             terminated = kill_process_tree(proc)
-            raise BuildTimeoutError(timeout, tree_terminated=terminated)
+            raise BuildTimeoutError(timeout=timeout, tree_terminated=terminated)
         kill_leftover_descendants(proc)
         return returncode
 
@@ -291,7 +295,10 @@ def _start_process(
 
 
 def _read_log_tail(log_path: Path) -> list[str]:
-    """Return the lines of at most the last 8 KiB of *log_path*.
+    """Return the lines of at most the last 8 KiB of *log_path*, masked
+    whole before they are split (:func:`~pitloom.log_masking.masked_lines`),
+    so a password holding a line break is not left in pieces, whichever
+    line is logged or shown.
 
     Seeks from the end rather than reading the whole log. A partial first
     line (cut by the 8 KiB window) is dropped when more lines follow.
@@ -303,24 +310,18 @@ def _read_log_tail(log_path: Path) -> list[str]:
             data = log_file.read(_LOG_TAIL_BYTES)
     except OSError:
         return []
-    lines = data.decode("utf-8", errors="replace").splitlines()
+    lines = masked_lines(data.decode("utf-8", errors="replace"))
     if size > _LOG_TAIL_BYTES and len(lines) > 1:
         lines = lines[1:]
     return lines
 
 
-def _clean_line(line: str) -> str:
-    """*line* without ANSI sequences or control characters."""
-    return _CONTROL_CHARS_RE.sub("", _ANSI_CSI_RE.sub("", line)).strip()
-
-
 def _last_message_line(lines: list[str]) -> str:
-    """The last non-empty cleaned line, capped for a one-line WARNING:."""
+    """The last non-empty cleaned line, whole: the ``output`` field masks,
+    cuts and escapes it."""
     for line in reversed(lines):
-        cleaned = _clean_line(line)
+        cleaned = terminal_text(line)
         if cleaned:
-            if len(cleaned) > _MESSAGE_MAX_CHARS:
-                return cleaned[: _MESSAGE_MAX_CHARS - 3] + "..."
             return cleaned
     return "(no output)"
 
@@ -330,8 +331,11 @@ def _debug_log_tail(log_path: Path) -> list[str]:
 
     Every line carries the prefix, so a raw ``::`` line from the build
     never starts a line a GitHub runner would read as a workflow command.
+    Lines empty after cleaning are skipped.
     """
     lines = _read_log_tail(log_path)
     for line in lines:
-        log.debug("%sbuild output: %s", BUILD_LOG_PREFIX, _clean_line(line))
+        cleaned = terminal_text(line)
+        if cleaned:
+            log.debug("%sbuild output: %s", BUILD_FRAME.render({}), cleaned)
     return lines

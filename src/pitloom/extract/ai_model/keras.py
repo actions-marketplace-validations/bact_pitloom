@@ -8,12 +8,16 @@
 The ``.keras`` format introduced in Keras 3 is a ZIP archive containing:
 
 - ``metadata.json`` -- Keras version and save timestamp.
-- ``config.json``   -- Full model architecture (class name, layer configs).
+- ``config.json``   -- Full model architecture (class name, layer configs)
+  and the compile settings (optimizer, loss, metrics).
 - ``model.weights.h5`` -- Weights stored in HDF5 (not read here).
 
 The file starts with the standard ZIP magic ``PK\\x03\\x04`` which is shared
 with other ZIP-based formats (PyTorch, etc.), so format detection relies on
 the ``.keras`` extension rather than magic-byte sniffing.
+
+The JSON members are parsed by :mod:`pitloom.extract.ai_model.keras_config`,
+with the config parsing the HDF5 reader shares.
 
 For legacy Keras v1/v2 models stored in HDF5 (``.h5``/``.hdf5``) use
 :func:`pitloom.extract.ai_model.hdf5.read_hdf5` instead.
@@ -25,84 +29,56 @@ References:
 
 from __future__ import annotations
 
-import json
 import logging
 import zipfile
 from pathlib import Path
-from typing import Any
 
 from pitloom.core.ai_metadata import AiModelFormat, AiModelFormatInfo, AiModelMetadata
-from pitloom.extract._extract_utils import (
-    record_dict_field_provenance,
-    sanitize_provenance_text,
+from pitloom.core.claim.technique_names import TECHNIQUE_FORMAT_IMPLIED
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.legacy_entry import record_claim
+from pitloom.core.model_keys import MODEL_FORMAT_VERSION_KEY
+from pitloom.core.quote_source import quote_source
+from pitloom.core.source_metadata import source_metadata
+from pitloom.extract.ai_model._content_claims import content_source, inferred_claim
+from pitloom.extract.ai_model.archive_member import (
+    open_model_zip,
+    record_archive_contents,
 )
+from pitloom.extract.ai_model.keras_config import (
+    CONFIG_FIELDS,
+    CONFIG_MEMBER,
+    METADATA_FIELDS,
+    METADATA_MEMBER,
+    KerasFields,
+    member_json,
+    read_config,
+    read_metadata,
+)
+from pitloom.extract.ai_model.limits import ModelLimitExceeded
+from pitloom.logging_config import loggable
 
 log = logging.getLogger(__name__)
 
 
-def _parse_model_config(
-    config_data: dict[str, Any],
-    source: str,
-    hyperparameters: dict[str, Any],
-    inputs: list[dict[str, Any]],
-    provenance: dict[str, str],
-) -> tuple[str | None, str | None]:
-    """Parse ``config.json`` from a ``.keras`` archive.
-
-    Extracts:
-
-    - ``class_name`` -> ``type_of_model`` (returned)
-    - ``config.name`` -> ``name`` (returned)
-    - Scalar entries of ``config`` (excluding ``name``, ``layers``, ``dtype``)
-      -> ``hyperparameters`` (updated in-place)
-    - ``build_config.input_shape``
-      -> ``inputs`` (updated in-place)
-    - Per-field source paths -> ``provenance`` (updated in-place)
-
-    Args:
-        config_data: Parsed JSON object from ``config.json``.
-        source: Provenance source string (e.g. ``"Source: model.keras"``).
-        hyperparameters: Updated in-place with scalar config entries.
-        inputs: Updated in-place with extracted input shape entries.
-        provenance: Updated in-place with per-field source descriptions.
-
-    Returns:
-        Tuple of ``(type_of_model, name)``.
-    """
-    type_of_model: str | None = config_data.get("class_name") or None
-    name: str | None = None
-
-    if type_of_model:
-        provenance["type_of_model"] = f"{source} | Field: config.class_name"
-
-    config = config_data.get("config", {})
-    if isinstance(config, dict):
-        name = config.get("name") or None
-        if name:
-            provenance["name"] = f"{source} | Field: config.config.name"
-        for key, val in config.items():
-            if key in ("name", "layers", "dtype"):
-                continue
-            if isinstance(val, (int, float, bool, str)):
-                hyperparameters[key] = val
-        # Exact per-key provenance: each hyperparameter under ``config.config.``.
-        record_dict_field_provenance(
-            provenance,
-            "hyperparameters",
-            hyperparameters,
-            source,
-            location_prefix="config.config.",
+def _read_members(zf: zipfile.ZipFile, fields: KerasFields) -> None:
+    """Read the archive structure and the JSON members of *zf* into
+    *fields*; a member that does not parse is one warning, and the other is
+    still read."""
+    names = zf.namelist()
+    fields.natives.update(
+        record_archive_contents(
+            names, fields.label, fields.properties, fields.provenance
         )
-
-    # Input shape from top-level build_config.
-    build_config = config_data.get("build_config", {})
-    if isinstance(build_config, dict):
-        input_shape = build_config.get("input_shape")
-        if input_shape is not None:
-            inputs.append({"shape": input_shape})
-            provenance["inputs"] = f"{source} | Field: config.build_config.input_shape"
-
-    return type_of_model, name
+    )
+    if METADATA_MEMBER in names:
+        meta = member_json(zf, METADATA_MEMBER, METADATA_FIELDS)
+        if meta is not None:
+            read_metadata(meta, fields)
+    if CONFIG_MEMBER in names:
+        config_data = member_json(zf, CONFIG_MEMBER, CONFIG_FIELDS)
+        if config_data is not None:
+            read_config(config_data, fields)
 
 
 def read_keras(model_path: Path) -> AiModelMetadata:
@@ -113,12 +89,18 @@ def read_keras(model_path: Path) -> AiModelMetadata:
 
     Reads:
 
+    - The ZIP structure: member names -> ``properties["archive_content"]``,
+      their number -> ``properties["archive_member_count"]``.
     - ``metadata.json``: ``keras_version`` ->
-      :attr:`~AiModelMetadata.version`; ``date_saved`` -> properties.
+      :attr:`~AiModelMetadata.framework_version`; ``date_saved`` -> properties.
     - ``config.json``: ``class_name`` ->
-      :attr:`~AiModelMetadata.type_of_model`; ``config.name`` ->
-      :attr:`~AiModelMetadata.name`; scalar config entries ->
-      hyperparameters; ``build_config.input_shape`` -> inputs.
+      :attr:`~AiModelMetadata.type_of_model`; ``config.name`` (else
+      ``config.model_name``) -> :attr:`~AiModelMetadata.name`; scalar config
+      entries -> hyperparameters; the number of ``config.layers`` ->
+      ``properties["layer_count"]``; the input shape (an ``InputLayer``'s
+      ``batch_shape``, else a layer's or the model's
+      ``build_config.input_shape``) -> inputs; ``compile_config``'s
+      optimizer, loss and metrics -> properties.
 
     Args:
         model_path: Path to a ``.keras`` file.
@@ -127,66 +109,55 @@ def read_keras(model_path: Path) -> AiModelMetadata:
         AiModelMetadata with available fields populated.
 
     Raises:
-        ValueError: If the file is not a valid ``.keras`` archive.
+        ValueError: If the file is not a valid ``.keras`` archive, or a
+            member cannot be extracted.
+        pitloom.extract.ai_model.limits.ModelLimitExceeded: The archive or one
+            of its members is over a bound.
     """
-    source = f"Source: {sanitize_provenance_text(model_path.name)}"
-    # .keras is always Keras v3 native format
-    format_version = "v3"
-    framework = "keras"
-    framework_version: str | None = None
-    name: str | None = None
-    type_of_model: str | None = None
-    hyperparameters: dict[str, Any] = {}
-    properties: dict[str, str] = {}
-    inputs: list[dict[str, Any]] = []
-    provenance: dict[str, str] = {}
-
+    fields = KerasFields(model_path.name)
     try:
-        with zipfile.ZipFile(str(model_path), "r") as zf:
-            names = zf.namelist()
-
-            if "metadata.json" in names:
-                meta = json.loads(zf.read("metadata.json"))
-                # keras_version is the Keras library version, not the model version.
-                framework_version = meta.get("keras_version") or None
-                if framework_version:
-                    provenance["framework_version"] = (
-                        f"{source} | Field: metadata.json keras_version"
-                    )
-                date_saved = meta.get("date_saved") or None
-                if date_saved:
-                    properties["date_saved"] = date_saved
-                    provenance["properties.date_saved"] = (
-                        f"{source} | Field: metadata.json date_saved"
-                    )
-
-            if "config.json" in names:
-                config_data = json.loads(zf.read("config.json"))
-                type_of_model, name = _parse_model_config(
-                    config_data, source, hyperparameters, inputs, provenance
-                )
-
+        with open_model_zip(model_path) as zf:
+            _read_members(zf, fields)
+    except ModelLimitExceeded:
+        raise
     except zipfile.BadZipFile as exc:
         raise ValueError(
-            f"Failed to read Keras file {model_path}: not a valid ZIP archive"
+            f"Failed to read Keras file {quote_source(model_path)}: "
+            "not a valid ZIP archive"
         ) from exc
-    # pylint: disable=broad-exception-caught
     except Exception as exc:
-        log.debug("Failed to read Keras file %s: %s", model_path, exc)
-        raise ValueError(f"Failed to read Keras file {model_path}: {exc}") from exc
-
+        reraise_internal(exc)
+        log.debug(
+            "Failed to read Keras file %s: %s",
+            loggable(str(model_path)),
+            loggable(str(exc)),
+        )
+        raise ValueError(
+            f"Failed to read Keras file {quote_source(model_path)}: {exc}"
+        ) from exc
+    # A ``.keras`` archive is always the Keras v3 native format; no member
+    # states it.
+    record_claim(
+        fields.provenance,
+        inferred_claim(
+            MODEL_FORMAT_VERSION_KEY,
+            content_source(fields.label),
+            TECHNIQUE_FORMAT_IMPLIED,
+        ),
+    )
     return AiModelMetadata(
         format_info=AiModelFormatInfo(
             file_name=model_path.name,
             model_format=AiModelFormat.KERAS,
-            format_version=format_version,
-            framework=framework,
-            framework_version=framework_version,
+            format_version="v3",
+            framework="keras",
+            framework_version=fields.framework_version,
         ),
-        name=name,
-        type_of_model=type_of_model,
-        hyperparameters=hyperparameters,
-        properties=properties,
-        inputs=inputs,
-        provenance=provenance,
+        name=fields.name,
+        type_of_model=fields.type_of_model,
+        hyperparameters=fields.hyperparameters,
+        properties=fields.properties,
+        **source_metadata(fields.properties, fields.natives),
+        inputs=fields.inputs,
+        provenance=fields.provenance,
     )

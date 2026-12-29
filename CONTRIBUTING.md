@@ -1,6 +1,6 @@
 ---
 Created: 2026-07-08
-Last-Modified: 2026-08-10
+Last-Modified: 2026-11-05
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -44,7 +44,8 @@ We use GitHub issues to track all bugs and feature requests.
 - Fork the repository and create your branch off `main`.
 - Keep changes focused and scoped to a single concern.
 - Write descriptive commit messages explaining user impact, not just
-  implementation details (see [How to Write a Git Commit Message][commit-guide]).
+  implementation details (see [How to Write a Git Commit
+  Message][commit-guide]).
 - All commits **must be signed off** to certify compliance with the
   [*Developer Certificate of Origin (DCO)*][dco]:
 
@@ -53,7 +54,9 @@ We use GitHub issues to track all bugs and feature requests.
   ```
 
 - Update `CHANGELOG.md` for user-visible changes, following
-  [Keep a Changelog].
+  [Keep a Changelog]: one short entry per change (the PR holds the detail),
+  entries in each section sorted by PR number. Older releases are in
+  `CHANGELOG-archive.md`.
 
 [commit-guide]: https://chris.beams.io/posts/git-commit/
 [dco]: https://bestpractices.linuxfoundation.org/ip/contribution-mechanisms-dco.html
@@ -92,11 +95,21 @@ uv sync --group dev
 
 ### 2. Testing
 
-Run the test suite with `pytest`:
+Build the LicenseID licence database once (the licence-text detection
+tests skip or fail without it; a declared licence value is read without
+it), then run the test suite with `pytest`:
 
 ```bash
+licenseid update --source packaged
 pytest
 ```
+
+The build is offline, from the SPDX License List the `licenseid` wheel
+ships. Rebuild it after upgrading `licenseid`: a database an older release
+built gives `WARNING: licenseid: database: build ... outdated`.
+
+The conformance tests (`tests/conformance/`) need the `conformance` group,
+which the `test` and `dev` groups include.
 
 ### 3. Code quality
 
@@ -108,16 +121,23 @@ Formatting, linting, and strict type checking form part of the project's
 quality gate and must pass before opening a pull request:
 
 ```bash
-# Format & lint with Ruff
-ruff format
-ruff check src/ tests/
+# Format and lint
+ruff format examples/ src/ tests/
+ruff check examples/ src/ tests/
+flake8 examples/ src/ tests/
+pylint examples/ src/ tests/ tests/*/
 
-# Type-checking & strict linting
-mypy src/
-pyright src/
-pyrefly check src/
-pylint src/
+# Type checking
+mypy examples/ src/ tests/
+pyright examples/ src/ tests/
+pyrefly check examples/ src/ tests/
+
+# Security
+bandit -r src/pitloom
 ```
+
+CI runs these commands, with `ruff format --check` for formatting and
+Bandit in its own workflow (`bandit.yaml`).
 
 [pep8]: https://peps.python.org/pep-0008/
 
@@ -148,7 +168,7 @@ Internal, AI-agent-facing design and implementation notes live under
 - [Metadata provenance][provenance-doc] — Provenance tracking design.
 - [Release checklist][release-doc] — Maintainer-facing steps for cutting
   a release, including verifying the wheel-embedded SBOM on the actual
-  PyPI-published artifact.
+  PyPI-published artefact.
 - Browse the [design/](working-docs/design/) and
   [implementation/](working-docs/implementation/) directories for the full
   documentation set.

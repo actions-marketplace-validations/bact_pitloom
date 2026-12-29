@@ -23,14 +23,87 @@ file-discovery module, sharing the same ``flit_core.config.read_flit_config``
 from __future__ import annotations
 
 import logging
+from functools import partial
 from pathlib import Path
+from typing import Any, cast
+
+from pitloom.core import claim as cm
+from pitloom.core.field_origin import backend_tool
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.legacy_entry import claims_entry
+from pitloom.extract.project._setup_cfg_directives import (
+    listed_file_readable,
+    project_file_source,
+)
+from pitloom.extract.python_parse import parse_source, with_room_to_parse_files
+from pitloom.messages import emit
+from pitloom.messages.dynamic_fields import DYNAMIC_FIELD_UNUSABLE, FLIT_FAILED_LINE
 
 log = logging.getLogger(__name__)
 
 
+def _version_files_inside(files: list[Path], project_dir: Path) -> bool:
+    """Whether flit-core may read each of *files* (under *project_dir*,
+    named relative to it): none that exists is outside it, not a regular
+    file or over the cap
+    (:func:`~pitloom.extract.project._setup_cfg_directives.listed_file_readable`,
+    which warns about it); flit-core decodes them itself (PEP 263)."""
+    return all(
+        listed_file_readable(
+            project_dir, path.relative_to(project_dir).as_posix(), "tool.flit.module"
+        )
+        for path in files
+    )
+
+
+def _version_file(module: Any) -> Path:
+    """The file of flit-core's *module* (a ``flit_core.common.Module``)
+    whose ``__version__`` flit-core takes: the last of its version files
+    with a literal assignment (later ones take precedence, as
+    ``get_docstring_and_version_via_ast`` reads them), by flit-core's own
+    test of the assignment; the last file when none has one."""
+    # pylint: disable-next=import-outside-toplevel
+    from flit_core.common import is_version_str_assignment
+
+    files: list[Path] = list(module.version_files)
+    found = files[-1]
+    for path in files:
+        tree = parse_source(path.read_bytes(), path.name)
+        if any(is_version_str_assignment(child) for child in tree.body):
+            found = path
+    return found
+
+
+def _flit_claim(
+    field: str, path: Path, project_dir: Path, technique: str, tool: str
+) -> str:
+    """The entry of *field* that flit-core read from the module file *path*
+    by *technique* (``module-attribute`` at ``__version__``,
+    ``module-docstring``), *tool* the program."""
+    label = path.relative_to(project_dir).as_posix()
+    location = None
+    if technique == cm.TECHNIQUE_MODULE_ATTRIBUTE:
+        location = "__version__"
+    return claims_entry(
+        cm.Claim(
+            field=field,
+            source=project_file_source(label, project_dir, location),
+            asserter=cm.ORIGINATOR,
+            method=cm.PARSED,
+            technique=technique,
+            tool=tool,
+            basis=cm.DECLARED,
+        )
+    )
+
+
 def resolve_flit_dynamic_metadata(
-    pyproject_path: Path, dynamic_fields: list[str], *, quiet: bool = False
-) -> dict[str, str]:
+    pyproject_path: Path,
+    dynamic_fields: list[str],
+    *,
+    quiet: bool = False,
+    said: set[str] | None = None,
+) -> dict[str, tuple[str, str]]:
     """Resolve Flit's dynamic ``version``/``description`` fields.
 
     Uses flit-core's own ``read_flit_config()`` + ``Module`` +
@@ -50,9 +123,11 @@ def resolve_flit_dynamic_metadata(
     AST-resolvable is left unresolved (falls through to the caller's
     generic heuristic) rather than resolved by running project code.
 
-    Returns a ``{field: value}`` mapping for whichever of ``"version"``/
-    ``"description"`` were both requested (in *dynamic_fields*) and
-    successfully resolved via the AST scan -- an empty dict on any
+    Returns a ``{field: (value, entry)}`` mapping for whichever of
+    ``"version"``/``"description"`` were both requested (in
+    *dynamic_fields*) and successfully resolved via the AST scan, *entry*
+    the claim that the module file (``package-file``) states it, read by
+    flit-core (``Tool``) -- an empty dict on any
     failure (not a Flit project, malformed config, module not found, or
     an AST-unresolvable dynamic field), logged as a ``WARNING:`` rather
     than raised, since the caller falls back to its own generic
@@ -60,34 +135,73 @@ def resolve_flit_dynamic_metadata(
 
     ``quiet`` suppresses this resolution's own ``WARNING:`` line (default
     ``False``) -- for a caller re-reading the same file a second time; see
-    :func:`pitloom.extract.project.read_project`'s own ``quiet``.
+    :func:`pitloom.extract.project.read_project`'s own ``quiet``. *said*
+    gets the fields that line tells of, *quiet* or not.
     """
     wanted = [f for f in ("version", "description") if f in dynamic_fields]
     if not wanted:
         return {}
 
-    # pylint: disable=import-outside-toplevel
+    # pylint: disable-next=import-outside-toplevel
     from flit_core.common import Module, get_docstring_and_version_via_ast
+
+    # pylint: disable-next=import-outside-toplevel
     from flit_core.config import read_flit_config
+
+    # pylint: disable-next=import-outside-toplevel
     from flit_core.versionno import normalise_version
 
+    project_dir = pyproject_path.parent.absolute()
     try:
-        loaded_cfg = read_flit_config(pyproject_path)
-        module = Module(loaded_cfg.module, pyproject_path.parent)
-        docstring, version = get_docstring_and_version_via_ast(module)
+        # flit-core's LoadedConfig starts with module = None;
+        # read_flit_config always sets it.
+        module = Module(
+            cast("str", read_flit_config(pyproject_path).module), project_dir
+        )
+        if not _version_files_inside(module.version_files, project_dir):
+            return {}
+        docstring, version = with_room_to_parse_files(
+            partial(get_docstring_and_version_via_ast, module), module.version_files
+        )
+        version_path = _version_file(module)
     # pylint: disable-next=broad-exception-caught
     except Exception as exc:
+        reraise_internal(exc)
+        (said if said is not None else set()).update(wanted)
         if not quiet:
-            log.warning(
-                "Flit dynamic metadata resolution failed for %s: %s",
-                pyproject_path,
-                exc,
+            emit(
+                log,
+                DYNAMIC_FIELD_UNUSABLE,
+                logging.WARNING,
+                line=FLIT_FAILED_LINE,
+                file=pyproject_path,
+                failure=exc,
             )
         return {}
 
-    result: dict[str, str] = {}
+    tool = backend_tool("flit-core")
+    result: dict[str, tuple[str, str]] = {}
     if "version" in wanted and version:
-        result["version"] = normalise_version(version)
+        result["version"] = (
+            normalise_version(version),
+            _flit_claim(
+                "version",
+                version_path,
+                project_dir,
+                cm.TECHNIQUE_MODULE_ATTRIBUTE,
+                tool,
+            ),
+        )
     if "description" in wanted and docstring and docstring.strip():
-        result["description"] = docstring.lstrip().splitlines()[0]
+        # The docstring is the last version file's (flit-core's loop).
+        result["description"] = (
+            docstring.lstrip().splitlines()[0],
+            _flit_claim(
+                "description",
+                module.version_files[-1],
+                project_dir,
+                cm.TECHNIQUE_MODULE_DOCSTRING,
+                tool,
+            ),
+        )
     return result

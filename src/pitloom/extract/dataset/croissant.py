@@ -23,11 +23,26 @@ Generic I/O and string utilities live in :mod:`pitloom.extract._extract_utils`.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from pitloom.core.dataset_metadata import DatasetMetadata
-from pitloom.extract._extract_utils import fetch_json, get_first, to_str_list
+from pitloom.core.dataset_metadata import (
+    DATASET_CREATOR_KEY,
+    DATASET_TYPE_KEY,
+    DatasetMetadata,
+)
+from pitloom.core.internal_error import InternalError
+from pitloom.core.quote_source import quote_source
+from pitloom.core.source_path import single_file_source
+from pitloom.core.untrusted_text import escape_lone_surrogates_in
+from pitloom.extract._extract_utils import fetch_json, first_key, get_first
+from pitloom.extract.dataset._claims import (
+    ValuePath,
+    dataset_claim,
+    record_dataset_claim,
+    record_dataset_word,
+)
 from pitloom.extract.dataset.croissant_key import (
     CREATOR_KEYS,
     DATA_TYPE_KEYS,
@@ -39,266 +54,304 @@ from pitloom.extract.dataset.croissant_key import (
     RAI_COLLECTION_KEYS,
     RAI_PREPROCESSING_KEYS,
     RAI_SENSITIVITY_KEYS,
-    RECORD_SET_KEYS,
     SCHEMA_TYPE_TO_DATASET_TYPE,
-    TOTAL_ITEMS_KEYS,
     URL_KEYS,
     VERSION_KEYS,
 )
+from pitloom.extract.dataset.licence import (
+    CROISSANT_FILE,
+    LICENSE_FIELD,
+    apply_dataset_licence,
+    dataset_licence,
+)
+from pitloom.extract.dataset.values import (
+    stated_items,
+    stated_name_at,
+    stated_text,
+    stated_texts,
+    stated_texts_split,
+    stated_url,
+    stated_version,
+    text_of,
+)
+from pitloom.messages import CodedValueError
+from pitloom.messages.datasets import (
+    DATASET_NAME_MISSING,
+    NAME_ABSENT_LINE,
+    NAME_NOT_TEXT_LINE,
+)
+from pitloom.messages.files import Cap
+from pitloom.messages.text import warn_lone_surrogates
+
+log = logging.getLogger(__name__)
+
+#: Most levels of arrays and objects a Croissant file may nest: real files
+#: nest about ten. Checked before parsing, so a file is read or refused the
+#: same on every Python version.
+CROISSANT_MAX_NESTING = 64
+
+CROISSANT_NESTING_CAP = Cap(CROISSANT_MAX_NESTING, "level", "Croissant-nesting")
 
 
-def _extract_creator_name(value: Any) -> str | None:
-    """Extract a plain name string from a ``schema:creator`` value.
+def _sensitivity(value: Any, source: str = "Croissant") -> tuple[str | None, bool]:
+    """A RAI sensitivity value (text, a boolean, ``0`` or ``1``) as
+    ``"yes"``, ``"no"``, or ``"noAssertion"`` (other text), and whether
+    *value* writes that word itself (in any case).
 
-    The value may be a ``dict`` with a ``name`` key (``Person`` or
-    ``Organization`` node), a list of such dicts (first entry taken), or a
-    plain string.
+    The word is ``None`` when *value* is ``None`` or blank, and, with one
+    ``WARNING:``, when it is of another type.
     """
-    if value is None:
-        return None
-    if isinstance(value, list):
-        value = value[0] if value else None
-    if isinstance(value, dict):
-        name = get_first(value, "name", "sc:name", "schema:name")
-        return str(name) if name else None
-    return str(value) if value else None
+    if isinstance(value, bool) or (isinstance(value, int) and value in (0, 1)):
+        value = str(value)
+    s = stated_text(value, source, "rai:personalSensitiveInformation")
+    if s is None:
+        return None, False
+    s = s.lower()
+    if s in ("yes", "no"):
+        return s, True
+    if s in ("true", "1"):
+        return "yes", False
+    if s in ("false", "0"):
+        return "no", False
+    return "noAssertion", False
 
 
-def _normalize_sensitivity(value: Any) -> str | None:
-    """Map a free-text RAI sensitivity value to
-    ``"yes"``, ``"no"``, or ``"noAssertion"``.
+class _At(NamedTuple):
+    """The place of a node of the document: its *key* (or place in a list)
+    in the node *above* it; the top has no place."""
 
-    Returns ``None`` when *value* is ``None`` or empty.
-    """
-    if value is None:
-        return None
-    s = str(value).strip().lower()
-    if not s:
-        return None
-    if s in ("yes", "true", "1"):
-        return "yes"
-    if s in ("no", "false", "0"):
-        return "no"
-    return "noAssertion"
+    above: _At | None
+    key: str | int
+
+    def path(self) -> ValuePath:
+        """The keys from the top to here."""
+        keys: list[str | int] = []
+        at: _At | None = self
+        while at is not None:
+            keys.append(at.key)
+            at = at.above
+        return tuple(reversed(keys))
 
 
-def _collect_data_types(obj: Any) -> list[str]:
-    """Recursively collect all ``dataType`` values from a nested structure."""
-    results: list[str] = []
-    if isinstance(obj, dict):
-        for key, val in obj.items():
-            if key in DATA_TYPE_KEYS:
-                if isinstance(val, str):
-                    results.append(val)
+def _data_type_values(obj: Any) -> list[tuple[Any, _At]]:
+    """Every ``dataType`` value in *obj* and its place, in document order,
+    a list's items one by one. Walked with an explicit stack, so no nesting
+    depth the JSON parser accepts can exhaust Python's recursion limit."""
+    found: list[tuple[Any, _At]] = []
+    stack: list[tuple[Any, _At | None]] = [(obj, None)]
+    while stack:
+        node, at = stack.pop()
+        children: list[tuple[Any, _At | None]] = []
+        if isinstance(node, dict):
+            for key, val in node.items():
+                here = _At(at, key)
+                if key not in DATA_TYPE_KEYS:
+                    children.append((val, here))
                 elif isinstance(val, list):
-                    results.extend(v for v in val if isinstance(v, str))
-            else:
-                results.extend(_collect_data_types(val))
-    elif isinstance(obj, list):
-        for item in obj:
-            results.extend(_collect_data_types(item))
-    return results
+                    found += ((item, _At(here, n)) for n, item in enumerate(val))
+                else:
+                    found.append((val, here))
+        elif isinstance(node, list):
+            children = [(item, _At(at, n)) for n, item in enumerate(node)]
+        stack.extend(reversed(children))
+    return found
 
 
-def _infer_dataset_types(data: dict[str, Any]) -> list[str]:
-    """Infer ``dataset_types`` by walking all ``dataType`` values in *data*.
+def _dataset_types(
+    data: dict[str, Any], source: str = "Croissant"
+) -> dict[str, ValuePath]:
+    """The ``dataset_types`` of *data*: each ``dataType`` text in it (an item
+    of another shape left out, with one ``WARNING:`` for them all) mapped
+    from its schema.org type to an SPDX ``dataset_DatasetType`` name
+    (``"text"``, ``"image"``; ``"other"`` for a type not known), once each
+    in the order first seen, with the first place that states it."""
+    values = _data_type_values(data)
+    texts = stated_items([value for value, _ in values], source, "dataType")
+    found: dict[str, ValuePath] = {}
+    for place, text in texts:
+        mapped = SCHEMA_TYPE_TO_DATASET_TYPE.get(text, "other")
+        if mapped not in found:
+            found[mapped] = values[place][1].path()
+    return found
 
-    Maps schema.org type references to SPDX ``dataset_DatasetType`` enum name
-    strings (e.g. ``"text"``, ``"image"``).  Falls back to ``"other"`` for
-    unrecognised types.  Returns a deduplicated list preserving first-seen order.
+
+class _Reader(NamedTuple):
+    """A Croissant document (*data*) named *label*, whose fields are read
+    with their claims, kept in *provenance*."""
+
+    data: dict[str, Any]
+    label: str
+    provenance: dict[str, str]
+
+    def at(self, keys: tuple[str, ...]) -> tuple[Any, str]:
+        """The value of the first of *keys* (one name's spellings) the
+        document has, and that key."""
+        return get_first(self.data, *keys), first_key(self.data, *keys)
+
+    def stated(self, field: str, value: Any, *path: str | int) -> None:
+        """Record that the document states *field* at *path*, when *value*,
+        as read, states something."""
+        if value:
+            record_dataset_claim(self.provenance, field, self.label, path)
+
+    def text(self, field: str, keys: tuple[str, ...], said: str) -> str | None:
+        """The text of *field* at *keys*; a warning names the field *said*."""
+        value, key = self.at(keys)
+        text = stated_text(value, self.label, said)
+        self.stated(field, text, key)
+        return text
+
+    def texts(self, field: str, keys: tuple[str, ...], said: str) -> list[str]:
+        """The texts of *field* at *keys*, a list or one text split at its
+        commas; a warning names the field *said*."""
+        value, key = self.at(keys)
+        texts, split = stated_texts_split(value, self.label, said)
+        if texts:
+            record_dataset_claim(
+                self.provenance, field, self.label, (key,), split=split
+            )
+        return texts
+
+
+def _read_core_fields(doc: _Reader, meta: DatasetMetadata) -> None:
+    """Set on *meta* the version, description, download URL, licence,
+    keywords and creator *doc* states."""
+    value, key = doc.at(VERSION_KEYS)
+    meta.version = stated_version(value, doc.label, numbers=True)
+    doc.stated("version", meta.version, key)
+
+    meta.description = doc.text("description", DESCRIPTION_KEYS, "description")
+
+    value, key = doc.at(URL_KEYS)
+    meta.download_url = stated_url(value, doc.label, "url")
+    doc.stated("download_url", meta.download_url, key)
+
+    value, key = doc.at(LICENSE_KEYS)
+    licence = dataset_licence(value, where=doc.label, lister=CROISSANT_FILE)
+    apply_dataset_licence(
+        meta, licence, lambda _: dataset_claim(LICENSE_FIELD, doc.label, [(key,)])
+    )
+
+    # No SBOM property holds the keywords, so they have no entry.
+    meta.keywords = stated_texts(doc.at(KEYWORDS_KEYS)[0], doc.label, "keywords")
+
+    value, key = doc.at(CREATOR_KEYS)
+    meta.creator, where = stated_name_at(value, doc.label, "creator")
+    doc.stated(DATASET_CREATOR_KEY, meta.creator, key, *where)
+
+
+def _read_rai_fields(doc: _Reader, meta: DatasetMetadata) -> None:
+    """Set on *meta* the RAI collection, preprocessing, bias and sensitivity
+    fields *doc* states."""
+    meta.data_collection_process = doc.text(
+        "data_collection_process", RAI_COLLECTION_KEYS, "rai:dataCollection"
+    )
+    meta.data_preprocessing = doc.texts(
+        "data_preprocessing", RAI_PREPROCESSING_KEYS, "rai:dataPreprocessingProtocol"
+    )
+    meta.known_bias = doc.texts("known_bias", RAI_BIASES_KEYS, "rai:dataBiases")
+
+    value, key = doc.at(RAI_SENSITIVITY_KEYS)
+    word, as_written = _sensitivity(value, doc.label)
+    meta.has_sensitive_personal_information = word
+    if word is not None:
+        field = "has_sensitive_personal_information"
+        if as_written:
+            doc.stated(field, word, key)
+        else:
+            record_dataset_word(doc.provenance, field, doc.label, [(key,)])
+
+
+def read_croissant(source: str | Path, *, label: str | None = None) -> DatasetMetadata:
+    """Extract metadata from a Croissant JSON-LD document, named *label*
+    in its provenance, as given. Without one a URL is named as given and a
+    file by its POSIX path from the current directory, else (outside it)
+    by its file name alone
+    (:func:`~pitloom.core.source_path.single_file_source`): never by an
+    absolute or OS-native path. A lone surrogate (a
+    JSON ``\\ud800``) in its text is written as ``\\uXXXX``, with one
+    ``WARNING:``.
+
+    Raises:
+        ValueError: *source* cannot be read, is not a Croissant document,
+            nests over :data:`CROISSANT_MAX_NESTING` levels, or states no
+            dataset name; the message names it and carries its
+            ``pitloom_code`` (:func:`pitloom.messages.code_of`):
+            ``file-unreadable``, ``over-cap``, ``json-malformed`` or
+            ``dataset-name-missing``.
+        pitloom.core.internal_error.InternalError: (a ``ValueError``)
+            reading the document failed in a way no input is known to
+            reach; it names the exception's type and *source*.
     """
-    raw_types = _collect_data_types(data)
-    seen: set[str] = set()
-    result: list[str] = []
-    for raw in raw_types:
-        mapped = SCHEMA_TYPE_TO_DATASET_TYPE.get(raw, "other")
-        if mapped not in seen:
-            seen.add(mapped)
-            result.append(mapped)
-    return result
-
-
-def _extract_croissant_core_fields(
-    data: dict[str, Any], src_label: str, provenance: dict[str, str]
-) -> tuple[
-    str | None,
-    str | None,
-    str | None,
-    str | None,
-    list[str],
-    str | None,
-]:
-    """Extract version, description, download_url, license, keywords, creator."""
-    version_raw = get_first(data, *VERSION_KEYS)
-    version = str(version_raw) if version_raw else None
-    if version:
-        provenance["version"] = f"Source: {src_label} | Field: version"
-
-    description_raw = get_first(data, *DESCRIPTION_KEYS)
-    description = str(description_raw) if description_raw else None
-    if description:
-        provenance["description"] = f"Source: {src_label} | Field: description"
-
-    download_url_raw = get_first(data, *URL_KEYS)
-    download_url = str(download_url_raw) if download_url_raw else None
-    if download_url:
-        provenance["download_url"] = f"Source: {src_label} | Field: url"
-
-    license_raw = get_first(data, *LICENSE_KEYS)
-    license_val = str(license_raw) if license_raw else None
-    if license_val:
-        provenance["license"] = f"Source: {src_label} | Field: license"
-
-    keywords = to_str_list(get_first(data, *KEYWORDS_KEYS))
-    if keywords:
-        provenance["keywords"] = f"Source: {src_label} | Field: keywords"
-
-    creator = _extract_creator_name(get_first(data, *CREATOR_KEYS))
-    if creator:
-        provenance["creator"] = f"Source: {src_label} | Field: creator"
-
-    return version, description, download_url, license_val, keywords, creator
-
-
-def _extract_croissant_rai_fields(
-    data: dict[str, Any], src_label: str, provenance: dict[str, str]
-) -> tuple[str | None, list[str], list[str], str | None]:
-    """Extract RAI collection, preprocessing, bias, and sensitivity fields."""
-    collection_raw = get_first(data, *RAI_COLLECTION_KEYS)
-    data_collection_process = str(collection_raw) if collection_raw else None
-    if data_collection_process:
-        provenance["data_collection_process"] = (
-            f"Source: {src_label} | Field: rai:dataCollection"
-        )
-
-    preprocessing_raw = get_first(data, *RAI_PREPROCESSING_KEYS)
-    data_preprocessing = to_str_list(preprocessing_raw)
-    if data_preprocessing:
-        provenance["data_preprocessing"] = (
-            f"Source: {src_label} | Field: rai:dataPreprocessingProtocol"
-        )
-
-    biases_raw = get_first(data, *RAI_BIASES_KEYS)
-    known_bias = to_str_list(biases_raw)
-    if known_bias:
-        provenance["known_bias"] = f"Source: {src_label} | Field: rai:dataBiases"
-
-    sensitivity_raw = get_first(data, *RAI_SENSITIVITY_KEYS)
-    has_sensitive = _normalize_sensitivity(sensitivity_raw)
-    if has_sensitive is not None:
-        provenance["has_sensitive_personal_information"] = (
-            f"Source: {src_label} | Field: rai:personalSensitiveInformation"
-        )
-
-    return (
-        data_collection_process,
-        data_preprocessing,
-        known_bias,
-        has_sensitive,
+    data = fetch_json(
+        source,
+        max_nesting=CROISSANT_NESTING_CAP,
+        use="for the Croissant document",
+        input_kind="Croissant document",
     )
-
-
-def _extract_dataset_size(
-    data: dict[str, Any], src_label: str, provenance: dict[str, str]
-) -> int | None:
-    """Extract total record/item count from Croissant document."""
-    top_total = get_first(data, *TOTAL_ITEMS_KEYS)
-    if top_total is not None:
-        try:
-            val = int(top_total)
-            provenance["dataset_size"] = f"Source: {src_label} | Field: cr:totalItems"
-            return val
-        except (ValueError, TypeError):
-            pass
-
-    record_sets_raw = get_first(data, *RECORD_SET_KEYS)
-    if isinstance(record_sets_raw, dict):
-        record_sets = [record_sets_raw]
-    elif isinstance(record_sets_raw, list):
-        record_sets = [rs for rs in record_sets_raw if isinstance(rs, dict)]
-    else:
-        record_sets = []
-
-    total = 0
-    found_any = False
-    for rs in record_sets:
-        items = get_first(rs, *TOTAL_ITEMS_KEYS)
-        if items is not None:
-            try:
-                total += int(items)
-                found_any = True
-            except (ValueError, TypeError):
-                pass
-
-    if found_any:
-        provenance["dataset_size"] = (
-            f"Source: {src_label} | Field: cr:recordSet, cr:totalItems"
-        )
-        return total
-
-    return None
-
-
-# pylint: disable=too-many-locals
-def read_croissant(source: str | Path) -> DatasetMetadata:
-    """Extract metadata from a Croissant JSON-LD document."""
+    src_label = _default_label(source) if label is None else label
     try:
-        data = fetch_json(source)
-    except ValueError as exc:
-        raise ValueError(str(exc).replace("Source ", "Croissant source ")) from exc
+        return _metadata(data, source, src_label)
+    except ValueError:
+        raise
+    # No input is known to reach this (60,000 fuzzed documents did not): a
+    # bug, said as one, still the documented ValueError. Its text names the
+    # type only: an exception's text may quote the document.
+    except Exception as exc:
+        raise InternalError(
+            f"reading Croissant source {quote_source(source)} raised "
+            f"{type(exc).__name__}"
+        ) from exc
 
-    src_label = str(source)
-    name_raw = get_first(data, *NAME_KEYS)
-    if not name_raw:
-        raise ValueError(f"Croissant source {source!r} has no 'name' field.")
-    name = str(name_raw)
 
-    provenance: dict[str, str] = {"name": f"Source: {src_label} | Field: name"}
+def _is_url(source: str | Path) -> bool:
+    """Whether *source* is fetched as a URL, not opened as a file."""
+    return isinstance(source, str) and source.startswith(("http://", "https://"))
 
-    (
-        version,
-        description,
-        download_url,
-        license_val,
-        keywords,
-        creator,
-    ) = _extract_croissant_core_fields(data, src_label, provenance)
 
-    dataset_types = _infer_dataset_types(data)
-    if dataset_types:
-        provenance["dataset_types"] = (
-            f"Source: {src_label} | Field: cr:recordSet, sc:dataType"
+def _default_label(source: str | Path) -> str:
+    """How provenance names *source* when the caller gave no label."""
+    return str(source) if _is_url(source) else single_file_source(source)
+
+
+def _name(data: dict[str, Any], source: str | Path) -> str:
+    """The document's ``name``.
+
+    Raises:
+        pitloom.messages.CodedValueError: It has none, or one that is not
+            text (``dataset-name-missing``).
+    """
+    raw = get_first(data, *NAME_KEYS)
+    name, holds_text = text_of(raw)
+    if not holds_text:
+        raise CodedValueError(
+            DATASET_NAME_MISSING,
+            line=NAME_NOT_TEXT_LINE,
+            file=source,
+            dataset_value_type=raw,
         )
+    if name is None:
+        raise CodedValueError(DATASET_NAME_MISSING, line=NAME_ABSENT_LINE, file=source)
+    return name
 
-    (
-        data_collection_process,
-        data_preprocessing,
-        known_bias,
-        has_sensitive,
-    ) = _extract_croissant_rai_fields(data, src_label, provenance)
 
-    dataset_size = _extract_dataset_size(data, src_label, provenance)
-
-    croissant_url: str | None = None
-    if isinstance(source, str) and source.startswith(("http://", "https://")):
-        croissant_url = source
-
-    return DatasetMetadata(
-        name=name,
-        version=version,
-        description=description,
-        download_url=download_url,
-        license=license_val,
-        keywords=keywords,
-        creator=creator,
-        dataset_types=dataset_types,
-        dataset_size=dataset_size,
-        data_collection_process=data_collection_process,
-        data_preprocessing=data_preprocessing,
-        known_bias=known_bias,
-        intended_use=None,
-        has_sensitive_personal_information=has_sensitive,
-        anonymization_methods=[],
-        croissant_url=croissant_url,
-        provenance=provenance,
-    )
+def _metadata(
+    data: dict[str, Any], source: str | Path, src_label: str
+) -> DatasetMetadata:
+    """The :class:`DatasetMetadata` the Croissant *data* read from *source*
+    states."""
+    meta = DatasetMetadata(name=_name(data, source))
+    doc = _Reader(data, src_label, meta.provenance)
+    doc.stated("name", meta.name, first_key(data, *NAME_KEYS))
+    _read_core_fields(doc, meta)
+    types = _dataset_types(data, src_label)
+    if types:
+        meta.dataset_types = list(types)
+        record_dataset_word(
+            meta.provenance, DATASET_TYPE_KEY, src_label, types.values()
+        )
+    _read_rai_fields(doc, meta)
+    meta.croissant_url = str(source) if _is_url(source) else None
+    if escape_lone_surrogates_in(meta)[1]:
+        warn_lone_surrogates(log, file=src_label or str(source), once=True)
+    return meta

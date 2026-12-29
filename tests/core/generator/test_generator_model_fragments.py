@@ -10,13 +10,13 @@ build_model() base-model lineage.
 See also: tests/core/generator/test_generator_model.py for
 registry-based id reuse in the assembler/build_deployed().
 tests/core/generator/test_generator_model_enrichment.py for
-license handling, external identifiers, and README enrichment
+licence handling, external identifiers, and README enrichment
 variants.
 """
 
-# ruff: noqa: F403, F405
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import tempfile
@@ -25,10 +25,11 @@ from pathlib import Path
 import pytest
 
 from pitloom.assemble import enrich_model, generate_model_sbom, generate_project_sbom
-from pitloom.assemble.spdx3.document import build_model
 from pitloom.core.ai_metadata import AiModelMetadata
 from pitloom.core.creation import CreationMetadata
-from pitloom.ids import IdRegistry
+from pitloom.id_registry import DEFAULT_ID_REGISTRY_FILENAME, IdRegistry
+from pitloom.messages import code_of
+from tests._assembling import build_model
 
 from ..conftest import _AI_MODEL_ROOT, _write_smoke_project
 
@@ -70,17 +71,15 @@ def test_enrich_model_writes_bare_graph_fragment() -> None:
             and json.loads(a["statement"]).get("kind") == "enrichment"
         ]
         assert len(enrichment_anns) == 1
-        changed_fields = {
-            c["field"] for c in json.loads(enrichment_anns[0]["statement"])["changes"]
-        }
-        assert changed_fields == {"license", "datasets:tiny-imagenet"}
+        added = json.loads(enrichment_anns[0]["statement"])["field"]
+        assert set(added) == {"license", "dataset.tiny-imagenet"}
 
 
 def test_enrich_model_use_lockfile_warns_without_project_target(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: an explicit use_lockfile has no effect without
-    --project-dir (no base document identity is ever computed), so passing
+    """An explicit use_lockfile has no effect without
+    project_target (no base document identity is ever computed), so passing
     it must log a WARNING: instead of silently discarding the caller's
     explicit instruction -- matching the sibling no-op cases (sdist
     archives, non-project generate() targets)."""
@@ -93,7 +92,7 @@ def test_enrich_model_use_lockfile_warns_without_project_target(
         with caplog.at_level(logging.WARNING):
             enrich_model(model_path, use_lockfile=False)
 
-        assert "has no effect without --project-dir" in caplog.text
+        assert "has no effect without project_target" in caplog.text
 
 
 def test_enrich_model_no_readme_produces_empty_fragment() -> None:
@@ -117,8 +116,10 @@ def test_enrich_model_rejects_huggingface_source() -> None:
     """A Hugging Face source has no local enrichment to run -- HF model
     cards are already parsed natively -- so enrich_model() must reject it
     with a clear error rather than silently doing nothing."""
-    with pytest.raises(ValueError, match="Hugging Face"):
+    with pytest.raises(ValueError, match="^URL=org/model-id: ") as raised:
         enrich_model("org/model-id")
+    assert code_of(raised.value) == "target-wrong-format"
+    assert str(raised.value).endswith("use generate_model_sbom()")
 
 
 def test_enrich_model_and_generate_model_sbom_reference_matching_ai_package_id() -> (
@@ -164,8 +165,7 @@ def test_enrich_model_project_target_matches_project_level_ai_package_id() -> No
     project-level and single-model identity schemes differ (project name/
     version/dependencies/Merkle root vs. the model's own name/version), so
     without project_target the fragment would reference a nonexistent id
-    once merged into a project-level base document (the bug this test
-    guards against)."""
+    once merged into a project-level base document."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         model_path = _write_smoke_project(tmppath)
@@ -212,7 +212,7 @@ def test_enrich_model_without_project_target_mismatches_project_level_id() -> No
 
 
 def test_enrich_model_project_target_merges_correctly_end_to_end() -> None:
-    """The actual regression test for the bug: a fragment generated with
+    """End to end: a fragment generated with
     project_target, registered under [tool.pitloom.fragment], and merged
     via a real generate_project_sbom() re-run must produce a
     dataset_DatasetPackage and enrichment Annotation genuinely attached to
@@ -259,8 +259,8 @@ def test_enrich_model_project_target_merges_correctly_end_to_end() -> None:
 def test_enrich_model_registry_pinned_id_matches_base_doc() -> None:
     """A registry-pinned ai_AIPackage id must be referenced by the
     fragment too, not the freshly computed one -- otherwise a project
-    using a stable registry (--registry) gets the same dangling-reference
-    bug as the project_target case, even for a single-model base doc."""
+    using a stable registry (--id-registry) gets the same dangling reference
+    as in the project_target case, even for a single-model base doc."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmppath = Path(tmpdir)
         model_path = tmppath / "model.safetensors"
@@ -271,15 +271,18 @@ def test_enrich_model_registry_pinned_id_matches_base_doc() -> None:
         )
         (tmppath / "README.md").write_text("---\ndatasets:\n  - tiny-imagenet\n---\n")
 
-        registry_path = tmppath / "loom-ids.json"
+        registry_path = tmppath / DEFAULT_ID_REGISTRY_FILENAME
         registry = IdRegistry.new("pinned-demo", path=registry_path)
-        pinned_id = registry.register_entity("model", "ai_AIPackage")
+        # Under its path from the registry's root, with the bytes' SHA-256:
+        # a model lookup is gated by it.
+        sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
+        pinned_id = registry.register("ai_AIPackage", "model.safetensors", sha256=sha)
         registry.save()
 
         full_doc = json.loads(
-            generate_model_sbom(model_path, enrich=True, registry=registry_path)
+            generate_model_sbom(model_path, enrich=True, id_registry=registry_path)
         )
-        fragment = json.loads(enrich_model(model_path, registry=registry_path))
+        fragment = json.loads(enrich_model(model_path, id_registry=registry_path))
 
         full_ai_pkg = next(
             e for e in full_doc["@graph"] if e.get("type") == "ai_AIPackage"
@@ -302,7 +305,7 @@ def test_build_model_base_model_lineage() -> None:
     """
     meta = AiModelMetadata(
         name="my-finetuned-model",
-        base_model="Qwen/Qwen2.5-Math-1.5B",
+        base_models=["Qwen/Qwen2.5-Math-1.5B"],
         base_model_relation="finetune",
     )
     exporter = build_model(meta, CreationMetadata())
@@ -311,7 +314,7 @@ def test_build_model_base_model_lineage() -> None:
     ai_pkgs = [e for e in graph if e.get("type") == "ai_AIPackage"]
     assert len(ai_pkgs) == 2
     derived_pkg = next(p for p in ai_pkgs if p["name"] == "my-finetuned-model")
-    base_pkg = next(p for p in ai_pkgs if p["name"] == "Qwen2.5-Math-1.5B")
+    base_pkg = next(p for p in ai_pkgs if p["name"] == "Qwen/Qwen2.5-Math-1.5B")
 
     ext_refs = base_pkg.get("externalRef", [])
     assert any(
@@ -329,4 +332,4 @@ def test_build_model_base_model_lineage() -> None:
         and base_pkg["spdxId"] in r.get("to", [])
     ]
     assert len(lineage_rels) == 1
-    assert lineage_rels[0].get("comment") == "base_model_relation:finetune"
+    assert lineage_rels[0].get("comment") == "derivation: finetune"

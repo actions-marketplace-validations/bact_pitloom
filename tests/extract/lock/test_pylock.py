@@ -11,8 +11,10 @@ cascade (:mod:`pitloom.extract.lock.cascade`).
 See also: test_pylock_markers.py for this same module's
 ``dependency_groups``/``extras`` marker-evaluation tests, split out once
 that cluster alone grew past this repo's per-file line-count guidance;
-test_poetry.py for the sibling ``poetry.lock`` extractor this
-module's tests mirror in shape; test_cascade.py for the
+test_pylock_real_world.py for the vendored real-world ``pylock.toml``
+fixtures and the fixture README's claims about them; test_poetry.py for
+the sibling ``poetry.lock`` extractor this module's tests mirror in shape;
+test_cascade.py for the
 cascade mechanism's own tests (priority ordering, the ``setup.py``-only
 wiring, the override provenance note).
 """
@@ -28,6 +30,7 @@ from pitloom.extract.lock.pylock import (
     extract_pylock_dependencies,
 )
 from pitloom.extract.project import read_project
+from tests.extract.lock.lock_lines_shared import said
 
 _LOCK_VERSION = 'lock-version = "1.0"\ncreated-by = "test"\n'
 #: The "no extras, no default-groups active" environment --
@@ -82,7 +85,7 @@ def test_missing_created_by_returns_none_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result is None
-        assert "created-by" in caplog.text
+        said(caplog, "lock-file-malformed", "FILE=pylock.toml", "created-by missing")
 
 
 def test_empty_created_by_returns_none_and_warns(
@@ -99,7 +102,7 @@ def test_empty_created_by_returns_none_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result is None
-        assert "created-by" in caplog.text
+        said(caplog, "lock-file-malformed", "FILE=pylock.toml", "created-by is blank")
 
 
 def test_missing_packages_key_returns_none_and_warns(
@@ -118,7 +121,7 @@ def test_missing_packages_key_returns_none_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result is None
-        assert "packages" in caplog.text
+        said(caplog, "lock-file-malformed", "FILE=pylock.toml", "packages missing")
 
 
 def test_malformed_toml_returns_none_and_warns(
@@ -134,7 +137,7 @@ def test_malformed_toml_returns_none_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result is None
-        assert "Failed to parse" in caplog.text
+        said(caplog, "lock-file-malformed", "FILE=pylock.toml", "does not parse")
 
 
 def test_missing_lock_version_returns_none_and_warns(
@@ -151,7 +154,7 @@ def test_missing_lock_version_returns_none_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result is None
-        assert "lock-version" in caplog.text
+        said(caplog, "lock-file-wrong-format", "FILE=pylock.toml", "lock-version")
 
 
 @pytest.mark.parametrize("lock_version", ["garbage", "1", "1.0.0", "not.a.version"])
@@ -170,7 +173,13 @@ def test_malformed_lock_version_returns_none_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result is None
-        assert "lock-version" in caplog.text
+        said(
+            caplog,
+            "lock-file-wrong-format",
+            "FILE=pylock.toml",
+            "lock-version",
+            lock_version,
+        )
 
 
 def test_unsupported_major_lock_version_returns_none_and_warns(
@@ -189,7 +198,13 @@ def test_unsupported_major_lock_version_returns_none_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result is None
-        assert "major version" in caplog.text
+        said(
+            caplog,
+            "lock-file-wrong-format",
+            "FILE=pylock.toml",
+            "'2.0'",
+            "major version",
+        )
 
 
 def test_newer_minor_lock_version_still_parsed_with_warning(
@@ -197,7 +212,7 @@ def test_newer_minor_lock_version_still_parsed_with_warning(
 ) -> None:
     """A newer *minor* version within the same major is forward-compatible
     per PEP 751 -- read anyway, just with a warning that some content may
-    be unrecognized."""
+    be unrecognised."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         (tmp_path / "pylock.toml").write_text(
@@ -211,7 +226,7 @@ def test_newer_minor_lock_version_still_parsed_with_warning(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result == ["requests==2.31.0"]
-        assert "newer" in caplog.text.lower()
+        said(caplog, "lock-file-wrong-format", "FILE=pylock.toml", "'1.5'", "newer")
 
 
 def test_package_included() -> None:
@@ -249,16 +264,12 @@ def test_same_name_equivalent_versions_not_conflicted() -> None:
 def test_same_name_conflicting_versions_skipped_and_warns(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: this extractor only evaluates `extras`/
-    `dependency_groups` markers -- every other PEP 508 marker variable
-    (`python_version`, `sys_platform`, ...) is deliberately left
-    unevaluated, so a `pylock.toml` built from a multi-platform/
-    multi-Python-version resolve can legitimately contain the same
-    package name twice at different versions, distinguished only by an
-    unevaluated marker. Both entries must not silently pass through as
-    two conflicting `name==version` lines -- skip and warn instead, the
-    same "don't guess" policy `pdm.lock`/`requirements.txt` already
-    apply to their own duplicate-name case."""
+    """Only `extras`/`dependency_groups` markers are evaluated; other PEP 508
+    variables (`python_version`, `sys_platform`, ...) stay unevaluated, so a
+    multi-platform `pylock.toml` can list one name twice at different
+    versions. Both are skipped with a warning, not emitted as two
+    conflicting `name==version` lines (the `pdm.lock`/`requirements.txt`
+    "don't guess" policy)."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         _write_lock(
@@ -273,7 +284,7 @@ def test_same_name_conflicting_versions_skipped_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert not result
-        assert "pinned to conflicting versions" in caplog.text
+        said(caplog, "lock-entry-conflict", "PACKAGE=conflicted", "'1.0.0'", "'2.0.0'")
 
 
 def test_packages_key_not_a_list_returns_none_and_warns(
@@ -287,7 +298,7 @@ def test_packages_key_not_a_list_returns_none_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result is None
-        assert "expected a list" in caplog.text
+        said(caplog, "lock-file-malformed", "FILE=pylock.toml", "packages is str")
 
 
 def test_pathological_nested_marker_does_not_crash_and_defaults_to_included(
@@ -335,7 +346,7 @@ def test_malformed_package_entry_skipped_and_warns(
             result = extract_pylock_dependencies(tmp_path)
 
         assert result == ["complete-pkg==2.0.0"]
-        assert "malformed" in caplog.text.lower()
+        said(caplog, "lock-entry-malformed", "FILE=pylock.toml", "has no name")
 
 
 def test_missing_version_skipped_and_warns(caplog: pytest.LogCaptureFixture) -> None:
@@ -347,7 +358,7 @@ def test_missing_version_skipped_and_warns(caplog: pytest.LogCaptureFixture) -> 
             result = extract_pylock_dependencies(tmp_path)
 
         assert not result
-        assert "missing" in caplog.text.lower()
+        said(caplog, "lock-entry-malformed", "PACKAGE=no-version", "version")
 
 
 def test_version_validated_even_when_group_marker_excludes_package(
@@ -370,7 +381,7 @@ def test_version_validated_even_when_group_marker_excludes_package(
             result = extract_pylock_dependencies(tmp_path)
 
         assert not result
-        assert "missing or non-string 'version'" in caplog.text
+        said(caplog, "lock-entry-malformed", "PACKAGE=dev-only", "version")
 
 
 @pytest.mark.parametrize("source_key", ["vcs", "directory", "archive"])
@@ -393,8 +404,7 @@ def test_non_registry_sourced_package_excluded(
             result = extract_pylock_dependencies(tmp_path)
 
         assert not result
-        assert "local-dep" in caplog.text
-        assert "cannot be represented as a PEP 508 specifier" in caplog.text
+        said(caplog, "lock-entry-unsupported", f"local-dep: source is {source_key!r}")
 
 
 @pytest.mark.parametrize("source_key", ["vcs", "directory", "archive"])
@@ -450,9 +460,9 @@ def test_read_project_populates_locked_dependencies() -> None:
         metadata, _config, _path = read_project(tmp_path)
 
         assert metadata.locked_dependencies == ["requests==2.31.0"]
-        assert metadata.provenance["locked_dependencies"] == (
-            "Source: pylock.toml | Method: resolved_lockfile"
-        )
+        held = metadata.provenance["locked_dependencies"]
+        claim = "Source: pylock.toml | Kind: lock-file | Asserter: originator"
+        assert held == f"{claim} | Basis: declared"
 
 
 def test_read_project_no_lock_file_leaves_locked_dependencies_empty() -> None:
@@ -471,9 +481,8 @@ def test_read_project_no_lock_file_leaves_locked_dependencies_empty() -> None:
 def test_read_project_pylock_takes_priority_over_poetry_lock(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: when both a `poetry.lock` and a `pylock.toml` are
-    present, PEP 751's `pylock.toml` wins -- and the override is never
-    silent: it's both logged and recorded in the provenance string."""
+    """With both a `poetry.lock` and a `pylock.toml`, PEP 751's `pylock.toml`
+    wins, and the override is logged and recorded in the provenance string."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         (tmp_path / "pyproject.toml").write_text(
@@ -491,11 +500,12 @@ def test_read_project_pylock_takes_priority_over_poetry_lock(
 
         assert metadata.locked_dependencies == ["httpx==0.27.0"]
         assert metadata.provenance["locked_dependencies"] == (
-            "Source: pylock.toml | Method: resolved_lockfile "
-            "| Note: supersedes poetry.lock"
+            "Source: pylock.toml | Kind: lock-file | Asserter: originator "
+            "| Basis: declared | Note: supersedes poetry.lock"
         )
-        assert "poetry.lock and pylock.toml" in caplog.text
-        assert "pylock.toml takes priority" in caplog.text
+        said(
+            caplog, "lock-file-conflict", "kept 'pylock.toml'", "dropped 'poetry.lock'"
+        )
 
 
 def test_real_world_snowflake_cli() -> None:
@@ -507,7 +517,7 @@ def test_real_world_snowflake_cli() -> None:
     assert metadata.name == "snowflake-cli"
     assert metadata.locked_dependencies
     assert metadata.provenance["locked_dependencies"] == (
-        "Source: pylock.toml | Method: resolved_lockfile"
+        "Source: pylock.toml | Kind: lock-file | Asserter: originator | Basis: declared"
     )
 
 
@@ -520,5 +530,5 @@ def test_real_world_pipenv() -> None:
     assert metadata.name == "pipenv"
     assert metadata.locked_dependencies
     assert metadata.provenance["locked_dependencies"] == (
-        "Source: pylock.toml | Method: resolved_lockfile"
+        "Source: pylock.toml | Kind: lock-file | Asserter: originator | Basis: declared"
     )

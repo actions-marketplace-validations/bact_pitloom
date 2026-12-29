@@ -34,6 +34,9 @@ HYPERPARAMS: dict[str, str | int | float] = {
     "wordNgrams": 2,
     "dim": 20,
     "loss": "softmax",
+    # One thread makes training reproducible: the saved model (and so its
+    # hash and registry entry) is then identical on every run.
+    "thread": 1,
 }
 
 
@@ -47,11 +50,14 @@ def train() -> Path:
         Path to the saved model file.
     """
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    with loom.run(FRAGMENT_PATH, pretty=True):
+    with loom.run(
+        FRAGMENT_PATH, pretty=True, id_registry=ROOT / "loom-id-registry.json"
+    ):
         # ``model_type`` is a stable DPV-AI IRI from STAV so downstream consumers
         # can resolve it to the formal "SupervisedLearning" concept unambiguously.
         loom.set_model(
             name="sentimentdemo",
+            path=MODEL_PATH,
             model_type=str(stav_dpv_ai.AITechnique.SupervisedLearning),
             hyperparameters={k: str(v) for k, v in HYPERPARAMS.items()},
         )

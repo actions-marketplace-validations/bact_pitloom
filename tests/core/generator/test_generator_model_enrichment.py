@@ -13,7 +13,6 @@ tests/core/generator/test_generator_model_fragments.py for
 enrich_model() fragment tests, id-consistency, and base-model lineage.
 """
 
-# ruff: noqa: F403, F405
 from __future__ import annotations
 
 import json
@@ -23,13 +22,13 @@ from pathlib import Path
 import pytest
 
 from pitloom.assemble import generate_model_sbom
-from pitloom.assemble.spdx3.document import build, build_model
 from pitloom.core.ai_metadata import AiModelFormat, AiModelFormatInfo, AiModelMetadata
 from pitloom.core.config_cascade import load_config_file
 from pitloom.core.creation import CreationMetadata
 from pitloom.core.dataset_metadata import DatasetMetadata, DatasetReference
 from pitloom.core.document import DocumentModel
 from pitloom.core.project import ProjectMetadata
+from tests._assembling import build, build_model
 
 from ..conftest import (
     _AI_LICENSE_CASES,
@@ -47,11 +46,11 @@ from ..conftest import (
 def test_assembler_ai_model_with_license(
     model_name: str, license_id: str, hf_id: str
 ) -> None:
-    """AI model with a license must produce hasDeclaredLicense and
-    hasConcludedLicense relationships, and simpleLicensing in profileConformance.
+    """AI model with a licence (its card's) must produce one
+    hasDeclaredLicense relationship, and simpleLicensing in profileConformance.
 
     Model/license pairs are taken from real Hugging Face Hub data recorded in
-    the model zoo (test_extract_huggingface.py, 2026-05-08).
+    the model zoo (``tests/extract/remote/test_huggingface_*.py``, 2026-05-08).
     """
     project = ProjectMetadata(name="ai-project", version="0.1.0")
     ai_model = AiModelMetadata(
@@ -87,7 +86,7 @@ def test_build_model_with_license(
     and include simpleLicensing in profileConformance.
 
     Model/license pairs are taken from real Hugging Face Hub data recorded in
-    the model zoo (test_extract_huggingface.py, 2026-05-08).
+    the model zoo (``tests/extract/remote/test_huggingface_*.py``, 2026-05-08).
     """
     model = AiModelMetadata(
         format_info=AiModelFormatInfo(model_format=fmt),
@@ -108,7 +107,7 @@ def test_build_model_with_license(
 
 
 def test_build_model_without_license() -> None:
-    """build_model() for a model with no license produces no license
+    """build_model() for a model with no licence produces no licence
     relationships and no simpleLicensing in profileConformance.
 
     microsoft/resnet-18 is a real Hugging Face model that does not declare a
@@ -189,11 +188,11 @@ def test_build_model_external_identifiers() -> None:
 
 def test_build_model_with_dataset_creator() -> None:
     """build_model() for a model linked to a dataset with creator metadata
-    must emit an Agent element and a publishedBy Relationship
+    must emit an Agent element, the dataset's ``originatedBy``
     (dataset creator attribution).
     """
     ds_meta = DatasetMetadata(name="squad", creator="Stanford NLP")
-    ds_ref = DatasetReference(role="trainedOn", metadata=ds_meta)
+    ds_ref = DatasetReference(relationship_type="trainedOn", metadata=ds_meta)
     model = AiModelMetadata(
         format_info=AiModelFormatInfo(model_format=AiModelFormat.SAFETENSORS),
         name="test-ds-creator",
@@ -211,19 +210,10 @@ def test_build_model_with_dataset_creator() -> None:
 
     ds_pkgs = [e for e in graph if e.get("type") == "dataset_DatasetPackage"]
     assert len(ds_pkgs) == 1
-    ds_pkg_id = ds_pkgs[0]["spdxId"]
-
-    rels = [e for e in graph if e.get("type") == "Relationship"]
-    pub_rels = [
-        r
-        for r in rels
-        if r.get("relationshipType") == "publishedBy"
-        and r.get("from") == ds_pkg_id
-        and agent_spdx_id in r.get("to", [])
-    ]
-    assert len(pub_rels) == 1
+    assert ds_pkgs[0]["originatedBy"] == [agent_spdx_id]
 
 
+# pylint: disable-next=too-many-locals
 def test_generate_model_sbom_readme_enrichment_end_to_end() -> None:
     """A local model file with an adjacent README.md whose YAML frontmatter
     names a dataset absent from the model's own metadata: the enrichment
@@ -288,8 +278,8 @@ def test_generate_model_sbom_readme_enrichment_end_to_end() -> None:
         ]
         assert len(enrichment_anns) == 1
         statement = json.loads(enrichment_anns[0]["statement"])
-        changed_fields = {c["field"] for c in statement["changes"]}
-        assert changed_fields == {"license", "datasets:tiny-imagenet"}
+        added = statement["field"]
+        assert set(added) == {"license", "dataset.tiny-imagenet"}
 
         # The Annotation itself must carry the enrichment tool/timestamp
         # (who/when this specific fact was asserted), not the main
@@ -298,7 +288,8 @@ def test_generate_model_sbom_readme_enrichment_end_to_end() -> None:
         # doesn't cover in-place field-fills, only new elements) is lost.
         assert enrichment_anns[0]["creationInfo"] == dataset_creation_info
         assert enrichment_anns[0]["creationInfo"] != ai_creation_info
-        assert all(c["role"] == "detected" for c in statement["changes"])
+        # The card declares its licence and its dataset list alike.
+        assert {claim["basis"] for claim in added.values()} == {"declared"}
 
 
 def test_generate_model_sbom_field_only_enrichment_has_own_creation_info() -> None:

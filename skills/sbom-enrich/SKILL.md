@@ -1,384 +1,310 @@
 ---
 # Created: 2026-07-05
-# Last-Modified: 2026-09-19
+# Last-Modified: 2026-12-25
 # SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
 name: sbom-enrich
 description: >-
-  Use this skill when asked to enrich, augment, or add inferred detail to
-  a Pitloom-generated SBOM or AIBOM -- for example inferring an unstated
-  license, classifying a dependency's purpose, or deriving
-  trainedOn/testedOn dataset relationships from a README or model card
-  that no file format encodes explicitly. Trigger phrasings include
-  "enrich this SBOM", "enrich SBOM", "improve this SBOM", "add more detail
-  to the SBOM", "get more info into the SBOM", "fill in information to the
-  SBOM", "infer the dataset used to train this model", "fill in missing
-  SBOM information from the README/model card". Also triggers for
-  completing an SBOM's minimum elements against a named standard -- NTIA
-  2021, CISA 2026, or G7 SBOM for AI 2026 -- via phrasings like "make
-  this SBOM meet NTIA standard", "is this SBOM CISA 2026 compliant",
-  "make the SBOM comply with CISA", "make this AIBOM meet the G7 SBOM
-  for AI minimum elements", "help filling minimum elements", "complete
-  the minimum elements", "SBOM minimum elements checklist", "what's
-  missing from this SBOM for CISA/NTIA compliance", or "check this SBOM
-  against NTIA/CISA minimum elements" -- see "Complete a standard's
-  minimum elements" below (distinct from the `sbom-validate` skill's
-  schema/SHACL-conformance triggers like "is this SBOM valid" -- same
-  surface words, different question). Requires a Pitloom-generated SBOM
-  to already exist -- generate one first with the `sbom-generate` skill
-  if it does not (a request that asks for both in one breath, e.g.
-  "generate SBOM and enrich it", "give me a complete SBOM", or "give me
-  SBOM with CISA 2026 minimum elements", is `sbom-generate`'s to trigger
-  on -- see that skill's "Combine with enrichment" and "Combine with a
-  named standard" sections).
+  Enrich an existing Pitloom-generated SBOM or AIBOM through a merged
+  fragment: an unstated licence, a dependency's purpose, trainedOn/testedOn
+  datasets read from README or model-card prose. Triggers: "enrich (this)
+  SBOM", "improve this SBOM", "add more detail to the SBOM", "fill in
+  missing SBOM information", "infer the dataset used to train this model".
+  Also completing or checking a standard's elements (NTIA 2021, FSCT 2024,
+  CISA 2026, G7 SBOM for AI 2026, BSI TR-03183-2): "make this SBOM meet
+  NTIA minimum elements", "is this SBOM CISA 2026/FSCT compliant", "does
+  it meet BSI TR-03183", "check this SBOM against NTIA/CISA/G7 AI",
+  "what's missing for compliance", "complete/help filling the minimum
+  elements". That is completeness, not schema validity (sbom-validate). If
+  no SBOM exists yet, or generation plus enrichment or a standard is asked
+  in one breath ("generate SBOM and enrich it", "give me a complete SBOM",
+  "SBOM with CISA 2026 minimum elements"), sbom-generate triggers and hands
+  off here.
 license: Apache-2.0
-argument-hint: "[sbom-file]"
+compatibility: >-
+  Requires a shell, Python 3.10+ and pitloom >= 0.25.2 (pip, uvx or pipx);
+  a local AI model file needs pitloom[ai] and the post-merge check needs
+  pitloom[validate]. Needs an existing Pitloom SBOM (sbom-generate) and file
+  write access to the project. Needs network access to install pitloom;
+  outside sources such as PyPI or Hugging Face are used only with the user's
+  consent. Not usable where packages cannot be installed, e.g. Claude API
+  code execution.
 ---
 
 # Enrich a Pitloom-generated SBOM
 
 Two enrichment sources feed the same SBOM. `loom enrich` is Pitloom's own
-**deterministic** mechanical enrichment (parses only YAML frontmatter in a
-README/model card -- no reasoning, no network by default) -- always run it
-first, it is fast and free. An agent goes further: it can read **prose**,
-infer a plausible license from ambiguous wording, classify a dependency's
-purpose, or work out `trainedOn`/`testedOn` dataset relationships that no
-structured field encodes. Do this only **after** a base SBOM exists (use
-the `sbom-generate` skill first if it does not), and only when it adds
-real information -- do not fabricate detail for its own sake. If
-generating that base SBOM needs `--allow-build` and the user asked for
-it, size `--build-timeout` first (seconds, or `h`/`m`/`s` units;
-default 20m, max 7 days; **always pass an explicit value in an agent
-session**) -- full method in `sbom-generate`'s "Choosing
-`--build-timeout`" section (URL in "See also" below).
+**deterministic** pass (only YAML frontmatter in a README/model card -- no
+reasoning, no network by default); with a local AI model file in scope, run it
+first. An agent goes further: it reads **prose**, infers a plausible licence,
+classifies a dependency's purpose, or works out `trainedOn`/`testedOn`
+relationships no structured field encodes. Do this only **after** a base SBOM
+exists (use `sbom-generate` first if not), and only when it adds
+information. If that base needs `--allow-build` and the user asked for it,
+always pass `--build-timeout` (`sbom-generate`'s "Choosing `--build-timeout`").
 
-**Limitation inherited from the base SBOM:** enrichment can only add
-evidence to elements the base SBOM already contains. If the project mixes
-Python with another ecosystem (a JS frontend, a Rust extension, etc.), the
-non-Python dependencies never got an element in the first place -- there
-is nothing here to attach a fragment to, and no amount of reading prose
-will surface them. See `sbom-generate`'s "Known limitations" section; say
-so rather than implying enrichment closes that gap.
+**Limitation:** enrichment only adds evidence to elements the base SBOM
+has: non-Python dependencies of a mixed-ecosystem project get none
+(`sbom-generate`'s "Known limitations"). Say so.
 
-Triggers automatically on natural-language requests (see the trigger
-phrasings above), or invoke it explicitly with `/sbom-enrich [sbom-file]`
-(`/pitloom:sbom-enrich [sbom-file]` when installed via the Claude Code
-plugin). `sbom-file` is optional -- point it at a specific
-already-generated SBOM when a project has more than one; omit it to let
-the agent find the one to enrich.
-
-See `references/examples.md` for a full worked example (URL in "See
-also" below).
+Part of a trio with `sbom-generate` and `sbom-validate` (install all three).
+Also runs explicitly
+with `/sbom-enrich [sbom-file]` (`/pitloom:sbom-enrich` via the Claude Code
+plugin; `$sbom-enrich` in Codex). For a worked example, read
+`references/examples.md`.
 
 ## Requirements
 
-Python >= 3.10, the `loom`/`pitloom` entry point (`pip install
-pitloom`); an AI model file needs `pip install "pitloom[ai]"`; the
-mandatory post-merge check needs `pip install "pitloom[validate]"`.
+Python >= 3.10 and **pitloom >= 0.25.2**:
+`pip install "pitloom>=0.25.2"`;
+an AI model file needs `"pitloom[ai]>=0.25.2"`,
+the post-merge check `"pitloom[validate]>=0.25.2"`.
+Ephemeral runs: `sbom-generate`'s "Run without installing anything persistent".
+Snippets are POSIX shell: on Windows use `python`/`py` for `python3` and
+PowerShell equivalents (5.1 has no `&&`).
 
 ## Contribute enrichment as a fragment, never by hand-editing
 
-Do not edit the generated SBOM JSON directly. Pitloom has a purpose-built
-mechanism for exactly this: **fragments**. Write the inferred facts as a
-small, standalone SPDX 3 JSON file and let Pitloom merge it on the next
-generation run. See `references/examples.md` for a full worked example.
+Write inferred facts as a small SPDX 3 JSON **fragment** that Pitloom merges
+next run.
 
-Every inferred field's `comment` (or the fragment's
-`CreationInfo.comment`) must carry a provenance marker, so it is never
-confused with authoritative, extracted metadata. When you know your own
-agent name, vendor, and today's date, include them -- Pitloom cannot
-verify this, but it makes the record more useful to a reviewer than a
-generic placeholder:
+Every inferred field's `comment` (or the fragment's `CreationInfo.comment`)
+must carry a claim string, to tell it from extracted metadata.
+`Source` is what you read; `Tool` is your name and version, never another
+agent's (no date: `created` has it):
 
 ```text
-Source: <your agent name> (<vendor>) | Role: inferred | Date: <ISO 8601 date>
+Source: README.md | Kind: card | Asserter: ai-agent | Tool: <agent> <version> | Basis: inferred
 ```
 
-For example: `Source: Claude Code (Anthropic) | Role: inferred | Date:
-2026-08-10`. If you don't know your own name/vendor, fall back to the
-generic form rather than guessing:
+Version unknown: write your name alone. Before writing a line, read
+`references/provenance-roles.md` for the other `Asserter` and `Kind` values,
+`Tool` when your name is unknown too, and how to add a `Note`.
 
-```text
-Source: AI agent | Role: inferred
-```
+**Where a fragment can be merged.** Registered fragments are merged only into
+an SBOM that Pitloom generates from a project directory: `loom project <dir>`,
+`loom generate <dir>`, the Hatchling build hook, or `loom embed-wheel
+--project-dir <dir>`. Any other base (`loom model`, a Hugging Face model, a
+wheel, `loom env`, an sdist, a third-party SBOM) never merges them,
+**silently** (exit 0, no `WARNING:`). For such a base, do steps 1-7, then stop:
+report the gaps, hand the drafted fragment(s) over unmerged, and say they were
+not merged. To put an enriched SBOM into a wheel, hand off to `sbom-generate` with
+`embed-wheel WHEEL --sbom <merged-sbom>`, both from the same source (else a
+`WARNING:`; the one on a pre-embed SHA-256 is expected). With a lock or pin
+file, unless `use-lockfile = false`, a fragment
+naming the base's elements fails the hook, so the wheel build, and
+`embed-wheel --project-dir` ("Troubleshooting").
 
-**In an interactive session** (a human present to answer), a field the
-SBOM author directly tells you is not an inference -- mark it
-`sbomAuthorSupplied`, not `inferred`:
-
-```text
-Source: SBOM author | Role: sbomAuthorSupplied | Date: <ISO 8601 date>
-```
+**A base from a PyPI URL** (`loom wheel`, `project` or `generate` on a
+`pypi.org/project/` page, Pitloom 0.24.0 or later) is such an "other base": no
+`--enrich`, no merge, and the download is gone, so project prose means
+fetching it again, which step 5 gates (non-interactive: "not used -- needs
+consent"). Asked to enrich or check "the SBOM of <pypi-url>" with no file,
+hand off to `sbom-generate` first. Before a gap report or answer about such
+a base, read `references/pypi-url-base.md`.
 
 Steps:
 
-1. Generate a base SBOM first, if not already done (use the
-   `sbom-generate` skill).
-
-   **If a base SBOM already exists** and Pitloom was upgraded since it
-   was generated, regenerate it before merging any fragment against it
-   when the upgrade could have changed file discovery for this
-   project's build backend (check the CHANGELOG for the installed
-   version range). Element ids are content-addressed from the
-   resolved file set (`doc_uuid`, see
-   `_project_doc_identity()`'s docstring in
-   `src/pitloom/assemble/_model_generator.py`), so a more accurate
-   file list from the same unchanged source produces different ids --
-   a fragment built against the old base SBOM then merges with
-   references to ids the new base SBOM doesn't have. `merge_fragments()`
-   logs a `WARNING:` for any such dangling reference it finds, then
-   fails the merge outright (raises, so the CLI exits non-zero with an
-   `ERROR:` line) rather than silently producing a broken SBOM --
-   regenerate the base SBOM and re-run enrichment before merging again.
-
-   **Dangling references can also come from a registry mismatch, not
-   just a Pitloom upgrade:** `project`/`wheel`/`env` harvest ids into a
-   Loom ID registry file (`project` finds one in the project;
-   `wheel`/`env` need `--registry`) so ids normally stay stable across
-   reruns without any action needed (see `sbom-generate`'s "Why element
-   ids stay stable across reruns" section) -- but if a different
-   `--registry` file was used (or none) between the base-SBOM run and
-   this enrichment/regeneration, ids can drift even with nothing else
-   changed. Check this before assuming an upgrade is the cause.
-2. **Run the deterministic pass first:** `loom enrich <model-file>` for
-   each local AI model file in scope. This parses only YAML frontmatter
-   (no prose, no reasoning) and writes a standalone fragment -- fast,
-   free, and always safe to run before anything else. Inspect the printed
-   output path and read the fragment to see exactly which fields
-   (`license`, `datasets:...`) it filled.
-
-   **If the base SBOM is project-level** (came from `sbom-generate`
-   running `loom project <dir>`/`loom generate <dir>`, not a bare
-   `loom model <file>`), add `--project-dir <dir>` (the same directory
-   passed to `loom project`) to this `loom enrich` call. Project-level
-   and single-model SBOMs assign a model's `ai_AIPackage` a *different*
-   id; omitting `--project-dir` in the project-level case produces a
-   fragment that references an id absent from the base SBOM, so the
-   dataset relationship and enrichment evidence silently fail to attach
-   once merged -- no error, just missing data in the output. When
-   `--registry <file>` was used for the base SBOM, pass the same
-   `--registry` here too. If the base SBOM was generated with an
-   explicit `--use-lockfile`/`--no-use-lockfile` override (not just the
-   project's `[tool.pitloom] use-lockfile` default), pass the same flag here
-   too -- `--project-dir`'s document identity depends on it, the same way
-   it depends on the resolved file list. Omit the flag (the default) to
-   auto-match the project's own config when no override was used.
-3. Read the project's `README.md` / model card **prose** and any other
-   local docs. Only propose fields for gaps step 2 left untouched --
-   `loom enrich` already found everything it could from frontmatter, so
-   do not re-derive or restate those same fields.
-4. **Interactive session only -- ask the SBOM author about remaining
-   gaps they're plausibly positioned to know:** intended use, training-data
-   provenance/consent, deployment restrictions -- not facts derivable from
-   files (those belong in steps 2-3, not here). Ask targeted questions for
-   *specific* remaining gaps only, not an open-ended interview. **Skip
-   this step entirely in a non-interactive run** (CI, batch, no human to
-   answer) -- do not block waiting for input.
-
-   **The answer decides the role -- is it the fact, or a pointer to the
-   fact?**
-   - The SBOM author states the fact itself ("it's MIT", "yes, trained on
-     our internal support-ticket corpus"): mark it `Source: SBOM author |
-     Role: sbomAuthorSupplied | Date: <ISO 8601 date>` -- never `Role:
-     inferred`; you didn't derive it, you relayed what you were told.
-   - The SBOM author points at a source instead ("look at
-     CONTRIBUTING.md", "read the wiki page", "try the HF card", "infer it
-     from the changelog"): go look. The role is *never*
-     `sbomAuthorSupplied` here -- it's whichever of
-     `declared`/`externalReported`/`inferred` matches how you actually got
-     the value from that source once you looked (see the role vocabulary
-     in `working-docs/implementation/provenance/role-vocabulary.md`).
-5. **Before using any source outside this project** -- whether the SBOM
-   author pointed you at it (step 4) or you noticed it **on your own
-   initiative**: already in your context window, in another file you have
-   permission to read, or at a known remote location (e.g. PyPI, arXiv,
-   Hugging Face Hub, GitHub, GitLab, Codeberg, or a URL already visible in
-   context) -- stop and ask the SBOM author for permission first. Name
-   exactly what you found and where; an unprompted find needs an *at
-   least as* explicit ask as a prompted one, since nothing invited you to
-   go looking. Never fold such a finding into a fragment silently. That
-   permission check is a consent gate, not a provenance role -- it still
-   never makes the result `sbomAuthorSupplied`.
-6. Draft your own fragment (`*.spdx3.json`) containing only the elements
-   or relationships you infer from prose (e.g. a `dataset_DatasetPackage`
-   plus a `trainedOn` relationship, or a `comment` refining a license
-   guess). Mark every inferred value with the provenance string above.
-   If any field or comment references a file path (e.g. citing where in
-   the repo you found the evidence), write it POSIX-style
-   (`docs/model-card.md`, not `docs\model-card.md`) regardless of what OS
-   you're running on -- Pitloom-generated SBOMs are byte-identical across
-   operating systems, and a backslash path in agent-authored content would
-   be the one thing that isn't.
-
-   **Default precedence: the deterministic result wins.** If step 2
-   already set a field, do not silently re-propose a different value for
-   it in your own fragment -- that produces two conflicting relationships
-   on the same subject with no way for a reviewer to tell which one is
-   current.
-
-   **Override path**, when you disagree: you may override a
-   deterministic value only when prose gives clear contradicting evidence
-   (e.g. the frontmatter `license:` looks stale against what the README
-   body actually says). When you do, record *both* values and your
-   reasoning in the fragment entry's provenance comment:
-
-   ```text
-   Source: <your agent name> (<vendor>) | Role: inferred | Overrides: <deterministic value> | Reason: <why>
-   ```
-
-   and say so explicitly in your final report (step 11) -- an override
-   must never be silent.
-7. **Pre-merge check (mandatory):** validate each drafted fragment (the
-   deterministic one from step 2 and your own from step 6) is
-   syntactically valid JSON before registering it -- a fragment with
-   broken JSON is silently dropped by `merge_fragments()`'s catch-and-warn
-   behaviour, so catch it now rather than after a wasted `loom` run:
+1. Generate a base SBOM first, if not already done (`sbom-generate`), and
+   **record the exact command that produced it** -- target, `-o`, `--config`,
+   `--id-registry`, `--use-lockfile`/`--no-use-lockfile`, `--enrich`,
+   `--allow-build` with its `--build-timeout`. Step 9 reuses it whole and step 2
+   needs its `--config`, `--id-registry` and `--use-lockfile` parts: ids are
+   content-addressed, so any difference can make the fragment miss the base.
+   After a Pitloom upgrade, regenerate the base first if the CHANGELOG shows
+   changed file discovery for this project's build backend.
+2. **Run the deterministic pass first**, when a local AI model file is in
+   scope; skip it otherwise (plain Python project, Hugging Face model, or a
+   file that is not a model: `loom enrich` fails with an `ERROR:`: skip it and
+   relay Pitloom's advice) and when the base run used `--enrich` or its config
+   `enrich = true` (same pass: merging both duplicates each dataset). Read the
+   fragment's `@graph` for what it filled:
 
    ```bash
-   python3 -c "import json,sys; json.load(open(sys.argv[1]))" \
-     fragments/agent-enrichment.spdx3.json
+   loom enrich <model-file> --project-dir <dir> -o <dir>/model.enrich.spdx3.json
    ```
 
-   For a stronger check, run the fragment through the same SPDX 3
-   JSON-LD deserialiser `merge_fragments()` itself uses -- this catches
-   the same broken-JSON-LD cases `merge_fragments()` swallows as a
-   warning, plus SPDX-shape problems (e.g. an unknown property or type)
-   that plain JSON-syntax validity would miss:
+   - **Always pass `-o <project-dir>/model.enrich.spdx3.json`** (step 8
+     registers a project-relative path) and `--project-dir <dir>` (the directory
+     given to `loom project`/`loom generate`) plus the base run's `--config`,
+     `--id-registry` and `--use-lockfile`/`--no-use-lockfile` if used; without
+     `--project-dir` every reference dangles. Omit it for a `loom model` base.
+   - The fragment attaches only if the base has an `ai_AIPackage` for that
+     model; if not, say so instead of merging.
+   - `loom enrich` cannot reproduce a base built with `--allow-build`:
+     if file lists differ, the merge fails; say so, do not merge.
 
-   ```bash
-   python3 -c "
-   import sys
-   from spdx_python_model.bindings import v3_0_1 as spdx3
-   with open(sys.argv[1], 'rb') as f:
-       spdx3.JSONLDDeserializer().read(f, spdx3.SHACLObjectSet())
-   " fragments/agent-enrichment.spdx3.json
-   ```
-
-8. Register **both** fragments so Pitloom merges them on the next run:
+   If `loom enrich` prints `WARNING:`, `ERROR:` or `FILE=`, the model is a stub or
+   the card has a `license`, read `references/deterministic-pass.md`.
+3. Read the project's `README.md` / model card **prose** and other local docs.
+   Propose only fields for gaps step 2 left untouched. If the model's
+   `ai_AIPackage` is a **stub** (its file's `Source outcome` is `refused` or
+   `failed`, bar a kit run's: Pitloom did not read it), a
+   name ends `...~<hex>`, a CRFsuite/fastText model has `num_labels` but no
+   `label`, or `\uXXXX` appears in a name or description, read
+   `references/model-stub-diagnosis.md` and tell the user the cause before
+   inferring what the file itself would give. Never add `--trust-model-files` or
+   raise a model-scan cap yourself; never write a cut name, dropped label or
+   unescaped control back into a fragment.
+4. **Interactive only -- ask the SBOM author about remaining gaps
+   they're plausibly positioned to know** (intended use, training-data
+   provenance/consent, deployment restrictions; not facts derivable from
+   files), with targeted questions for *specific* gaps. **Skip this step in a
+   non-interactive run** -- do not block waiting for input. **The answer
+   decides the asserter:** a fact the author states is `sbom-author`, never
+   `ai-agent`; if the author points at a source, go look, and the asserter is
+   not `sbom-author`, bar step 6 (`references/provenance-roles.md`).
+5. **Before using any source outside this project** -- one the SBOM author
+   pointed you at (step 4), or one you noticed **on your own initiative** (in
+   your context window, another readable file, or a remote location such as
+   PyPI, arXiv, Hugging Face Hub, GitHub, GitLab, Codeberg or a URL already in
+   context) -- stop and ask the SBOM author for permission first. Name exactly
+   what you found and where; an unprompted find needs an *at least as* explicit
+   ask. Never fold such a finding into a fragment silently. This gate is not an
+   asserter: it never makes the result `sbom-author`.
+   **Non-interactive run:** use no outside source; list what you found and where
+   in the final report as "not used -- needs consent".
+6. Draft your own fragment (`*.spdx3.json`) containing only the elements or
+   relationships you infer from prose (e.g. a `dataset_DatasetPackage` plus a
+   `trainedOn` relationship), each marked with the claim string above and file
+   paths POSIX-style on every OS. A `Relationship` must point at real ids: copy
+   the `spdxId` of the `ai_AIPackage` with the model's `name` (a base model has
+   its own) from the base SBOM, and restate a base element exactly (`spdxId`
+   and `name`), once per fragment, to add to it: a second copy is silently
+   lost, and a stale id silently adds a second, valid `ai_AIPackage`. A
+   `hasDeclaredLicense`/`hasConcludedLicense` `to` must be an `AnyLicenseInfo`
+   or one of its subclasses (a `LicenseExpression`, never a bare
+   `SimpleLicensingText`) and its `from` a package, file or snippet. **A
+   licence you infer is no relationship until the SBOM author confirms it:**
+   show the licence and its evidence, and ask. On a yes: `hasConcludedLicense`,
+   `Asserter: sbom-author`, keeping your `Tool` and `Basis: inferred`. Without
+   one, or with no one to ask: only the claim, no licence element or
+   relationship. Before writing either, or adding to a base relationship, read
+   `references/examples.md`. **The deterministic result wins by default:**
+   propose no other value for a field step 2 set. First read the element's
+   `conflict/2` Annotations in the base SBOM (`references/provenance-roles.md`)
+   and report any on that field. **Override** only when prose clearly
+   contradicts it (e.g. a stale frontmatter `license:`): record *both* values
+   and your reason in the `Note:` of that entry's claim string (form in the
+   same file) and say so in the final report (step 11).
+7. **Pre-merge check (mandatory):** read every drafted fragment (step 2's and
+   step 6's) with the JSON-LD deserialiser `merge_fragments()` uses, run with
+   Pitloom's own interpreter, not any `python3` on `PATH`; exit 0 is a pass.
+   Before running it, read `references/pre-merge-check.md`: the one-liner, the
+   `uvx`/`pipx` spellings and what it catches. Never `uv run --with` for it (it
+   builds the project, against the `--allow-build` hard rule), and never `loom
+   fragment validate`/`spdx3-validate` on a fragment (it fails SHACL on its
+   own; step 10 validates the merged SBOM).
+8. Register **each fragment you have** in the config the base run read, added
+   to any existing `files` list (with `--config`, and where to keep them: read
+   `references/examples.md`, section 4). `required = true` makes a missing or
+   unparsable fragment fail the run instead of being skipped with a `WARNING:`:
 
    ```toml
    [tool.pitloom.fragment]
    files = [
-     "model.enrich.spdx3.json",
-     "fragments/agent-enrichment.spdx3.json",
+     { path = "model.enrich.spdx3.json", required = true },
+     { path = "fragments/agent-enrichment.spdx3.json", required = true },
    ]
    ```
 
-9. Re-run `loom project <path>` or `loom generate <path>` (generate again) so
-   the merged, enriched SBOM is written.
-10. **Post-merge check (mandatory):** use the `sbom-validate` skill (URL
-   in "See also" below) on `<merged-sbom-file>` -- a syntactically valid
-   fragment can still miss a required property or use the wrong
-   relationship type, which only shape/SHACL validation catches. Minimal
-   fallback: `pip install "pitloom[validate]"` then
-   `loom fragment validate <merged-sbom-file>`.
+9. Re-run **the exact command that produced the base SBOM** (step 1). If either
+   run reads licences, prepare the licence database before both, as
+   `sbom-generate`'s Requirements say: a run without it has other licence ids.
+10. **Post-merge check (mandatory):** use the `sbom-validate` skill on
+    `<merged-sbom-file>`: only SHACL validation catches a missing required
+    property or a wrong relationship type. Minimal fallback: `loom fragment
+    validate <merged-sbom-file>` (Requirements).
+11. Tell the user what was found deterministically (step 2), inferred from
+    prose (step 6) and supplied by the SBOM author (step 4), and call out any
+    unconfirmed licence, override or `conflict/2` record: agent-relayed data,
+    not ground truth. Say that a later change to the built files or the
+    version makes the next run fail until re-enriched (below), and name the files you
+    added and the config you changed.
 
-11. Tell the user what was found deterministically (step 2), what was
-   inferred from prose (step 6), and what the SBOM author supplied
-   directly (step 4) -- and call out any override from step 6 explicitly
-   -- this is provenance-tracked, agent-relayed data, not ground truth.
+### Troubleshooting: dangling references
 
-For the full enrichment data-source table, the `[tool.pitloom] enrich`
-enable/disable model, and the dataset-relationship field map, see
-`working-docs/design/sbom-enrichment.md` in the Pitloom repository.
+A fragment whose ids the base SBOM lacks gives a `WARNING:` per dangling
+reference, then the run fails (`ERROR:`, exit 1; both end
+`[reference-not-found]`). Take the stale fragments out of `files` first (else
+regenerating fails too), regenerate the base, re-run enrichment and merge
+again; never retry the same merge. Never create or write an ID registry or pin
+ids from this skill: if the user asks to pin ids or create a registry, hand off
+to `sbom-generate` ("Pinning element ids"). Before regenerating, read
+`references/dangling-references.md`: the steps, each cause with its fix.
 
 ## Complete a standard's minimum elements
 
-A separate entry point into the same fragment/provenance/merge mechanism above,
-driven by a **checklist** (a named standard's required elements) instead of
-open-ended prose reading. Use this when the request names a standard or asks what's
-missing for compliance, rather than asking for enrichment in general.
+The same fragment/merge mechanism, driven by a **checklist** (a named
+standard's required elements). Use it when the request names a standard or asks
+what's missing for compliance. Steps a and b work on any SPDX 3 SBOM; the merge
+(step f) needs a project-directory base: for any other SBOM stop after b and
+report the gaps, or hand over a drafted fragment unmerged and say so.
 
-Steps below are lettered (a-g) to keep them visually distinct from the numbered
-steps 1-11 above, which they reference by number.
+a. **Identify the standard(s):** NTIA 2021; FSCT 2024; CISA 2026 (current
+   baseline; supersedes NTIA 2021); G7 SBOM for AI 2026 (additive; only with an
+   `ai_AIPackage`); BSI TR-03183-2 v2.1. Unnamed: interactive, ask;
+   non-interactive, use CISA 2026, plus G7 SBOM for AI 2026 when the SBOM has an
+   `ai_AIPackage`, and say in the report these were the default. Checklists:
+   read `references/minimum-elements.md` (NTIA, FSCT, CISA),
+   `references/minimum-elements-g7.md` (G7) or
+   `references/minimum-elements-bsi.md` (BSI).
+b. **Gap analysis:** per element, report present / missing /
+   `NOASSERTION`-or-empty (a licence with no relationship is missing); the
+   reference's "covered"/"conditional" calls were checked against one real SBOM.
+   Asked only whether it complies: report, offer steps c-g and stop here. A stub `ai_AIPackage` (step 3) counts every G7 model
+   element it lacks as missing: report its stderr cause first. Optional cross-check, when
+   the user asks or agrees (non-interactive: only if `sbomcheck` is already
+   installed, else report the command), `-c` one of `ntia`, `fsct3`, `cisa2026`,
+   `g7ai`, `bsi`:
 
-a. **Identify the target standard(s).** NTIA 2021, CISA 2026 (the current baseline --
-   supersedes NTIA 2021), or G7 SBOM for AI 2026 (additive, only when the SBOM has an
-   `ai_AIPackage`). If the user doesn't name one, ask, or default to CISA 2026 (plus
-   G7 AI if applicable) since it's the current baseline. See
-   `references/minimum-elements.md` for the three checklists, each element mapped to
-   the Pitloom/SPDX 3 field that already carries it.
-b. **Gap analysis.** For each element in the chosen checklist(s), check the base SBOM
-   JSON-LD for the mapped field and report present / missing / `NOASSERTION`-or-empty.
-   Don't assume the reference file's "covered"/"conditional" calls still hold --
-   they were checked against one real generated SBOM, not guaranteed for every run.
-c. **Resolve each gap using the same precedence steps 2-5 above already establish**:
-   the deterministic `loom enrich` pass first, then README/model-card/other local
-   file prose, then (interactive sessions only, consent-gated per step 5 above)
-   anything found outside the project on the agent's own initiative. Only reach
-   step d below for what's still unresolved after this.
-d. **Interactive-only, one field at a time.** Ask the user for each remaining gap,
-   using `references/minimum-elements.md`'s question bank for phrasing and "where to
-   look" guidance. Apply the same role-decision rule as step 4 above (the user states
-   the fact directly -> `sbomAuthorSupplied`; the user points at a source -> go look,
-   role is `declared`/`externalReported`/`inferred` per how it was obtained). Skip
-   this step entirely in a non-interactive run, same as above.
+   ```bash
+   sbomcheck -s spdx3 -c cisa2026 -r json -o report.json sbom.spdx3.json
+   ```
 
-- **Lead with effort-to-impact, not checklist order.** Before asking, rank the
-     remaining gaps: quick answers (a plain yes/no, a fact the user obviously already
-     knows) and answers that resolve multiple elements or multiple standards at once
-     go first (e.g. setting `[[tool.pitloom.creator]]` closes both `SBOM Author` and
-     `Component Producer` for the main package in one step -- see
-     `references/minimum-elements.md`'s NTIA "Supplier Name" row for why). Say up
-     front which few answers would close most of the remaining gap, so the user can
-     judge where their time actually pays off -- don't just work a flat list top to
-     bottom.
-- **Exit path.** The user can stop the Q&A at any point ("stop", "that's enough",
-     "skip the rest", or equivalent). This is not a failure -- proceed straight to
-     step f (draft/validate/merge) with whatever was gathered, and list the
-     still-unresolved elements as open gaps in step g's final report rather than
-     blocking on them or insisting they be answered first.
-e. **Contradiction check.** Before drafting the fragment, compare each new answer
-   against the base SBOM's existing value for that field and against other answers
-   already collected this session -- if they conflict, surface both and ask the user
-   to confirm which stands, the same way step 6 above handles a prose-vs-frontmatter
-   conflict, generalised to interactively-collected answers too. Never silently pick
-   one.
-f. **Draft, validate, register, merge, validate** -- reuse steps 6-10 above verbatim.
-   No new mechanism: this workflow only changes *what* gets proposed and *how it's
-   selected*, not how it's recorded or merged.
-g. **Final report.** List which elements are now satisfied, which remain unknown by
-   explicit user choice (write `NOASSERTION`/"unknown" in the fragment, per CISA
-   2026's "Explicitly Identifying Unknown Information" practice, rather than silently
-   omitting the field), and which have no automatable path at all (SBOM Author
-   Signature, most G7 AI Security Properties/KPI elements, dataset statistical
-   properties) with a plain note that they need something outside this workflow.
+   Its `present` means the property exists, not that the value is right; for
+   install, outcomes and per-`missing` action read "Cross-check with the
+   checker" in `references/minimum-elements-workflow.md`.
+c. **Resolve gaps by the precedence of steps 2-5.** This fills *extraction*
+   gaps, not *recording* gaps (an element whose SPDX 3.0.1 field does not
+   exist): never stretch a neighbouring property; list it in step g.
+d. **Interactive only, one field at a time.** When you ask, read
+   `references/minimum-elements-questions.md` and apply step 4's asserter rule; the
+   user can stop at any point (go to step f, list the rest as open gaps). Skip
+   in a non-interactive run.
+e. **Contradiction check** before drafting, against the base SBOM's value,
+   its `conflict/2` records and earlier answers. Interactive: ask which stands.
+   Non-interactive: keep the base value, record the candidate in the provenance
+   comment, list an open conflict in step g. Never pick silently.
+f. **Draft, validate, register, merge, validate:** reuse steps 6-10.
+g. **Final report:** elements now satisfied; those unknown by the user's choice
+   (write `NOASSERTION`, don't omit the field); those with no automatable path.
+   Name the standards applied.
 
-`references/minimum-elements.md` also lists a manual, optional cross-check
-(`ntia-conformance-checker`) for NTIA/CISA targets -- not a required step, and not
-wired into this skill.
+Read `references/minimum-elements-workflow.md` for step d's ranking, step g's
+licence-`NOASSERTION` recipe and its no-automatable-path list.
 
 ## Check stderr for INFO:/WARNING:/ERROR: lines
 
-`loom enrich`/`loom project`/`loom generate`/`loom merge` log to stderr
-with a grep-able `INFO:`/`WARNING:`/`ERROR:` prefix -- exactly one of
-the three, always at the start of the line (see AGENTS.md's "CLI
-output" section,
-<https://github.com/bact/pitloom/blob/main/AGENTS.md#cli-output>, for the
-full convention). Relevant here in particular: merging a fragment
-against a base SBOM whose element ids no longer match it (see "If a
-base SBOM already exists" above) logs a `WARNING:` naming the dangling
-reference and fails the merge (non-zero exit, `ERROR:` line) --
-regenerate the base SBOM and re-run enrichment rather than retrying the
-same merge. `INFO:` covers normal status worth surfacing too, e.g. a
-step being skipped. Scan stderr for all three prefixes after running
-any of these commands and mention any hit to the user -- don't let a
-real warning pass by unmentioned just because the command exited 0.
+`loom enrich`/`project`/`generate`/`merge` log to stderr with the convention in
+`sbom-generate`'s "Check stderr" section: scan it after every call and mention
+any hit, even on exit 0. When a line ends in a `[code]`, read
+`references/messages.md` for what it means and what to tell the user; relay
+its advice, never run the fix. After an ambiguous-name pin (`sbom-generate`'s
+`references/id-registry.md`), a `WARNING: ID registry: ... is registered for
+both` line on every run is expected. `ERROR: loom <command>: ID registry: FILE=...: version 3,
+expected 4 ... [registry-wrong-format]` means an old-format registry: never delete or rewrite it from this
+skill; hand the user to `sbom-generate` ("Pinning element ids"), or when
+non-interactive stop and report the `ERROR:`. A
+`[credentials-unsafe/written]` `WARNING:` (the SBOM holds a credential) or
+`[credentials-unsafe/refused]` `ERROR:` (no SBOM written): follow
+`sbom-generate`'s "Check stderr".
 
 ## See also
 
-- `references/examples.md` -- full worked example.
-  <https://github.com/bact/pitloom/blob/main/skills/sbom-enrich/references/examples.md>
-- `references/minimum-elements.md` -- the NTIA/CISA/G7 checklists,
-  field mappings, and question bank for "Complete a standard's minimum
-  elements" above.
-  <https://github.com/bact/pitloom/blob/main/skills/sbom-enrich/references/minimum-elements.md>
-- The sibling `sbom-generate` skill -- generates the base SBOM this
-  enriches.
+- `sbom-generate`: generates the base SBOM; owns the ID registry reference.
   <https://github.com/bact/pitloom/blob/main/skills/sbom-generate/SKILL.md>
-- The sibling `sbom-validate` skill -- the mandatory post-merge check.
+- `sbom-validate`: the mandatory post-merge check.
   <https://github.com/bact/pitloom/blob/main/skills/sbom-validate/SKILL.md>
-- `docs/resources.md` -- SPDX 3 spec, ontology, and JSON Schema links.
-  <https://bact.github.io/pitloom/resources/>

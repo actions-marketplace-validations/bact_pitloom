@@ -8,7 +8,7 @@
 Two files carrying the same metadata in a different order (a Safetensors
 header, a GGUF key-value table, a Keras config) are the same input. Keys are
 sorted where they reach the output: per-key provenance
-(:func:`pitloom.extract._extract_utils.record_dict_field_provenance`) and
+(:func:`pitloom.extract.ai_model._content_claims.record_key_claims`) and
 ``ai_hyperparameter`` (``_populate_ai_pkg_hyperparameters``, and the
 ``pitloom.loom`` run).
 
@@ -30,7 +30,7 @@ from pitloom.assemble import generate_model_sbom
 from pitloom.assemble.spdx3._ai_package import _populate_ai_pkg_hyperparameters
 from pitloom.core.ai_metadata import AiModelMetadata
 from pitloom.core.creation import CreationMetadata
-from pitloom.extract._extract_utils import record_dict_field_provenance
+from tests._wheel_models import safetensors_bytes
 
 _METADATA = {
     "modelspec.title": "demo",
@@ -47,12 +47,13 @@ def _reversed(data: dict[str, str]) -> dict[str, str]:
 
 def _safetensors_sbom(tmp_path: Path, metadata: dict[str, str]) -> str:
     model = tmp_path / "model.safetensors"
-    model.write_bytes(b"fake")
+    model.write_bytes(safetensors_bytes())
     ctx = MagicMock()
     ctx.__enter__ = MagicMock(return_value=ctx)
     ctx.__exit__ = MagicMock(return_value=False)
     ctx.metadata.return_value = metadata
     ctx.keys.return_value = ["w"]
+    ctx.get_slice.return_value.get_shape.return_value = [1]
     module = MagicMock()
     module.safe_open.return_value = ctx
     with patch.dict("sys.modules", {"safetensors": module}):
@@ -61,7 +62,7 @@ def _safetensors_sbom(tmp_path: Path, metadata: dict[str, str]) -> str:
             creation_metadata=CreationMetadata(
                 creation_datetime="2026-01-01T00:00:00Z"
             ),
-            registry=None,
+            id_registry=None,
         )
 
 
@@ -71,14 +72,8 @@ def test_safetensors_metadata_order_does_not_change_the_bytes(
     permuted = _reversed(_METADATA)
     assert list(permuted) != list(_METADATA)  # the input really differs
     first = _safetensors_sbom(tmp_path, _METADATA)
-    assert "__metadata__.zeta" in first  # the keys reach the output
+    assert "#/__metadata__/zeta" in first  # the keys reach the output
     assert first == _safetensors_sbom(tmp_path, permuted)
-
-
-def test_dict_field_provenance_is_recorded_in_key_order() -> None:
-    provenance: dict[str, str] = {}
-    record_dict_field_provenance(provenance, "properties", ["b", "c", "a"], "S")
-    assert list(provenance) == ["properties.a", "properties.b", "properties.c"]
 
 
 def _hyperparameter_keys(entries: Any) -> list[str]:

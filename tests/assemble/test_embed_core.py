@@ -6,8 +6,8 @@
 """Tests for pitloom.embed: core embed_sbom_in_wheel / embed_wheel_sbom API,
 plus the first batch of CLI (embed-wheel / wheel --embed) tests.
 
-See also: test_embed_internals.py, test_embed_cli.py -- this module's
-siblings, split from the original test_embed.py.
+See also: test_embed_internals.py, test_embed_cli.py -- the siblings
+covering internal helpers and the CLI surface.
 """
 
 from __future__ import annotations
@@ -28,11 +28,11 @@ import pytest
 from installer.sources import WheelFile
 
 from pitloom import __main__
-from pitloom.embed import (
-    _validate_sbom_filename,
-    embed_sbom_in_wheel,
-    embed_wheel_sbom,
-)
+from pitloom._embed_wheel_checks import validate_sbom_filename
+from pitloom.embed import embed_sbom_in_wheel, embed_wheel_sbom
+from pitloom.messages import code_of
+from tests._spdx3_validate import assert_spdx3_valid
+from tests.kv_helpers import records
 
 from .conftest import _SAMPLE_SPDX3_JSON, _make_dummy_wheel
 
@@ -143,7 +143,7 @@ def test_embed_sbom_missing_dist_info_raises(tmp_path: Path) -> None:
     with zipfile.ZipFile(bad_wheel, "w") as zf:
         zf.writestr("pkg/__init__.py", b"")
 
-    with pytest.raises(ValueError, match="no .dist-info directory found"):
+    with pytest.raises(ValueError, match="no top-level .dist-info"):
         embed_sbom_in_wheel(bad_wheel, _SAMPLE_SPDX3_JSON)
 
 
@@ -232,15 +232,7 @@ def test_embed_wheel_sbom_with_project_fixture(tmp_path: Path) -> None:
     # 4. spdx3-validate validation
     sbom_file = tmp_path / "fixture_sbom.spdx3.json"
     sbom_file.write_text(sbom_json, encoding="utf-8")
-    val_res = subprocess.run(
-        [sys.executable, "-m", "spdx3_validate", "--json", str(sbom_file)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert val_res.returncode == 0, (
-        f"spdx3-validate failed: {val_res.stderr} {val_res.stdout}"
-    )
+    assert_spdx3_valid(sbom_file)
 
 
 def test_embed_wheel_sbom_ignores_conflicting_in_tree_egg_info(
@@ -248,14 +240,12 @@ def test_embed_wheel_sbom_ignores_conflicting_in_tree_egg_info(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real end-to-end regression (plan's Case 14) for the installed-
-    metadata source's ``include_installed_metadata=False`` gate on
-    embed-wheel's actual call sites (``embed.py``'s
-    ``_generate_embed_sbom_json``, ``cli/commands/embed_wheel.py``'s
-    ``_resolve_project_dir_and_config``) -- not just a direct
-    ``read_project()`` call. Unlike a bare ``read_project()`` unit test,
-    this exercises the real ``embed_wheel_sbom()`` entry point, so it
-    would catch a future edit that drops the kwarg from either call site.
+    """End to end through the real ``embed_wheel_sbom()`` entry point: the
+    installed-metadata source's ``include_installed_metadata=False`` gate on
+    embed-wheel's call sites (``_embed_generate.py``'s
+    ``_generate_embed_sbom_json``, ``cli/commands/_embed_wheel_batch.py``'s
+    ``resolve_project_dir_and_config``) holds; a bare ``read_project()`` unit
+    test would miss a call site that drops the kwarg.
 
     ``embed_wheel_sbom()`` already sources its SBOM's project metadata
     from the *wheel's own* embedded ``.dist-info/METADATA`` (via
@@ -318,7 +308,7 @@ def test_cli_embed_wheel_single(
     assert __main__.main() == 0
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
+    assert records(captured.out, "SBOM")
     assert "clipkg-1.0.0-py3-none-any.whl" in captured.out
 
     with WheelFile.open(wheel_path) as wf:
@@ -359,17 +349,17 @@ def test_cli_wheel_embed_flag(
     assert __main__.main() == 0
 
     captured = capsys.readouterr()
-    assert "pitloom: embedded" in captured.out
+    assert records(captured.out, "SBOM")
 
     with WheelFile.open(wheel_path) as wf:
         wf.validate_record()
 
 
 def test_validate_sbom_filename_edge_cases() -> None:
-    """Test _validate_sbom_filename rejects null bytes, traversal, and whitespace."""
+    """Test validate_sbom_filename rejects null bytes, traversal, and whitespace."""
     for bad in ("", "   ", "\x00", "a/b", "a\\b", "..", ".", "C:x", "a:b"):
-        with pytest.raises(ValueError, match="Invalid SBOM filename"):
-            _validate_sbom_filename(bad)
+        with pytest.raises(ValueError, match="sbom_filename: must be a file name"):
+            validate_sbom_filename(bad)
 
 
 def test_embed_wheel_sbom_basename_with_extension_normalized(tmp_path: Path) -> None:
@@ -389,11 +379,17 @@ def test_embed_wheel_sbom_basename_with_extension_normalized(tmp_path: Path) -> 
 def test_embed_sbom_empty_content_raises(tmp_path: Path) -> None:
     """Test embed_sbom_in_wheel raises ValueError on empty or whitespace SBOM."""
     wheel_path = _make_dummy_wheel(tmp_path, "empty_sbom", "1.0.0")
-    with pytest.raises(ValueError, match="SBOM content cannot be empty"):
-        embed_sbom_in_wheel(wheel_path, "")
-
-    with pytest.raises(ValueError, match="SBOM content cannot be empty"):
-        embed_sbom_in_wheel(wheel_path, "   \n\t  ")
+    for content, got in (
+        ("", "a string ''"),
+        ("   \n\t  ", "a string '   \\n\\t  '"),
+        (b"  ", "a value of type bytes"),
+    ):
+        with pytest.raises(ValueError) as caught:
+            embed_sbom_in_wheel(wheel_path, content)
+        assert str(caught.value) == (
+            f"sbom_content: must be an SBOM, not empty or white space only, got {got}"
+        )
+        assert code_of(caught.value) == "option-invalid"
 
 
 def test_embed_sbom_preserves_file_permissions(
@@ -418,14 +414,33 @@ def test_embed_sbom_preserves_file_permissions(
     target_mode = stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH  # 0o644
     os.chmod(wheel_path, target_mode)
 
-    if sys.platform == "win32":
-        expected_orig_mode = wheel_path.resolve().stat().st_mode
-        chmod_spy = Mock(wraps=os.chmod)
-        monkeypatch.setattr("pitloom._embed_wheel.os.chmod", chmod_spy)
+    expected_orig_mode = wheel_path.resolve().stat().st_mode
+    chmod_spy = Mock(wraps=os.chmod)
+    monkeypatch.setattr("pitloom._embed_wheel.os.chmod", chmod_spy)
 
     embed_sbom_in_wheel(wheel_path, _SAMPLE_SPDX3_JSON)
-    current_mode = stat.S_IMODE(wheel_path.stat().st_mode)
-    if sys.platform == "win32":
-        chmod_spy.assert_called_once_with(wheel_path.resolve(), expected_orig_mode)
-    else:
-        assert current_mode == target_mode
+    chmod_spy.assert_called_once_with(wheel_path.resolve(), expected_orig_mode)
+    if sys.platform != "win32":
+        assert stat.S_IMODE(wheel_path.stat().st_mode) == target_mode
+
+
+def test_embed_after_2107_clamps_the_zip_date_and_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """SOURCE_DATE_EPOCH after 2107 is no crash: the entries are dated
+    2107-12-31 23:59:58 and one coded WARNING says so."""
+    wheel_path = _make_dummy_wheel(tmp_path, "demo_pkg", "1.0.0")
+    # 2999-12-31: past 2107, yet within the range Windows' date functions take.
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "32503679999")
+    with caplog.at_level("WARNING"):
+        _, arcname, _, floored = embed_sbom_in_wheel(wheel_path, _SAMPLE_SPDX3_JSON)
+    assert floored is False
+    with zipfile.ZipFile(wheel_path) as zf:
+        assert zf.getinfo(arcname).date_time == (2107, 12, 31, 23, 59, 58)
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert [getattr(r, "pitloom_code", None) for r in warnings] == [
+        "datetime-not-recordable"
+    ]
+    assert "2107-12-31" in warnings[0].getMessage()

@@ -7,16 +7,73 @@
 
 These classes are the format-neutral internal representation of dataset
 metadata. They have no dependency on any SBOM library, making them easy
-to test and to consume from any serializer.
+to test and to consume from any serialiser.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Final
+
+from pitloom.core.claim import SourceOutcome
+from pitloom.core.value_strength import is_placeholder as _is_placeholder
+
+#: Package comment for a dataset or model whose source lists several licences.
+#: Argument: the source (``dataset card``, ``Croissant file``, ...).
+SEVERAL_LICENCES_COMMENT = (
+    "The %s lists several licences; it does not say whether they combine as AND or OR."
+)
+
+
+def is_placeholder(text: str) -> bool:
+    """Whether *text* is ``unknown``, ``NOASSERTION`` or ``N/A`` (any case),
+    a value that is not a claim: the ``dataset`` row of
+    :mod:`pitloom.core.value_strength`. ``NONE`` is not one: for a licence
+    it is a statement."""
+    return _is_placeholder("dataset", text)
+
+
+#: A field set and copied only together with the one it follows, from the
+#: same source: :class:`DatasetMetadata` field -> its follower.
+FOLLOWER_FIELDS: dict[str, str] = {"license": "further_licenses"}
+
+#: The provenance key of :attr:`DatasetMetadata.dataset_types`, singular as
+#: every key Pitloom writes.
+DATASET_TYPE_KEY: Final = "dataset_type"
+#: The provenance key of :attr:`DatasetMetadata.creator`: the SPDX property it
+#: is written to, ``originatedBy``.
+DATASET_CREATOR_KEY: Final = "originated_by"
+#: The :class:`DatasetMetadata` fields whose provenance key is spelt here.
+_PROVENANCE_KEYS: Final[dict[str, str]] = {
+    "dataset_types": DATASET_TYPE_KEY,
+    "creator": DATASET_CREATOR_KEY,
+}
+
+
+def provenance_key(field_name: str) -> str:
+    """The key of :attr:`DatasetMetadata.provenance` that the field
+    *field_name* has."""
+    return _PROVENANCE_KEYS.get(field_name, field_name)
+
+
+@dataclass(frozen=True)
+class FurtherLicences:
+    """The licences a source lists after the first, in its order."""
+
+    #: Each licence text, none repeating the first or another.
+    texts: tuple[str, ...]
+    #: The source that lists them, as :data:`SEVERAL_LICENCES_COMMENT`
+    #: names it.
+    lister: str
+
+    @property
+    def comment(self) -> str:
+        """The note that the source does not say how the licences combine."""
+        return SEVERAL_LICENCES_COMMENT % self.lister
 
 
 @dataclass
-# pylint: disable=too-many-instance-attributes
+# pylint: disable-next=too-many-instance-attributes
 class DatasetMetadata:
     """Metadata describing a dataset.
 
@@ -32,17 +89,23 @@ class DatasetMetadata:
         description: Human-readable description.
         download_url: URL where the dataset can be obtained.
             Maps to SPDX 3: ``software_downloadLocation``.
-        license: SPDX license expression or license URL.
+        license: SPDX license expression or license URL; of a source
+            listing several, the first.
+        further_licenses: The licences the same source lists after
+            :attr:`license`; set and copied only together with it.
         keywords: Topic keywords.
         creator: Name of the individual or organisation that created the dataset.
+            Maps to SPDX 3: ``originatedBy``; its :attr:`provenance` key is
+            ``originated_by``.
         dataset_types: Dataset modality/type strings matching SPDX
             ``dataset_DatasetType`` enum names (e.g. ``["text", "numeric"]``).
             Valid values: ``audio``, ``categorical``, ``graph``, ``image``,
             ``numeric``, ``other``, ``sensor``, ``structured``, ``syntactic``,
             ``text``, ``timeseries``, ``timestamp``, ``video``.
             Maps to SPDX 3: ``dataset_datasetType``.
-        dataset_size: Number of records or items.
-            Maps to SPDX 3: ``dataset_datasetSize``.
+        byte_size: Size in bytes. Maps to SPDX 3.0.1
+            ``dataset_datasetSize`` (3.1: ``byteSize``). No reader sets it
+            yet: a library caller supplies it. A record count is not a size.
         data_collection_process: Free-text description of how data was collected.
             Maps to SPDX 3: ``dataset_dataCollectionProcess``.
         data_preprocessing: List of preprocessing steps applied.
@@ -68,12 +131,13 @@ class DatasetMetadata:
     description: str | None = None
     download_url: str | None = None
     license: str | None = None
+    further_licenses: FurtherLicences | None = None
     keywords: list[str] = field(default_factory=list)
     creator: str | None = None
 
     # SPDX Dataset profile fields
     dataset_types: list[str] = field(default_factory=list)
-    dataset_size: int | None = None
+    byte_size: int | None = None
     data_collection_process: str | None = None
     data_preprocessing: list[str] = field(default_factory=list)
     known_bias: list[str] = field(default_factory=list)
@@ -89,26 +153,51 @@ class DatasetMetadata:
     # Provenance tracking: field name -> source description
     provenance: dict[str, str] = field(default_factory=dict)
 
+    # What happened at each source of this dataset that gave nothing (a
+    # request that failed, a lookup not made), in the order tried; written
+    # in the provenance statement's list ``source_outcome``.
+    source_outcome: list[SourceOutcome] = field(default_factory=list)
+
 
 @dataclass
 class DatasetReference:
-    """A dataset linked to an AI model with a typed role.
+    """A dataset linked to an AI model by a typed relationship.
 
-    The ``role`` string maps to an SPDX 3 ``RelationshipType`` where supported.
-    ``"trainedOn"`` and ``"testedOn"`` map directly to the corresponding
-    SPDX 3.0.1 relationship types.  Other roles (``"finetunedOn"``,
-    ``"validatedOn"``, ``"pretrainedOn"``) fall back to
-    ``RelationshipType.other`` with a comment, pending SPDX 3.1 support.
+    ``relationship_type`` is the dataset's role as its source states it,
+    the name of an SPDX 3 ``RelationshipType``, a plain string, kept as
+    precise as stated. ``"trainedOn"`` and ``"testedOn"`` map directly to
+    the SPDX 3.0.1 relationship types. ``"finetunedOn"`` and
+    ``"pretrainedOn"`` map to ``trainedOn``, and ``"validatedOn"`` and
+    ``"evaluatedOn"`` to ``testedOn``, the nearest true SPDX 3.0.1 types,
+    with the comment ``dataset role: <role>``
+    (:mod:`pitloom.assemble.spdx3.dataset_roles`).
 
     Attributes:
-        role: Semantic role string.  Recognised values: ``"trainedOn"``,
-            ``"testedOn"``, ``"finetunedOn"``, ``"validatedOn"``,
-            ``"pretrainedOn"``.  Any other value falls back to ``other``.
+        relationship_type: The type of the model-to-dataset relationship.
+            Recognised values: ``"trainedOn"``, ``"testedOn"``,
+            ``"finetunedOn"``, ``"validatedOn"``, ``"pretrainedOn"``,
+            ``"evaluatedOn"``.  Any
+            other value maps to ``other``, with a comment naming it.
         metadata: Extracted dataset metadata.
+        said_conflicts: The fields whose ``dataset-conflict`` warning the
+            route that built this reference already said for its dataset
+            (a GGUF reader folding two entries of one dataset), so the
+            assembler's fold by name does not say them again. Empty for a
+            route that said none.
     """
 
-    role: str
+    relationship_type: str
     metadata: DatasetMetadata
+    said_conflicts: frozenset[str] = frozenset()
 
 
-__all__ = ["DatasetMetadata", "DatasetReference"]
+__all__ = [
+    "DATASET_TYPE_KEY",
+    "FOLLOWER_FIELDS",
+    "SEVERAL_LICENCES_COMMENT",
+    "DatasetMetadata",
+    "DatasetReference",
+    "FurtherLicences",
+    "is_placeholder",
+    "provenance_key",
+]

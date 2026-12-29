@@ -1,6 +1,6 @@
 ---
 Created: 2026-09-19
-Last-Modified: 2026-09-20
+Last-Modified: 2026-11-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -28,13 +28,10 @@ See also: [allow-build-termination.md](../implementation/allow-build-termination
 
 ## Build output and extraction
 
-- The `--debug` build-output tail prints a blank line as an empty
-  `DEBUG: Build: build output:` line, with a trailing space.
-- `_clean_line` strips ESC but leaves an OSC sequence's body (e.g.
-  `]8;;url`) in `WARNING:` text.
-- Unverified: wheel entries differing only in case overwrite each other
-  when extracted onto a case-insensitive filesystem, so one entry gets
-  the wrong hash.
+- Entries differing only in case (or Unicode normalisation) overwrite each
+  other when extracted onto a case-insensitive filesystem, so one entry
+  gets the wrong hash; see
+  [archive-member-followups.md](archive-member-followups.md) section 1.
 
 ## Outcome of the fallback
 
@@ -75,7 +72,7 @@ rest.
 ## One predicate, several spellings
 
 - `cli/commands/generate.py` still uses `target_path.is_file()` in its
-  settle chain, where the rest of this PR moved to `os.path.isfile` for
+  settle chain, where the rest of PR #226 moved to `os.path.isfile` for
   the never-raises reason.
 - `embed_wheel.py`'s cwd probe tests `os.path.isfile()` on the project
   config names while `read_project()` tests `Path.exists()` on the same
@@ -94,6 +91,7 @@ rest.
   proves nothing.
 - S1-S8 and the fixture builds run without the network guard.
 - An interrupted run leaves its `pitloom-mcc-*` scratch directory behind.
-- Surviving pytest mutants: `TerminationGuard`'s cleanup order and its
+- ~~Surviving pytest mutants: `TerminationGuard`'s cleanup order and its
   nested hold, the build wait's deadline slack, and
-  `parse_build_timeout`'s empty-match guard.
+  `parse_build_timeout`'s empty-match guard.~~ Killed by tests, 2026-11-26
+  ([mutation-backfill.md](../implementation/mutation-backfill.md)).

@@ -1,6 +1,6 @@
 ---
 Created: 2026-05-10
-Last-Modified: 2026-09-04
+Last-Modified: 2026-12-26
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -11,6 +11,12 @@ SPDX-License-Identifier: CC0-1.0
 This document describes how Pitloom detects, carries, and exports
 licence information from its various input sources into a finished
 SPDX 3 SBOM document.
+
+See also: [license-typing.md](license-typing.md) -- how a value is
+classified (expression, text, `NOASSERTION`/`NONE` individuals), the
+dependency cascade, conflicts and the decisions behind them;
+[license-rules.md](../design/license-rules.md)
+-- the open questions before the rules are made systematic.
 
 ## Overview
 
@@ -40,13 +46,13 @@ LICENSE / LICENCE /
 ──────────────────────────────────────────────────────────────────────────────
 EXTRACT LAYER  (src/pitloom/extract/)
 ──────────────────────────────────────────────────────────────────────────────
-pyproject.py         pytorch_pt2.py         huggingface.py
+pyproject.py         pytorch_pt2.py         huggingface_fetch.py
 setuptools.py        (zip entry            ┌──────────────────────────────┐
-poetry.py             extra/license)       │ 1. card YAML license:        │
-                                           │    if vague/missing:         │
+poetry.py, sdist.py   extra/license)       │ 1. card YAML license:        │
+hatchling.py                               │    if vague/missing:         │
 _license.py ─────────────────────────      │ 2. _detect_license_          │
- detect_license_for_project()              │      from_hf_files()         │
-  ├─ pyproject.toml  project.license       │      → licenseid library     │
+ apply_in_package_license()                │      from_hf_files()         │
+  ├─ (manifest licence read first)         │      → licenseid library     │
   ├─ CITATION.cff    license:              │        (≥ 0.85 confidence)   │
   ├─ codemeta.json   license:              └──────────────────────────────┘
   └─ LICENSE file    (via licenseid)
@@ -69,9 +75,16 @@ document.py build()              document.py build_model()
       └──────────────────┬────────────────────┘
                          │
                  ai.py add_ai_models()
-                 deps.py build_license_elements()
-                   ├─ reuse SimpleLicensingText if duplicate
-                   └─ else create simplelicensing_SimpleLicensingText
+                 deps_license.py add_stated_license()
+                   └─ _license_elements.py (the one builder)
+                        classify_license(): expression │ text │
+                                            NOASSERTION │ NONE │ absent
+                        ├─ reuse the element if duplicate (kind, value)
+                        ├─ LicenseExpression  (valid SPDX expression)
+                        ├─ SimpleLicensingText  (other text)
+                        ├─ NoAssertionLicense / NoneLicense  (individual,
+                        │    no element)
+                        └─ absent: nothing
                          │
               ┌──────────┴──────────┐
               ▼                     ▼
@@ -85,7 +98,7 @@ EXPORT LAYER  (src/pitloom/export/spdx3_json.py)
 ──────────────────────────────────────────────────────────────────────────────
 Spdx3JsonExporter.to_json()
   └─ JSON-LD graph  (@context + @graph)
-       ├─ simplelicensing_SimpleLicensingText
+       ├─ simplelicensing_LicenseExpression / _SimpleLicensingText
        ├─ Relationship  {relationshipType: hasDeclaredLicense}
        └─ Relationship  {relationshipType: hasConcludedLicense}
 ```
@@ -94,37 +107,95 @@ Spdx3JsonExporter.to_json()
 
 ### Python project sources
 
-`src/pitloom/extract/project/pyproject.py` calls
-`detect_license_for_project()` from `_license.py` after parsing
-`pyproject.toml`. That function tries four sources in priority order:
+`src/pitloom/extract/project/_pyproject_license.py` resolves the licence
+after `pyproject.toml` is parsed, in priority order:
 
 1. `project.license` in `pyproject.toml` (PEP 639 SPDX expression or
-   legacy text/file pointer).
-2. `license:` scalar or list in `CITATION.cff`.
-3. `license:` field in `codemeta.json` (URL values are reduced to their
-   SPDX ID segment).
-4. Text content of `LICENSE`, `LICENCE`, `COPYING`, or `COPYRIGHT`
-   (with common suffixes) passed to `detect_license_from_text()` via
-   the `licenseid` library (≥ 0.85 confidence).
+   legacy text/file pointer). Text that LicenseID identifies gives the
+   id (`Method: licenseid_detection`); other text is kept as written.
+2. A `License ::` classifier, when `project.license` is absent, blank or
+   `UNKNOWN`/`NOASSERTION` (`license_or_classifier`, the wheel/sdist rule).
+3. Only when neither states a licence, the project's own licence files
+   (`apply_in_package_license()` in `_license.py`): `license:` in
+   `CITATION.cff`, then `codemeta.json` (URL values reduced to their SPDX
+   ID segment), then the text of `LICENSE`, `LICENCE`, `COPYING` or
+   `COPYRIGHT` (with common suffixes) via LicenseID (≥ 0.85 confidence).
+   When the manifest states a licence (not blank), they are the G2
+   concluded second opinion instead.
 
-`setuptools.py` and `poetry.py` follow the same pattern: they read
-their respective `license` / `license_name` fields and store the result
-in `ProjectMetadata.license_name`.
+`setuptools_cfg.py` (`license`, then `classifiers`), `setuptools_py.py`
+(`setup(license=...)`, then `setup(classifiers=...)`) and `hatchling.py`
+(the build hook: `core.license_expression or core.license`, then
+`core.classifiers`) use the same rule
+and fall back to the licence files the same way. `poetry.py` reads `license`
+only: `poetry-core` derives the licence classifier from it. The result is
+`ProjectMetadata.license_name`.
 
 All extractors record their source in `provenance["license"]` using the
 `Source: … | Field: …` convention.
+
+#### Root-file detection (`_license_detect.py`)
+
+Sources 2-4 are read by `collect_license_candidates()`, a thin directory
+adapter over a pure bytes core, `license_candidates_from_members()`
+(`{root-level name: bytes}` -> candidates). The core does no I/O; an
+sdist feeds it the archive members its one scan already holds. A
+drift-guard test pins that a directory and the same files as bytes give
+identical candidates. Every project reader then applies the result
+through one helper, `apply_in_package_license(metadata, candidates)`
+(stated licence: concluded; silent or blank: declared):
+
+| Surface | Reader | Licence files read from |
+| :--- | :--- | :--- |
+| `loom project <dir>`, library | `pyproject.py`, `setuptools.py`, `poetry.py` | the project directory |
+| Hatchling hook | `hatchling.py` | the project directory |
+| sdist (`.tar.gz`, `.zip`) | `sdist.py` (`_sdist_scan.py`) | root members of `PKG-INFO`'s top directory |
+| wheel, installed metadata | `wheel.py`, `installed.py` | not read (0.21.0, `License-File:`) |
+
+The sdist scan (`_sdist_scan.py`) reads the candidate names
+(`license_source_names()`) among the root-level members of the top
+directory holding the first root-level `PKG-INFO` (else `pyproject.toml`,
+else `setup.cfg`), in its single pass; a member that is a link is read as the one it
+leads to, names normalised as for the file list. Its provenance adds
+the archive: `Source: LICENSE | File: x.tar.gz | Method:
+licenseid_detection | Tool: licenseid==v`. With no `PKG-INFO`, the
+sdist's `pyproject.toml` gives `project.license` and its classifiers
+through the directory's rule (`license_from_project_table()`); a
+`license.file` is read only when it is one of those root members. Rules:
+
+- **Case** (core): names match the `LICENSE`/`LICENCE`/`COPYING`/
+  `COPYRIGHT` x `""`/`.txt`/`.rst`/`.md` list ignoring case
+  (`pick_license_names()`). Where several names differ only in case (a
+  case-sensitive file system, an archive), the list's own spelling wins,
+  else the smallest in `str` order -- never the listing order, which made
+  the directory pick nondeterministic before.
+- **Size cap** (reader; the directory adapter and the sdist scan): a root
+  file over `LICENSE_FILE_MAX_BYTES` (256 KiB) is skipped, read no further
+  than one byte past the cap, with one `WARNING:` naming it
+  (`pitloom.messages.files.warn_over_cap()` with `LICENSE_FILE_CAP`, `once=True`,
+  the wording the usage scan shares). Once per file and process:
+  one run reads a project twice when a lock-file re-read follows the peek.
+  Real licence texts are a few KiB to some tens of KiB, and LicenseID is
+  slow on large text.
+- **Text** (core): UTF-8 with replacement and universal newlines, as
+  `Path.read_text()` gave it; an empty or whitespace-only file gives no
+  candidate. `codemeta.json` is parsed from bytes, so a UTF-8 BOM is
+  accepted; one that is not a JSON object states nothing.
+
+The directory side follows a symlinked licence file, as a plain read does;
+an sdist's link is read as the member it leads to, never one outside.
 
 ### AI model file sources
 
 Only formats that embed metadata in the file itself can carry a licence:
 
-| Format      | Extractor              | Licence field               |
-| :---------- | :--------------------- | :-------------------------- |
-| PyTorch PT2 | `pytorch_pt2.py`       | `extra/license` zip entry   |
-| GGUF        | `gguf.py`              | not yet mapped              |
-| Safetensors | `safetensors.py`       | not yet mapped              |
-| ONNX        | `onnx.py`              | not yet mapped              |
-| Others      | various                | not yet mapped              |
+| Format      | Extractor              | Licence field                       |
+| :---------- | :--------------------- | :---------------------------------- |
+| PyTorch PT2 | `pytorch_pt2.py`       | `extra/license` zip entry           |
+| GGUF        | `gguf.py`              | `general.license`                   |
+| Safetensors | `safetensors.py`       | `__metadata__` `modelspec.license`  |
+| ONNX        | `onnx.py`              | `model_license` metadata property   |
+| Others      | various                | none                                |
 
 The `AiModelMetadata.license` field is `None` when no embedded licence
 is found; the assembler handles this gracefully by emitting no licence
@@ -132,37 +203,37 @@ relationships.
 
 ### HuggingFace Hub source
 
-`huggingface.py` implements a two-step resolution in `_resolve_license()`:
+`huggingface_fetch.py` implements a two-step resolution in
+`_resolve_license()`:
 
 1. **Card YAML** -- reads `license:` from the model card frontmatter. If
    the value is not a vague sentinel (`other`, `custom`, `proprietary`,
-   `unknown`, `unlicensed`), it is passed through `canonicalize_license_id()`,
-   which calls `.match(license_id=raw)` on a process-wide cached
-   `AggregatedLicenseMatcher` (see `_get_matcher()`) from the `licenseid`
-   library for a direct database lookup. Recognised SPDX
-   License IDs are returned in canonical casing (e.g. `"apache-2.0"` →
-   `"Apache-2.0"`). Values not recognised — proprietary or non-SPDX
-   identifiers such as `"gemma"`, `"llama3.2"`, or deprecated bare
-   copyleft forms — are returned verbatim. The result is stored in
+   `unlicensed`; `unknown` is handled below), it is recorded as stated (white
+   space stripped), with or without the LicenseID database; the classification
+   that follows folds the case of a known id. The result is stored in
    `AiModelMetadata.license`.
 2. **File detection** -- when the card YAML value is absent or vague,
    `_detect_license_from_hf_files()` iterates through candidate files in
    the repository (`LICENSE`, `LICENCE`, `COPYING`, `NOTICE`, and
    suffixed variants) in priority order. Each file is downloaded via
    `hf_hub_download` and its text is passed to `detect_license_from_text()`
-   from the `licenseid` library. The first match above the 0.85 confidence
+   from the LicenseID library. The first match above the 0.85 confidence
    threshold is accepted. The original vague card value is preserved in
-   `extra_data["hf.license_raw"]` for auditability.
+   `extra_data["hf.license_raw"]` for auditability. A card value of
+   `unknown` (any case) that file detection cannot improve is returned as
+   stated, with card provenance, and becomes the `NoAssertionLicense`
+   individual; `other`/`custom`/`proprietary`/`unlicensed` give nothing.
 
 ### `licenseid` dependency
 
 Text-based licence detection (`detect_license_from_text()` in
-`_license.py`) uses the `licenseid` package, which is a mandatory
-pitloom dependency. The database must be built before detection is
-possible:
+`_license_text_match.py`, re-exported by `_license.py`) uses the `licenseid`
+package, which is a mandatory pitloom dependency. The database must be built
+before detection is possible (offline, from the SPDX License List the
+`licenseid` wheel ships):
 
 ```shell
-licenseid update
+licenseid update --source packaged
 ```
 
 When the database has not been built, `detect_license_from_text()`
@@ -170,8 +241,35 @@ logs a warning and returns `None`; other licence sources (card YAML,
 `CITATION.cff`, `codemeta.json`) are unaffected.
 
 The database is stored at
-`~/.local/share/licenseid/licenses.db`. Detection uses cosine similarity
-against vectorised licence texts with a default threshold of 0.85.
+`~/.local/share/licenseid/licenses.db`. Pitloom reads a text once, as
+written, and accepts the top detection when its score meets a threshold of
+0.85 (`detect_license_from_text()`). When every row ranked first is in
+the first's `same_text`, the stated one among them wins, else the first,
+unless the text is only a fragment of it (a notice gives a licence only
+when the stated id agrees, and is said once per file as an `INFO:`,
+`license-ambiguous/notice`, when not). A text that states its variant
+(`variant_stated`) keeps it beside a stated twin. Of several texts ranked
+first, the stated one or its twin wins unless the text is only a fragment
+of it, else none (a tie). See
+[license-rules.md](../design/license-rules.md#4-declared-or-concluded).
+
+**Declared values: `resolve()`.**
+`classify_license()` asks `licenseid.resolve()` (`_license_resolve.py`, through
+`_license_classify._expression_or_text()`) about every single-line value of at
+most 200 characters, in any field, on the SPDX License List packaged with
+LicenseID (`source="packaged"`: no database is needed). An answer with an
+expression is recorded as that expression, a compound whose operands are all
+read (`Apache2 OR MIT`) included; a value it names nothing in stays text, with
+LicenseID's `reason`. A bare deprecated id (`assumed_only`) and a split one
+(`deprecated_ambiguous`) stay as written. A reading that decided something
+(not case, spacing or `+`) is one `INFO:` per value; provenance adds
+`Method: licenseid_resolution`, `Resolution-1`, `Expansion-1` and `Tool`
+beside `Normalized-From`. Answers are cached per value for the process
+(`clear_resolution_cache()` empties the cache). The answer does not depend on
+the database: with none, or one built by another release, a value gives the
+same reading. Only when the `licenseid` install has no packaged list does
+nothing get read: the value stays text and its error is relayed once per
+process.
 
 ## Stage 2: format-neutral model
 
@@ -184,305 +282,200 @@ After extraction, licence data lives in one of two dataclasses:
 Both carry a `provenance: dict[str, str]` where the `"license"` key
 records a human-readable source description, for example:
 
-```
+```text
 Source: pyproject.toml | Field: project.license
-Source: Hugging Face Hub | File: LICENSE | Method: licenseid_detection
-Source: model.pt2 | Field: extra/license
+Source: LICENSE | Kind: package-file | Container: https://huggingface.co/o/m | Method: matched | Technique: license-text
+Source: model.pt2 | Kind: artifact-content | Location: m/extra/license
 ```
 
 ## Stage 3: assemble and export
 
-### `build_license_elements()` -- `assemble/spdx3/deps_license.py`
+### `add_stated_license()` -- `assemble/spdx3/deps_license.py`
 
-This shared helper is called by every code path that needs to emit
-licence relationships. It:
+This helper writes the licence of a model or a dataset; a package's goes
+through `_license_conclusion.py` and a file's through
+`build_file_declared_license()`. Each asks `license_element()`
+(`assemble/spdx3/_license_elements.py`, the one builder; see
+[license-typing.md](license-typing.md)) for the element, then builds the
+relationship(s):
 
-1. Looks up `exporter.find_license(license_id)` to reuse an existing
-   `simplelicensing_SimpleLicensingText` element when the same licence
-   identifier has already been registered (avoids duplicates when
-   multiple packages share a licence).
-2. If no match is found, creates a new
-   `simplelicensing_SimpleLicensingText` element with:
-   - `name`: first line of the identifier, truncated to 60 characters.
-   - `simplelicensing_licenseText`: the full licence identifier string.
-   - `comment`: `"Metadata provenance: license: <provenance>"`.
-3. Builds and returns two fresh `Relationship` elements:
-   - `hasDeclaredLicense` -- the licence declared in the software
-     artefact itself.
-   - `hasConcludedLicense` -- the licence as concluded by the SBOM
-     creator (currently set to the same value; see in-code comment for
-     planned refinement).
+1. `classify_license()` sorts the value. `None` (absent or blank) stops
+   here: no element, no relationship.
+2. `exporter.find_license("expression", value)` reuses an existing
+   expression; for a text, the wrapper of its `LicenseRef-` (see the
+   free-text section below). An expression and a text with the same string
+   stay apart.
+3. Otherwise a `simplelicensing_LicenseExpression`
+   (`simplelicensing_licenseExpression`: the canonical form) or a
+   `simplelicensing_SimpleLicensingText` (`simplelicensing_licenseText`: the
+   text as written less leading blank space and final line breaks, first
+   seen; deduplicated on the stripped text) is created, with `name` (first
+   line, at most 60 characters). Several `License ::` classifiers give one
+   element each. It holds no
+   provenance, as others share it.
+   `NOASSERTION`/`UNKNOWN`/`NONE` create no element: the relationship's `to`
+   is the named individual.
+4. A `hasDeclaredLicense` or `hasConcludedLicense` relationship is built
+   (a source's own statement is declared; the main package's and each
+   dependency's statements also give one concluded licence, see
+   [root-licence-conclusion.md](root-licence-conclusion.md)).
 
-The caller is responsible for adding both relationships to the exporter.
+The claim of the licence, and how its value was changed, is on the element
+that has the licence (`_license_package_claims.py`; see
+[licence-claim-form-models.md](../design/provenance-taxonomy/wiring-step-7/licence-claim-form-models.md)).
+
+The caller of `build_file_declared_license()` adds the relationship to the
+exporter.
 
 ### Call sites
 
 | Call site | Subject package | Trigger condition |
 | :--- | :--- | :--- |
-| `document.py build()` | main Python package | `metadata.license_name` is set |
-| `document.py build()` | each dependency | via `_enrich_from_installed()` |
-| `ai.py add_ai_models()` | each AI model | `ai_model.license` is set |
-| `document.py build_model()` | standalone AI model | `model.license` is set |
+| `document.py build()` | main Python package | a licence value is stated |
+| `document.py build()` | each dependency | installed metadata and classifiers, installed licence files, then PyPI (weak `NOASSERTION` last; see license-typing.md) |
+| `ai.py add_ai_models()` | each AI model | `ai_model.license` is stated |
+| `document.py build_model()` | standalone AI model | `model.license` is stated |
+| `_document_files.py` | each tagged source file | `SPDX-License-Identifier:` header |
+
+A package with no stated licence gets no relationship at all.
 
 ### `profileConformance`
 
-When any licence relationship is added, the assembler appends
-`simpleLicensing` to `SpdxDocument.profileConformance`. For documents
-that mix Python and AI content, the check is de-duplicated so the
-profile identifier appears exactly once regardless of how many packages
-carry a licence.
+Derived from the finished graph by
+`assemble/spdx3/_licensing_profiles.py`, for every builder and for
+fragment merge: `simpleLicensing` when the graph has a licence element or a
+declared/concluded licence relationship, `expandedLicensing` when it uses an
+`expandedlicensing_*` element or an individual (which implies
+`simpleLicensing`), neither otherwise.
 
 ### Output elements
 
-For each package with a known licence, the JSON-LD graph contains:
+For a package with a licence the JSON-LD graph contains, for example:
 
 ```jsonc
 {
-  "type": "simplelicensing_SimpleLicensingText",
-  "spdxId": "https://spdx.org/spdxdocs/License/Apache-2.0-1-<uuid>",
+  "type": "simplelicensing_LicenseExpression",
+  "spdxId": "https://spdx.org/spdxdocs/<name>-<uuid>#License-1",
   "name": "Apache-2.0",
-  "simplelicensing_licenseText": "Apache-2.0",
-  "comment": "Metadata provenance: license: Source: pyproject.toml | Field: project.license"
+  "simplelicensing_licenseExpression": "Apache-2.0"
 },
 {
   "type": "Relationship",
-  "spdxId": "https://spdx.org/spdxdocs/Relationship/hasDeclaredLicense1-<uuid>",
+  "spdxId": "https://spdx.org/spdxdocs/<name>-<uuid>#Relationship-1",
   "relationshipType": "hasDeclaredLicense",
-  "from": "https://spdx.org/spdxdocs/Package/mypackage-1-<uuid>",
-  "to": ["https://spdx.org/spdxdocs/License/Apache-2.0-1-<uuid>"]
-},
-{
-  "type": "Relationship",
-  "spdxId": "https://spdx.org/spdxdocs/Relationship/hasConcludedLicense2-<uuid>",
-  "relationshipType": "hasConcludedLicense",
-  "from": "https://spdx.org/spdxdocs/Package/mypackage-1-<uuid>",
-  "to": ["https://spdx.org/spdxdocs/License/Apache-2.0-1-<uuid>"]
+  "from": "https://spdx.org/spdxdocs/<name>-<uuid>#Package-1",
+  "to": ["https://spdx.org/spdxdocs/<name>-<uuid>#License-1"]
 }
 ```
 
-## License-files bundling (PEP 639)
+A source that said `NOASSERTION` gives only the relationship, with
+`"to": ["expandedlicensing_NoAssertionLicense"]`.
 
-`[project.license-files]` is a separate, narrower PEP 639 field from
-`[project.license]` above: a glob list naming one or more license *text
-files* to bundle alongside the package (e.g. `LICENSE`, or
-`LICENSES/*.txt` for a multi-license project), rather than the SPDX
-expression string itself.
+### Free-text licences
 
-### Extraction
+A licence that is no SPDX expression is a `SimpleLicensingText` plus the
+`LicenseExpression` a relationship targets. See
+[license-free-text-wrapper.md](license-free-text-wrapper.md).
 
-Neither `pyproject.py` nor `hatchling.py` re-implements PEP 639's glob
-matching -- both read an already-resolved, project-root-relative path
-list from their respective metadata libraries, and both resolve to an
-empty list unless `[project.license-files]` was **explicitly declared**:
+## License files are not listed (PEP 639)
 
-- `pyproject.py`: `pyproject_metadata.StandardMetadata.license_files`
-  (`list[pathlib.Path] | None`), converted to POSIX strings. This
-  library has no implicit default -- absent the key, it's `None`.
-- `hatchling.py`: `_resolve_hatchling_license_files()` checks
-  `"license-files" in core.config` (the raw, unprocessed `[project]`
-  table) *before* reading `core.license_files`. This check is required,
-  not cosmetic: `core.license_files` itself has its own default-glob
-  fallback (`LICEN[CS]E*`/`COPYING*`/`NOTICE*`/`AUTHORS*`, the same
-  convention `setuptools`' `_finalize_license_files()` and the `wheel`
-  package document) when the field is absent, so reading it
-  unconditionally would misreport an auto-discovered LICENSE file as an
-  explicit declaration and silently diverge from `pyproject.py` for
-  any project that has a root LICENSE file but never declared the
-  field -- i.e. nearly every Hatchling project. Confirmed with a
-  regression test against real Hatchling `CoreMetadata` (not a mock,
-  which can't reproduce this lazy, config-driven default):
-  `tests/extract/project/test_hatch_hook_metadata.py::test_metadata_from_hatchling_no_license_files_with_real_core`.
-  Whether Pitloom should ever replicate that ecosystem-wide default
-  itself (for *both* paths, with its own distinct provenance) is a
-  separate, not-yet-scoped roadmap item -- see
-  [roadmap.md](../design/roadmap.md)'s Metadata quality section.
+`[project.license-files]` is a PEP 639 glob list naming licence *text
+files* (e.g. `LICENSE`, `LICENSES/*.txt`) that the build backend copies
+into the wheel's own `<name>-<version>.dist-info/licenses/`. Pitloom
+lists none of them in an SBOM, on any surface, and does not read the
+field at all (no `ProjectMetadata` field, no provenance key).
 
-Both feed `ProjectMetadata.license_files`, provenance key
-`"license_files"` (`"Source: pyproject.toml | Field: project.license-files"` /
-the Hatchling-hook equivalent). The legacy, pre-PEP-639
-`[tool.setuptools] license-files` key is a distinct, setuptools-specific
-mechanism that neither metadata library resolves as part of the standard
-`[project]` table -- `license_files` stays empty for a project using only
-that form (see `requests-2.34.2` in the real-world fixtures below).
+Rule: an SBOM describes the project that is packaged, not the package
+container. Nothing under a wheel's own `.dist-info` -- `RECORD`,
+`METADATA`, `licenses/`, `sboms/` -- gets a `software_File` element, a
+directory element, or a relationship. Pitloom never writes
+`.dist-info/licenses/*` into a wheel; the wheel keeps whatever the
+backend put there, untouched. Package-level licence assertions stay:
+`hasDeclaredLicense` on the package (from `[project.license]`/`METADATA`)
+and the concluded licence are unaffected. A source file's own
+`SPDX-License-Identifier:` header still gets its file-level
+`hasDeclaredLicense` (`_emit_file_license_relationship()`).
 
-### The static-discovery gap
+Path rejected (built in PR #207, then removed):
+`resolve_license_file_entries()` synthesised a `ProjectFile` per
+declared entry at the reproduced `.dist-info/licenses/<path>` path,
+flagged `is_license_file=True`, and
+the assembler gave each a file-level `hasDeclaredLicense` pointing at the
+project's declared licence. It filled a "static discovery never sees
+`.dist-info`" gap that is not a gap under the rule above; it also listed
+a file the project's own source tree already carries at its real path,
+and asserted a licence on a licence text. The wheel-reading surfaces drop
+the whole own `.dist-info` in `extract/wheel.py` for the same reason.
+The follow-up it implied (auto-discovering the backends' default
+`LICEN[CS]E*`/`COPYING*`/`NOTICE*`/`AUTHORS*` glob when the field is
+undeclared) is moot for the same reason and was dropped from the
+metadata-quality roadmap.
 
-Pitloom's file discovery (`get_wheel_files()` /
-`_discover_included_files()`, used by both `generate_project_sbom()` and
-the Hatchling build hook) is a static, config-driven file-*selection*
-walk -- never a real wheel build. A real build's
-`WheelBuilder.add_licenses()` step is what actually copies
-`[project.license-files]` matches into
-`<name>-<version>.dist-info/licenses/<path>` inside the wheel; Pitloom's
-discoverer never runs that step, for any backend, so those entries never
-show up in `ProjectMetadata.files` on their own (confirmed for every
-vendored real-world fixture by
-`tests/core/models_wheel/test_models_wheel_real_world.py`, which excludes
-`.dist-info/*` from its discovery-parity comparison for exactly this
-reason).
-
-`resolve_license_file_entries()` (`src/pitloom/extract/_license.py`)
-fills this gap directly: given `project_dir`, the resolved
-`license_files` list, and the project's name/version, it reads each file
-from disk, hashes it, and returns one `ProjectFile` per entry with
-`distribution_path` set to the same `<name>-<version>.dist-info/licenses/<path>`
-convention a real build would produce, and `is_license_file=True`.
-
-The `<name>` segment is escaped per the *current* [Binary Distribution
-Format spec's "Escaping and
-Unicode"](https://packaging.python.org/en/latest/specifications/binary-distribution-format/#escaping-and-unicode)
-rule -- regular name normalization (PEP 503,
-`packaging.utils.canonicalize_name`) followed by replacing every `-`
-with `_` -- via `canonicalize_name(name).replace("-", "_")`. This is
-**not** the same as PEP 503 normalization alone (which keeps hyphens):
-an earlier version of this function used
-`hatchling.metadata.utils.normalize_project_name()` (PEP 503 only) and
-silently produced a wrong path for every hyphenated package name (e.g.
-`pytest-asyncio-1.4.0.dist-info/...` instead of the real
-`pytest_asyncio-1.4.0.dist-info/...`) -- caught by
-`tests/assemble/test_license_edge_cases.py::test_resolve_license_file_entries_escapes_hyphenated_name`,
-verified against the real published wheel filename. Also see this
-page's own note: the escaping rule was *revised in 2021* to match real
-tooling, so PEP 427 alone (the wheel format's originating PEP) is stale
-on this specific point -- the spec page is authoritative, per
-[resources.md](../../docs/resources.md)'s PEP-staleness note.
-
-When `version` is `None` (a dynamic/SCM-resolved version that failed to
-resolve, e.g. an sdist extracted outside a git checkout), there is no
-real wheel filename to build a path from -- every declared entry is
-skipped with a `WARNING:` naming the package and entry count, rather
-than fabricating a placeholder version. An earlier version of this
-function used `version or "0"`, which silently produced a plausible-
-looking but fictional path (e.g. `pytest-asyncio-0.dist-info/...`) with
-no warning at all -- a "no silent deviations" violation caught the same
-way, via `test_resolve_license_file_entries_unresolved_version_skips_with_warning`.
-
-Both `generate_project_sbom()` (`pitloom.assemble._generators`) and the
-Hatchling build hook (`pitloom.plugins.hatch`) call
-`resolve_license_file_entries()` and merge the result into
-`project_files` *before* their `metadata.files = project_files`
-assignment, so the entries survive that overwrite. Out of scope for now:
-the sdist-archive target path (`read_project()` on a `.tar.gz`/`.zip`) --
-`sdist.py`'s metadata extraction doesn't resolve `license_files` at all
-(a pre-existing, separate limitation of that shallower path, not
-introduced by this feature); and `embed-wheel --project-dir`, whose
-merge path (`_build_sbom_from_project_and_wheel()` in
-`src/pitloom/embed.py`) sources its `ProjectMetadata` from the already-
-built wheel's own `read_wheel()` result, not from `read_project()`, so
-it never calls `resolve_license_file_entries()` at all -- a real wheel's
-`.dist-info/licenses/*` entries land in the SBOM's file list either way
-(via `read_wheel()`'s normal archive scan), just without the
-`hasDeclaredLicense` relationship this feature adds elsewhere. Wiring
-`embed-wheel` up is a candidate follow-up, not attempted here.
-
-### Assembly
-
-`_add_package_files()`
-(`src/pitloom/assemble/spdx3/_document_files.py`) processes these
-entries exactly like any other discovered file -- same directory-
-containment relationships, same `software_File` element construction.
-The only license-files-specific step is in
-`_emit_file_license_relationship()`: a file with `is_license_file=True`
-and no `SPDX-License-Identifier:` header tag of its own (it wouldn't have
-one -- it *is* the license text, not source code) gets a
-`hasDeclaredLicense` relationship built from the *project's* declared
-license (`metadata.license_name`) instead. `build_file_declared_license()`
-dedups by license-id string, so this reuses the same
-`SimpleLicensingText` element the package-level `hasDeclaredLicense`
-relationship already points to -- never a second license element for the
-same license.
-
-### Real-world validation
-
-`tests/fixtures/real-world-projects/setuptools/{cachetools-7.1.8,markupsafe-3.0.3}`
-(vendored real sdists using the proper `[project.license-files]` form)
-and `.../requests-2.34.2` (the legacy `[tool.setuptools]` form, confirmed
-to correctly resolve to an empty `license_files` -- documents the
-boundary, see `tests/assemble/test_license_files_bundling.py`) exercise
-this end-to-end, including asserting the produced `distribution_path`
-matches each fixture's `expected.json`-recorded real wheel path exactly.
-
-A broader one-off sweep across every vendored real-world fixture (every
-backend: `flit`, `hatchling`, `pdm`, `poetry`, `setuptools`, `uv_build`)
-found every produced `.dist-info/licenses/<path>` entry matches its
-fixture's real recorded wheel path exactly -- including
-`pdm/pdm-backend-2.4.9` (`pdm_backend-2.4.9.dist-info/...`, a hyphenated
-name, confirming the escaping fix generalizes beyond the one dedicated
-regression test) -- and that `hatchling/black-26.5.1` and
-`setuptools/pytest-asyncio-1.4.0` (both `hatch-vcs`/`setuptools_scm`
-dynamic-versioned, unresolvable outside their real git history) cleanly
-skip with the expected `WARNING:` instead of producing a fabricated
-path.
+Regression test: `tests/assemble/test_license_files_not_listed.py`
+(library and Hatchling-hook surfaces, plus the vendored
+`cachetools-7.1.8`/`markupsafe-3.0.3` real-world sdists), including a
+project that declares `license-files` *and* has a header-tagged source
+file, so the surviving header path is proven untouched.
 
 ## Limitations and future work
 
-- `hasDeclaredLicense` and `hasConcludedLicense` currently point to the
-  same `SimpleLicensingText` element. The SPDX 3 specification allows
-  them to differ (e.g. when multiple declared licences must be concluded
-  as a conjunction). Separate handling is deferred to a future version.
-- GGUF, Safetensors, ONNX, and most other model formats do not embed a
-  machine-readable licence field. Licence data for those models must come
-  from an external source such as HuggingFace Hub or a user-supplied
+- `hasDeclaredLicense` and `hasConcludedLicense` may point at the same
+  element (one value) or at two (two-candidate mode, main package only).
+  Multiple declared licences concluded as a conjunction are not modelled.
+- Keras, HDF5, NumPy, fastText, CRFsuite and PyTorch (non-PT2) files do not
+  embed a machine-readable licence field. Licence data for those models must
+  come from an external source such as HuggingFace Hub or a user-supplied
   fragment.
-- `licenseid` text detection is probabilistic (threshold 0.85). Unusual
+- LicenseID text detection is probabilistic (threshold 0.85). Unusual
   licence texts or heavily modified standard licences may not be
   detected. Always verify the concluded licence in the SBOM.
-- `[project.license-files]` bundling (above) is not resolved for an
-  sdist-archive generation target, and does not resolve the legacy
-  `[tool.setuptools] license-files` key.
+- A `License ::` classifier such as `OSI Approved :: MIT License` is read as
+  `MIT` by LicenseID (#359), alone or among several classifiers; one naming
+  several licences (`BSD License`) stays text (see license-typing.md).
+- An unknown id in a field that holds an SPDX expression only (PEP 639
+  `license`, `License-Expression`, PyPI `license_expression`,
+  `SPDX-License-Identifier`, GGUF `general.license`) is text with one
+  `WARNING:` naming the field (`warn_unless_expression`; see
+  license-typing.md).
 
 ## Related source files
 
 | File | Role |
 | :--- | :--- |
-| `src/pitloom/extract/_license.py` | `detect_license_from_text()`,
-  `find_license_files()`, `detect_license_for_project()`,
-  `resolve_license_file_entries()` |
-| `src/pitloom/extract/project/pyproject.py` | Python project licence
-  extraction and detection, including `[project.license-files]` |
-| `src/pitloom/extract/project/hatchling.py` | Hatchling build-hook licence
-  extraction, including `[project.license-files]` |
-| `src/pitloom/assemble/_generators.py`,
-  `src/pitloom/plugins/hatch.py` | Merge `resolve_license_file_entries()`
-  results into `project_files` before the file list is finalized |
-| `src/pitloom/extract/project/setuptools.py` | setuptools project licence
-  extraction |
+| `src/pitloom/extract/_license.py` | `stated_license()`, `license_from_candidates()`, `apply_in_package_license()` (the one stated/silent rule), `detect_license_for_project()`; re-exports the licence helpers |
+| `src/pitloom/extract/_license_text_match.py` | `detect_license_from_text()`: licence text detection with LicenseID's detector; the first-ranked rows decide, `same_text` is no tie |
+| `src/pitloom/extract/_license_resolve.py` | `resolve_declared_value()`: the one reader of a declared value (`licenseid.resolve`), answers cached per value |
+| `src/pitloom/extract/_license_detect.py` | Root-file detection: bytes core, directory adapter, case rule, size cap |
+| `src/pitloom/extract/_license_classify.py` | `classify_license()` and the provenance notes of a rewrite |
+| `src/pitloom/extract/_core_metadata.py` | `core_metadata_license_with_source()` (unfolded headers), `license_cascade()`/`first_license()` (the weak cascade), `license_or_classifier()`, `license_from_classifiers()` (trove parents and a lone `License :: OSI Approved` dropped) |
+| `src/pitloom/extract/wheel.py`, `src/pitloom/extract/project/sdist.py`, `src/pitloom/extract/project/installed.py` | Core Metadata readers (wheel, sdist `PKG-INFO`, installed metadata) via `core_metadata_license_with_source()` |
+| `src/pitloom/extract/project/_installed_reconcile.py` | static vs installed licence check by `values_agree()`; a weak static value gives way |
+| `src/pitloom/extract/project/_setup_cfg_directives.py` | `setup.cfg` `file:`/`attr:` directives; `file:` lists as setuptools reads them (wrapped, blank entries dropped), missing classified by `path_probe`, an unreadable file (a `version` file too) one `file-unreadable` warning per run |
+| `src/pitloom/extract/_license_root_list.py` | several classifiers, each a declared licence of its own |
+| `src/pitloom/extract/card_licence.py` | the `license` of a model card, a list too |
+| `src/pitloom/extract/_model_licence_conflict.py` | when a card's licence differs from the model file's, and the record of both |
+| `src/pitloom/extract/project/_pyproject_license.py` | `pyproject.toml` licence and classifiers |
+| `src/pitloom/extract/project/pyproject.py` | Python project licence extraction and detection |
+| `src/pitloom/extract/project/_sdist_scan.py` | sdist single pass: root members, licence sources (capped) |
+| `src/pitloom/extract/project/hatchling.py` | Hatchling build-hook licence extraction |
+| `src/pitloom/extract/project/setuptools.py` | setuptools project licence extraction |
 | `src/pitloom/extract/project/poetry.py` | Poetry project licence extraction |
-| `src/pitloom/extract/remote/huggingface.py` | HuggingFace Hub card YAML
-  and file-based detection |
-| `src/pitloom/extract/ai_model/pytorch_pt2.py` | PT2 archive `extra/license`
-  entry |
-| `src/pitloom/core/project.py` | `ProjectMetadata.license_name`,
-  `ProjectMetadata.license_files`, `ProjectFile.is_license_file` fields |
-| `src/pitloom/core/ai_metadata.py` | `AiModelMetadata.license`
-  field |
-| `src/pitloom/assemble/spdx3/deps_license.py` | `build_license_elements()`,
-  `build_file_declared_license()` shared helpers |
-| `src/pitloom/assemble/spdx3/_document_files.py` | `_add_package_files()`,
-  `_emit_file_license_relationship()` -- file-level licence wiring |
-| `src/pitloom/assemble/spdx3/document.py` | `build()` -- licence wiring
-  (`build_model()` moved to `_document_model.py`, re-exported here) |
-| `src/pitloom/assemble/spdx3/ai.py` | `add_ai_models()` -- AI model
-  licence wiring |
-| `src/pitloom/export/spdx3_json.py` | `Spdx3JsonExporter.find_license()`,
-  `add_license()` |
-| `tests/assemble/test_license_detection.py`,
-  `tests/assemble/test_license_normalization.py` | Unit tests for
-  `_license.py` utilities (originally `tests/test_license.py`, later
-  split -- see `cli-test-coverage-roadmap.md`) |
-| `tests/core/generator/test_generator_project_enrichment.py`,
-  `tests/core/generator/test_generator_project_structure.py` | End-to-end
-  licence export tests with fixture files (originally
-  `tests/test_generator.py`, since split by generation target and
-  further by section -- see `cli-test-coverage-roadmap.md`) |
-| `tests/extract/project/test_pyproject.py`,
-  `tests/extract/project/test_hatch_hook_metadata.py` | `license_files`
-  extraction tests (`pyproject.py`/`hatchling.py` paths) |
-| `tests/assemble/test_license_files_bundling.py` | End-to-end
-  `[project.license-files]` bundling tests against the vendored
-  real-world fixtures |
-| `tests/assemble/test_deps_license.py` | Unit tests for
-  `build_license_elements()`/`_is_license_concluded()`/
-  `_get_or_create_license_element()`, split out of
-  `test_deps_enrichment_pypi_fallback.py` to stay under the file-size
-  soft limit |
+| `src/pitloom/extract/remote/huggingface_fetch.py` | HuggingFace Hub card YAML and file-based detection (`_resolve_license()`) |
+| `src/pitloom/extract/ai_model/pytorch_pt2.py` | PT2 archive `extra/license` entry |
+| `src/pitloom/core/project.py` | `ProjectMetadata.license_name` field |
+| `src/pitloom/core/ai_metadata.py` | `AiModelMetadata.license` field |
+| `src/pitloom/assemble/spdx3/deps_license.py` | `add_stated_license()`, `build_file_declared_license()`, `WeakLicense`/`emit_weak_license()` |
+| `src/pitloom/assemble/spdx3/_license_elements.py` | the one licence element builder |
+| `src/pitloom/assemble/spdx3/_licensing_profiles.py` | licensing profiles from the graph |
+| `src/pitloom/core/license_individuals.py` | the named licence individuals table |
+| `src/pitloom/assemble/spdx3/_document_files.py` | `_add_package_files()`, `_emit_file_license_relationship()` -- file-level licence wiring |
+| `src/pitloom/assemble/spdx3/document.py` | `build()` -- licence wiring (`build_model()` moved to `_document_model.py`, re-exported here) |
+| `src/pitloom/assemble/spdx3/ai.py` | `add_ai_models()` -- AI model licence wiring |
+| `src/pitloom/export/spdx3_json.py` | `Spdx3JsonExporter.find_license(kind, value)`, `add_license()` |
+| `tests/extract/test_license_detect.py` | Case rule, size cap, and the directory-vs-bytes drift guard |
+| `tests/assemble/test_license_sdist_parity.py` | One licence value on the directory (CLI, library), the hook and the sdist (tar.gz, zip) |
+| `tests/extract/project/test_sdist_license.py` | sdist licence members: top directory, case, cap, links, unsafe names; `PKG-INFO`-less fallback |
+| `tests/assemble/test_license_detection.py`, `tests/assemble/test_license_normalization.py` | Unit tests for `_license.py` utilities (split from the former `tests/test_license.py`; see `cli-test-coverage-roadmap.md`) |
+| `tests/core/generator/test_generator_project_enrichment.py`, `tests/core/generator/test_generator_project_structure.py` | End-to-end licence export tests with fixture files (split from the former `tests/test_generator.py`; see `cli-test-coverage-roadmap.md`) |
+| `tests/assemble/test_license_files_not_listed.py` | Declared `[project.license-files]` yield no SBOM element (library, Hatchling hook, vendored real-world fixtures) |
+| `tests/assemble/test_deps_license.py` | Unit tests for `add_stated_license()`/`license_element()`, split out of `test_deps_enrichment_pypi_fallback.py` to stay under the file-size soft limit |

@@ -23,7 +23,10 @@ traceback, every stderr line tagged, no network attempt. Groups:
 - ``offline``: ``--offline``/``--no-offline``/none -- zero attempts
   with ``--offline``, graceful degradation when the network is blocked;
 - ``opt``: every other option's one-factor variants;
-- ``parity``: ``generate`` against the dedicated subcommand.
+- ``parity``: ``generate`` against the dedicated subcommand;
+- ``target``: a command on a remote target (a Git or PyPI URL), refused
+  before any request or, with ``--network``, fetched
+  (``_matrix_targets.py``).
 
 See also: ``_matrix_run.py`` (running a cell), ``_sequences.py``
 (commands run in order, with side effects).
@@ -42,6 +45,7 @@ from _harness import (
     Check,
     CheckFunc,
     Context,
+    Result,
     child_env,
     expect,
     require,
@@ -49,6 +53,7 @@ from _harness import (
 )
 from _matrix_plan import COMMANDS, NETWORK_VARIANTS, Command, Variant, plan_for
 from _matrix_run import DATETIME_2, Matrix, cli_surface, created, normalise, universal
+from _matrix_targets import target_checks
 
 from pitloom.core.no_effect import INERT_LOG_PREFIX
 
@@ -186,8 +191,14 @@ def _cell_variant(
     def run(ctx: Context) -> None:
         rc, base = mx.baseline(command)
         args = tuple(variant.args(_fixtures.get(), ctx.work))
-        result, artefact = mx.run(command, ctx.work, extra=args, network=network)
+        env = None if variant.env is None else child_env(**variant.env(ctx.work))
+        result, artefact = mx.run(
+            command, ctx.work, extra=args, env=env, network=network
+        )
         kind, _, value = variant.expect.partition(":")
+        if kind == "fails":
+            _expect_failure(command, result, artefact, value, network)
+            return
         if kind == "exit":
             expect(
                 result.returncode == int(value),
@@ -230,6 +241,25 @@ def _cell_variant(
             expect((ctx.work / value).is_file(), f"{value} not written")
 
     return run
+
+
+def _expect_failure(
+    command: Command, result: Result, artefact: str | None, code: str, network: bool
+) -> None:
+    """A run that stops with *code*: exit 1, one ``ERROR:`` line ending in
+    ``[code]``, the universal invariants, no artefact written (a wheel
+    holding no SBOM)."""
+    universal(result, debug=False, network_ok=network or command.network)
+    expect(result.returncode == 1, f"exit {result.returncode}, want 1")
+    errors = [ln for ln in result.stderr_lines if ln.startswith("ERROR: ")]
+    expect(
+        len(errors) == 1 and errors[0].endswith(f"[{code}]"),
+        f"want one ERROR [{code}], got {errors}\n{result.describe()}",
+    )
+    written = artefact is not None and (
+        command.artefact != "wheel-sbom" or bool(artefact.strip())
+    )
+    expect(not written, "an artefact was written")
 
 
 def _cell_parity(mx: Matrix, generate: Command, dedicated: Command) -> CheckFunc:
@@ -284,7 +314,7 @@ def _cell_completeness(mx: Matrix) -> CheckFunc:
             for opt in opts
             if not planned(cmd, opt[0])
         ]
-        known = {c.name for c in COMMANDS} | {"loom", "fragment", "ids"}
+        known = {c.name for c in COMMANDS} | {"loom", "fragment", "id"}
         unknown = sorted(set(mx.surface) - known)
         expect(not missing, f"options with no plan entry: {missing}")
         expect(not unknown, f"subcommands with no Command entry: {unknown}")
@@ -367,6 +397,7 @@ def register(checks: list[Check]) -> None:
                 label = label.replace("=", " ", 1)
             title = f"{command.name}: {label}"
             checks.append(Check(f"M/{slug}/{suffix}", title, func, network))
+    checks.extend(target_checks())
     by_name = {c.name: c for c in COMMANDS}
     for name in ("project", "wheel", "model", "env"):
         checks.append(

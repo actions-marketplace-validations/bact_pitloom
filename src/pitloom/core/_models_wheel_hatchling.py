@@ -6,20 +6,173 @@
 """Hatchling-backed wheel file discovery.
 
 See also: :mod:`pitloom.core._models_wheel_dispatch` (dispatch facade),
-:mod:`pitloom.core._models_wheel_types`.
+:mod:`pitloom.core._models_wheel_types`, :mod:`pitloom.core._models_wheel_clone`
+(what a clone leaves out).
 """
 
 from __future__ import annotations
 
 import logging
+import os
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
+from pitloom.core._models_wheel_clone import (
+    clone_root,
+    left_out,
+    warn_build_code_ignored,
+    warn_entries_left_out,
+)
+from pitloom.core._models_wheel_guard import discovery_deadline
 from pitloom.core._models_wheel_types import (
     IncludedFile,
     to_posix_distribution_path,
+    warn_discovery_failed,
 )
+from pitloom.core._models_wheel_unlistable import note_refused
+from pitloom.core.clone_mark import in_remote_clone
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.unseen_payload import collected_payload
+
+if TYPE_CHECKING:
+    from hatchling.builders.config import BuilderConfig
+    from hatchling.builders.wheel import WheelBuilder
 
 log = logging.getLogger(__name__)
+
+
+def _without_hooks(
+    hatch: dict[str, Any], pyproject_hatch: object, project_dir: Path
+) -> dict[str, Any]:
+    """*hatch* (the merged ``[tool.hatch]`` and ``hatch.toml`` settings)
+    without its metadata hooks, which load the repository's own code
+    (``hatch_build.py``, a ``path``) when the file list is resolved, said
+    in one ``WARNING:`` naming the file that declares them."""
+    metadata = hatch.get("metadata")
+    hooks = metadata.get("hooks") if isinstance(metadata, dict) else None
+    if not (isinstance(metadata, dict) and isinstance(hooks, dict) and hooks):
+        return hatch
+    in_pyproject = (
+        isinstance(pyproject_hatch, dict)
+        and pyproject_hatch.get("metadata") is metadata
+    )
+    file, setting = (
+        ("pyproject.toml", "tool.hatch.metadata.hooks")
+        if in_pyproject
+        else ("hatch.toml", "metadata.hooks")
+    )
+    warn_build_code_ignored(project_dir, file, [setting])
+    return {
+        **hatch,
+        "metadata": {key: value for key, value in metadata.items() if key != "hooks"},
+    }
+
+
+def _force_include_kept(
+    table: dict[str, Any], project_dir: Path, left: list[str]
+) -> dict[str, Any]:
+    """*table*'s ``force-include`` without the sources out of the clone
+    (expanded as Hatchling expands them), each added to *left* as written,
+    so no directory of the host is walked."""
+    entries = table.get("force-include")
+    if not isinstance(entries, dict):
+        return table
+    root = clone_root(project_dir)
+    kept: dict[str, object] = {}
+    for source, target in entries.items():
+        expanded = os.path.expanduser(os.path.normpath(str(source)))
+        if left_out(os.path.join(project_dir, expanded), root):
+            left.append(str(source))
+        else:
+            kept[source] = target
+    return {**table, "force-include": kept}
+
+
+def _confine(builder: WheelBuilder, project_dir: Path) -> None:
+    """Have *builder*, in a clone, run none of the repository's code and
+    walk none of the host's directories: its metadata hooks and the
+    ``force-include`` sources out of the clone are left out of its
+    settings before anything reads them."""
+    metadata = builder.metadata
+    tool = metadata.config.get("tool")
+    hatch_table = tool.get("hatch") if isinstance(tool, dict) else None
+    hatch = _without_hooks(dict(metadata.hatch.config), hatch_table, project_dir)
+    declared = hatch.get("build")
+    left: list[str] = []
+    ignored: list[str] = []
+    if isinstance(declared, dict):
+        build = _force_include_kept(declared, project_dir, left)
+        targets = build.get("targets")
+        if isinstance(targets, dict) and isinstance(targets.get("wheel"), dict):
+            if "force-include" in targets["wheel"]:  # Hatchling reads this one only
+                left, ignored = [], left
+            wheel = _force_include_kept(targets["wheel"], project_dir, left)
+            build = {**build, "targets": {**targets, "wheel": wheel}}
+        hatch["build"] = build
+    warn_entries_left_out(project_dir, [*left, *ignored], left)
+    metadata.hatch.config = hatch
+
+
+def _excludes(config: BuilderConfig, directory: str) -> bool:
+    """Whether *config* is known to leave out every file under *directory*
+    (relative to the project): an exclusion covers it, and nothing can put a
+    file of it back (a ``!`` pattern, ``artifacts``, ``force-include``).
+    Settings that do not read, or that ship no package, tell nothing."""
+    try:
+        spec = config.exclude_spec
+        added = (
+            config.force_include or config.artifact_spec or config.build_artifact_spec
+        )
+    except (TypeError, ValueError) as exc:
+        reraise_internal(exc)
+        return False
+    if spec is None or added:
+        return False
+    if any(pattern.include is False for pattern in spec.patterns):
+        return False
+    return bool(spec.match_file(f"{directory}/any/file"))
+
+
+def _default_paths(builder: WheelBuilder) -> list[str]:
+    """The files of the project's name Hatchling looks for when no setting
+    names a package to ship, absolute; none for a project with no usable
+    name, which the listing that comes next says."""
+    try:
+        core = builder.metadata.core
+        given = (core.raw_name, core.name)
+    except (TypeError, ValueError) as exc:
+        reraise_internal(exc)
+        return []
+    names = dict.fromkeys(map(builder.normalize_file_name_component, given))
+    return [
+        os.path.join(builder.root, *above, name, "__init__.py")
+        for name in names
+        for above in ((), ("src",))
+    ]
+
+
+def _note_refused_paths(builder: WheelBuilder, project_dir: Path) -> None:
+    """Have the directory said that hides a path *builder* looks for, which
+    Hatchling skips, or says it does not find
+    (:func:`~pitloom.core._models_wheel_unlistable.note_refused`).
+
+    Raises:
+        OSError: The system refuses a ``force-include`` source, or, when
+            Hatchling finds no package to ship, a place it looks for one:
+            that is why, not what Hatchling says.
+    """
+    try:
+        listed = (*builder.config.only_include,)
+        forced = (*builder.config.force_include,)
+    except (TypeError, ValueError) as exc:
+        reraise_internal(exc)
+        listed, forced = (), (*_default_paths(builder),)
+    note_refused(listed, project_dir)
+    refused = note_refused(forced, project_dir)
+    if refused is not None:
+        raise refused
+    # Else the listing that comes next raises what the settings did.
 
 
 def discover(
@@ -36,7 +189,10 @@ def discover(
     ``[tool.hatch.build...]`` in ``pyproject.toml``. This is a distinct
     method from ``WheelBuilder.build()`` and never runs custom Hatchling
     build hooks (``[tool.hatch.build.hooks.*]``'s ``initialize``/
-    ``finalize``), so this stays a static-config read, not a build.
+    ``finalize``), so this stays a static-config read, not a build. A
+    metadata hook does run (the project's name is read through it): in a
+    Git URL's clone it is left out, as is a ``force-include`` source out of
+    the clone (:func:`_confine`).
 
     Returns ``None`` on any discovery failure (e.g. not a Hatchling
     project, malformed config) -- the caller falls back accordingly.
@@ -45,21 +201,29 @@ def discover(
     :class:`~pitloom.core._models_wheel_types.BackendDiscoverer`'s shared
     call signature -- ``WheelBuilder`` reads ``pyproject.toml`` itself.
     """
-    # pylint: disable=import-outside-toplevel,cyclic-import
+    # pylint: disable-next=import-outside-toplevel,cyclic-import
     from hatchling.builders.wheel import WheelBuilder
 
     try:
-        builder = WheelBuilder(str(project_dir))
-        return [
-            IncludedFile(
-                path=included_file.path,
-                distribution_path=to_posix_distribution_path(
-                    included_file.distribution_path
-                ),
-            )
-            for included_file in builder.recurse_included_files()
-        ]
-    # pylint: disable=broad-exception-caught
+        with discovery_deadline(project_dir):
+            builder = WheelBuilder(str(project_dir))
+            if in_remote_clone():
+                _confine(builder, project_dir)
+            unseen = collected_payload()
+            if unseen is not None:
+                unseen.excludes = partial(_excludes, builder.config)
+            _note_refused_paths(builder, project_dir)
+            return [
+                IncludedFile(
+                    path=included_file.path,
+                    distribution_path=to_posix_distribution_path(
+                        included_file.distribution_path
+                    ),
+                )
+                for included_file in builder.recurse_included_files()
+            ]
+    # pylint: disable-next=broad-exception-caught
     except Exception as exc:
-        log.warning("Hatchling file discovery failed for %s: %s", project_dir, exc)
+        reraise_internal(exc)
+        warn_discovery_failed(log, "Hatchling", project_dir, exc)
         return None

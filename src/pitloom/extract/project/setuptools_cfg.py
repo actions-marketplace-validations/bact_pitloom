@@ -5,31 +5,74 @@
 
 """Extractor for Python project metadata and Pitloom config from setup.cfg.
 
-See also: :mod:`pitloom.extract.project.setuptools_py` (AST parsing for setup.py)
+See also: :mod:`pitloom.extract.project.setuptools_py` (AST parsing for setup.py),
+:mod:`pitloom.extract.project._setup_cfg_directives` (``file:``/``attr:``),
+:mod:`pitloom.extract.project._requirements_files` (``file:`` requirements)
 and :mod:`pitloom.extract.project.setuptools` (facade).
 """
 
 from __future__ import annotations
 
-import ast
 import configparser
-import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from pitloom.core.claim import entry as ce
 from pitloom.core.config import (
     _MOVED_CREATION_KEYS,
+    KNOWN_KEYS,
     PitloomConfig,
     parse_pitloom_config,
 )
+from pitloom.core.credential_policy import ACCEPT_KEY
+from pitloom.core.placeholder_words import is_placeholder_word
 from pitloom.core.project import ProjectMetadata
+from pitloom.extract.project._setup_cfg_directives import (
+    _resolve_cfg_file_directive,
+    _resolve_cfg_version,
+)
+from pitloom.extract.project._setup_cfg_requirements import (
+    cfg_origin,
+    cfg_requirements,
+    extras_option,
+)
+from pitloom.extract.project._setup_cfg_values import (
+    coerce_cfg_value,
+    parse_sub_section,
+    split_cfg_list,
+)
+from pitloom.extract.project._setuptools_build import build_setuptools_metadata
+from pitloom.extract.project._setuptools_options import (
+    SetupOption,
+    SetupOptions,
+    placeholder_option,
+    stated_option,
+)
+from pitloom.extract.project.setup_cfg_interpolation import (
+    interpolation_problem,
+    section_declares_key,
+)
+from pitloom.messages import CodedValueError
+from pitloom.messages.config import (
+    CONFIG_MALFORMED,
+    INI_FILE_LINE,
+    INI_LINE,
+    INTERPOLATION_FILE_LINE,
+    INTERPOLATION_LINE,
+)
+from pitloom.messages.files import file_unreadable_error
+from pitloom.messages.metadata import (
+    METADATA_USE,
+    PROJECT_NAME_MISSING,
+    SETUP_CFG_NAME_LINE,
+)
+from pitloom.messages.targets import input_not_found, is_input_file
 
-# Matches "file: some/path" or "attr: module.attribute"
-_DIRECTIVE_RE = re.compile(r"^(file|attr):\s*(.+)$")
 
-
-class _NoProjectNameError(ValueError):
-    """A setup.cfg/setup.py file has no project name -- try the next source."""
+class _NoProjectNameError(CodedValueError):
+    """``setup.cfg`` has no project name, read alone
+    (``project-name-missing``)."""
 
 
 def _section_dict(cfg: configparser.ConfigParser, section: str) -> dict[str, str]:
@@ -38,354 +81,300 @@ def _section_dict(cfg: configparser.ConfigParser, section: str) -> dict[str, str
     Includes ``[DEFAULT]``-inherited values (``cfg.items()``'s normal,
     intended behaviour) -- correct for *resolving* a value, but not for
     asking whether *this section* declared a key: see
-    :func:`_section_declares_key` for that question.
+    :func:`section_declares_key` for that question.
     """
     return dict(cfg.items(section)) if cfg.has_section(section) else {}
 
 
-def _section_declares_key(
-    cfg: configparser.ConfigParser, section: str, key: str
-) -> bool:
-    """Return whether *section* itself declares *key*, ignoring any value
-    only inherited from ``[DEFAULT]``.
-
-    ``key in cfg[section]``/``cfg.items(section)`` both merge in
-    ``[DEFAULT]`` by design (real, intended value-resolution behaviour) --
-    but that makes them unusable for "was this explicitly declared here"
-    provenance-presence checks: a ``[DEFAULT]`` value shared across
-    sections would make every section's container field look explicitly
-    (and emptily) declared, even one that never mentions the key at all.
-    ``cfg._sections`` is the one place holding each section's own keys
-    with no ``[DEFAULT]`` merge -- an accepted, stable use of
-    :mod:`configparser`'s implementation, since the public API has no
-    equivalent "this section's own keys only" accessor.
-    """
-    # pylint: disable-next=protected-access
-    sections: dict[str, dict[str, str]] = cfg._sections  # type: ignore[attr-defined]
-    return key in sections.get(section, {})
+#: ``setup.cfg`` spellings of Pitloom keys, folded into others on reading,
+#: by the section that reads them.
+_CREATION_CFG_KEYS = frozenset(
+    {"tool"}
+    | {f"creator{sep}{part}" for sep in "-_" for part in ("name", "type", "email")}
+)
+_CFG_ONLY_KEYS: dict[str, frozenset[str]] = {
+    "": _CREATION_CFG_KEYS | {"fragments"},
+    "creation": _CREATION_CFG_KEYS,
+}
 
 
-def _resolve_cfg_version_file_directive(
-    value: str, project_dir: Path
-) -> tuple[str | None, str | None]:
-    """Resolve a file: directive for version from setup.cfg."""
-    ver_file = project_dir / value
-    if ver_file.exists():
-        content = ver_file.read_text(encoding="utf-8").strip()
-        if content and "\n" not in content and not content.startswith("#"):
-            return content, f"Source: {value} | Method: file_directive"
-    return None, None
+def _pitloom_section(cfg: configparser.ConfigParser, section: str) -> dict[str, str]:
+    """A ``[tool:pitloom...]`` section's items. A ``[DEFAULT]`` key (merged
+    in by ``configparser``, e.g. for ``%(here)s``) is kept only when the
+    section reads it, so it never warns as unknown."""
+    table = section.removeprefix("tool:pitloom").removeprefix(":")
+    takes = KNOWN_KEYS.get(table, frozenset()) | _CFG_ONLY_KEYS.get(table, frozenset())
+    return _own_items(cfg, section, takes)
 
 
-def _resolve_cfg_attr_directive(
-    value: str, project_dir: Path
-) -> tuple[str | None, str | None]:
-    """Resolve an attr: directive from setup.cfg."""
-    parts = value.rsplit(".", 1)
-    if len(parts) != 2:
-        return None, None
-    module_path, attr_name = parts
-    module_rel = module_path.replace(".", "/")
-    candidates = [
-        project_dir / (module_rel + ".py"),
-        project_dir / module_rel / "__init__.py",
-        project_dir / "src" / (module_rel + ".py"),
-        project_dir / "src" / module_rel / "__init__.py",
-    ]
-    for module_file in candidates:
-        if module_file.exists():
-            version = _read_version_attr(module_file, attr_name)
-            if version:
-                rel = module_file.relative_to(project_dir).as_posix()
-                return version, f"Source: {rel} | Method: attr_directive"
-    return None, None
-
-
-def _resolve_cfg_version(
-    raw: str,
-    project_dir: Path,
-) -> tuple[str | None, str | None]:
-    """Resolve a version string from ``setup.cfg``, handling directives.
-
-    Supports:
-    * Literal values: ``version = 1.2.3``
-    * File directive: ``version = file: VERSION``
-    * Attr directive (best-effort): ``version = attr: package.__version__``
-    """
-    if not raw:
-        return None, None
-
-    m = _DIRECTIVE_RE.match(raw)
-    if not m:
-        return raw, "Source: setup.cfg | Field: metadata.version"
-
-    directive, value = m.group(1), m.group(2).strip()
-    if directive == "file":
-        return _resolve_cfg_version_file_directive(value, project_dir)
-    # _DIRECTIVE_RE only captures "file" or "attr" in this group, so
-    # "attr" is the only remaining case.
-    return _resolve_cfg_attr_directive(value, project_dir)
-
-
-def _resolve_cfg_file_directive(raw: str, project_dir: Path) -> str | None:
-    """Resolve a ``file: path`` directive or return the raw string unchanged."""
-    if not raw:
-        return None
-    m = _DIRECTIVE_RE.match(raw)
-    if m and m.group(1) == "file":
-        file_path = project_dir / m.group(2).strip()
-        if file_path.exists():
-            return file_path.read_text(encoding="utf-8")
-        return m.group(2).strip()
-    return raw or None
-
-
-def _read_version_attr(file_path: Path, attr_name: str) -> str | None:
-    """Extract a named string attribute from a Python source file via AST."""
-    try:
-        source = file_path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(file_path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                target = node.targets[0]
-                if (
-                    isinstance(target, ast.Name)
-                    and target.id == attr_name
-                    and isinstance(node.value, ast.Constant)
-                    and isinstance(node.value.value, str)
-                ):
-                    return node.value.value
-    except (OSError, SyntaxError):
-        pass
-    return None
-
-
-def _parse_cfg_authors(metadata: dict[str, str]) -> list[dict[str, str]]:
-    """Combine ``author`` and ``author_email`` into a list of author dicts."""
-    author_name = metadata.get("author", "").strip()
-    author_email = metadata.get("author_email", "").strip()
-    if not author_name and not author_email:
-        return []
-    entry: dict[str, str] = {}
-    if author_name:
-        entry["name"] = author_name
-    if author_email:
-        entry["email"] = author_email
-    return [entry]
+def _own_items(
+    cfg: configparser.ConfigParser, section: str, takes: frozenset[str] = frozenset()
+) -> dict[str, str]:
+    """*section*'s items, keeping a ``[DEFAULT]``-inherited one only when its
+    key is in *takes*."""
+    return {
+        key: value
+        for key, value in _section_dict(cfg, section).items()
+        if key in takes or section_declares_key(cfg, section, key)
+    }
 
 
 def _parse_cfg_keywords(raw: str) -> list[str]:
     """Parse keywords from ``setup.cfg``: space, comma, or newline separated."""
-    if not raw:
-        return []
     return [k.strip() for k in raw.replace(",", " ").split() if k.strip()]
 
 
-def _parse_cfg_urls(metadata: dict[str, str]) -> dict[str, str]:
-    """Parse ``url`` and ``project_urls`` into a uniform URL dict."""
+def _parse_cfg_project_urls(raw: str) -> dict[str, str]:
+    """Parse ``project_urls`` (``Label = URL`` lines) into a dict."""
     urls: dict[str, str] = {}
-
-    single_url = metadata.get("url", "").strip()
-    if single_url:
-        urls["Homepage"] = single_url
-
-    project_urls_raw = metadata.get("project_urls", "")
-    for line in project_urls_raw.splitlines():
-        line = line.strip()
-        if "=" in line:
-            key, _, val = line.partition("=")
-            key, val = key.strip(), val.strip()
-            if key and val:
-                urls[key] = val
-
+    for line in raw.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key.strip() and val.strip():
+            urls[key.strip()] = val.strip()
     return urls
 
 
-def _parse_cfg_requires(raw: str) -> list[str]:
-    """Parse a multiline ``install_requires`` value into a list of PEP 508 strings."""
-    deps = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            deps.append(line)
-    return deps
+def _cfg_list(value: str) -> list[str]:
+    """A list-valued ``setup.cfg`` option as setuptools reads it
+    (``ConfigHandler._parse_list``): one item per line when *value* has a
+    newline, else comma-separated; items stripped, blanks left out."""
+    items = value.splitlines() if "\n" in value else value.split(",")
+    return [item.strip() for item in items if item.strip()]
 
 
-# pylint: disable=too-many-locals
+def _str_or_none(value: str) -> str | None:
+    return value.strip() or None
+
+
+#: (section, option, provenance field, parser) for each option read as is.
+_PLAIN_OPTIONS: tuple[tuple[str, str, str, Callable[[str], Any]], ...] = (
+    ("metadata", "name", "metadata.name", _str_or_none),
+    ("metadata", "license", "metadata.license", _str_or_none),
+    ("metadata", "keywords", "metadata.keywords", _parse_cfg_keywords),
+    ("metadata", "author", "metadata.author/author_email", _str_or_none),
+    ("metadata", "author_email", "metadata.author/author_email", _str_or_none),
+    ("metadata", "url", "metadata.url/project_urls", _str_or_none),
+    ("metadata", "project_urls", "metadata.url/project_urls", _parse_cfg_project_urls),
+    ("options", "python_requires", "options.python_requires", _str_or_none),
+)
+
+
+def _resolved_options(metadata: dict[str, str], project_dir: Path) -> SetupOptions:
+    """The options whose value needs a directive resolved or two spellings."""
+    options: SetupOptions = {}
+    if metadata.get("version", "").strip():
+        version, source = _resolve_cfg_version(metadata["version"].strip(), project_dir)
+        claim = None
+        if isinstance(source, ce.ClaimEntry):
+            (claim,) = source.claims
+        options["version"] = (
+            placeholder_option()
+            if is_placeholder_word("version", version)
+            else SetupOption(version, source or "", bool(version), claim=claim)
+        )
+    description = metadata.get("description") or metadata.get("summary")
+    if description is not None:
+        used = "description" if metadata.get("description") else "summary"
+        options["description"] = stated_option(
+            _str_or_none(description),
+            cfg_origin("metadata.description"),
+            "description",
+            location=f"metadata.{used}",
+        )
+    if "long_description" in metadata:
+        readme = _resolve_cfg_file_directive(
+            metadata["long_description"].strip(),
+            project_dir,
+            "metadata.long_description",
+        )
+        options["long_description"] = stated_option(
+            readme, cfg_origin("metadata.long_description"), "long_description"
+        )
+    if "classifiers" in metadata:
+        classifiers = _resolve_cfg_file_directive(
+            metadata["classifiers"].strip(), project_dir, "metadata.classifiers"
+        )
+        options["classifiers"] = stated_option(
+            _cfg_list(classifiers or ""),
+            cfg_origin("metadata.classifiers"),
+            "classifiers",
+        )
+    return options
+
+
+def read_setup_cfg_options(
+    project_dir: Path, *, read_config: bool = True
+) -> tuple[SetupOptions, PitloomConfig]:
+    """The setuptools options ``setup.cfg``'s ``[metadata]`` and
+    ``[options]`` state, ``name`` not required, and its ``[tool:pitloom]``
+    settings -- parsed only when ``[metadata]`` names the project and
+    *read_config* is set, else the defaults, so an unused or replaced one
+    cannot fail the read.
+
+    A value inherited from ``[DEFAULT]`` is an option, as in setuptools,
+    but not declared (:func:`section_declares_key`).
+
+    Raises:
+        FileNotFoundError: no ``setup.cfg`` file (a directory is none, as
+            for setuptools).
+        ValueError: ``setup.cfg`` cannot be read (``file-unreadable``) or
+            parsed (``config-malformed``; a value's bad ``%``, as setuptools
+            fails on it, names the section, key and the ``%%`` escape), or its
+            ``[tool:pitloom]`` settings are invalid: a
+            :class:`~pitloom.messages.CodedValueError`.
+    """
+    setup_cfg_path = project_dir / "setup.cfg"
+    if not is_input_file(setup_cfg_path):
+        raise input_not_found("setup.cfg", setup_cfg_path)
+    cfg = configparser.ConfigParser()
+    try:
+        # opened here, not read(): read() skips a file it cannot open.
+        with setup_cfg_path.open(encoding="utf-8") as stream:
+            text = stream.read()
+        # Not the path as the source: a failure's text would name it twice.
+        cfg.read_string(text, source="setup.cfg")
+        sections = {s: _section_dict(cfg, s) for s in ("metadata", "options")}
+        extras = extras_option(cfg, text, project_dir)
+    except configparser.InterpolationError as exc:
+        raise _interpolation_error(cfg, setup_cfg_path, exc) from None
+    except FileNotFoundError:  # gone since the check
+        raise input_not_found("setup.cfg", setup_cfg_path) from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise file_unreadable_error(
+            exc, file=setup_cfg_path, use=METADATA_USE
+        ) from None
+    except configparser.Error as exc:
+        raise CodedValueError(
+            CONFIG_MALFORMED, line=INI_FILE_LINE, file=setup_cfg_path, failure=exc
+        ) from exc
+    options = _resolved_options(sections["metadata"], project_dir)
+    for section, key, field, parse in _PLAIN_OPTIONS:
+        if key in sections[section]:
+            options[key] = stated_option(
+                parse(sections[section][key]),
+                cfg_origin(field),
+                key,
+                location=f"{section}.{key}",
+                declared=section_declares_key(cfg, section, key),
+            )
+    if "install_requires" in sections["options"]:
+        options["install_requires"] = stated_option(
+            cfg_requirements(sections["options"]["install_requires"], project_dir),
+            cfg_origin("options.install_requires"),
+            "install_requires",
+            declared=section_declares_key(cfg, "options", "install_requires"),
+        )
+    if extras is not None:
+        options["extras_require"] = extras
+    named = bool(options.get("name") and options["name"].value)
+    try:
+        config = _config_if_read(cfg, read_config and named, setup_cfg_path)
+    except configparser.InterpolationError as exc:  # a bad % in [tool:pitloom]
+        raise _interpolation_error(cfg, setup_cfg_path, exc) from None
+    return options, config
+
+
+def _interpolation_error(
+    cfg: configparser.ConfigParser, path: Path, exc: configparser.InterpolationError
+) -> CodedValueError:
+    """The ``config-malformed`` error for a bad ``%`` in a value of *cfg*,
+    read from *path*. Raised from ``None``: *exc* quotes the value, which may
+    hold a password."""
+    return CodedValueError(
+        CONFIG_MALFORMED,
+        line=INTERPOLATION_FILE_LINE,
+        file=path,
+        error=interpolation_problem(cfg, exc),
+    )
+
+
 def read_setup_cfg(
     project_dir: Path, *, read_config: bool = True
 ) -> tuple[ProjectMetadata, PitloomConfig]:
-    """Read project metadata from ``setup.cfg``.
-
-    Parses ``[metadata]`` for core project info and ``[options]`` for
-    dependency declarations.  Pitloom settings can be placed under a
+    """Read project metadata from ``setup.cfg`` alone, by
+    :func:`read_setup_cfg_options`. Pitloom settings can be placed under a
     ``[tool:pitloom]`` section (note the colon separator used by
     ``setup.cfg`` convention). Without *read_config* that section is not
     parsed and the defaults are returned -- for a caller whose explicit
     config replaces it, so a fault in it cannot fail the read.
+
+    Raises:
+        FileNotFoundError: no ``setup.cfg``.
+        ValueError: as :func:`read_setup_cfg_options`.
+        _NoProjectNameError: ``[metadata]`` has no ``name``
+            (``project-name-missing``).
     """
-    setup_cfg_path = project_dir / "setup.cfg"
-    if not setup_cfg_path.exists():
-        raise FileNotFoundError(f"setup.cfg not found at {setup_cfg_path}")
-
-    cfg = configparser.ConfigParser()
-    cfg.read(setup_cfg_path, encoding="utf-8")
-
-    metadata_raw = _section_dict(cfg, "metadata")
-    options_raw = _section_dict(cfg, "options")
-
-    name = metadata_raw.get("name", "").strip()
-    if not name:
+    options, config = read_setup_cfg_options(project_dir, read_config=read_config)
+    metadata = build_setuptools_metadata(options, {})
+    if not metadata.name:
         raise _NoProjectNameError(
-            "Project name is required in setup.cfg [metadata] section"
+            PROJECT_NAME_MISSING,
+            line=SETUP_CFG_NAME_LINE,
+            file=project_dir / "setup.cfg",
         )
-
-    raw_version = metadata_raw.get("version", "").strip()
-    version, version_source = _resolve_cfg_version(raw_version, project_dir)
-
-    description = (
-        metadata_raw.get("description") or metadata_raw.get("summary") or ""
-    ).strip() or None
-
-    readme = _resolve_cfg_file_directive(
-        metadata_raw.get("long_description", "").strip(), project_dir
-    )
-
-    authors = _parse_cfg_authors(metadata_raw)
-    keywords = _parse_cfg_keywords(metadata_raw.get("keywords", ""))
-    license_name = metadata_raw.get("license", "").strip() or None
-    urls = _parse_cfg_urls(metadata_raw)
-
-    requires_python = (options_raw.get("python_requires") or "").strip() or None
-    install_requires_raw = options_raw.get("install_requires", "")
-    dependencies = _parse_cfg_requires(install_requires_raw)
-
-    prov: dict[str, str] = {"name": "Source: setup.cfg | Field: metadata.name"}
-    # _resolve_cfg_version() always returns a paired (version, source) --
-    # never one truthy without the other -- so version_source alone gates it.
-    if version_source:
-        prov["version"] = version_source
-    if description:
-        prov["description"] = "Source: setup.cfg | Field: metadata.description"
-    if readme:
-        prov["readme"] = "Source: setup.cfg | Field: metadata.long_description"
-    if license_name:
-        prov["license"] = "Source: setup.cfg | Field: metadata.license"
-    # Provenance for a container field is gated on the raw key's *presence*
-    # in the file, not on whether parsing it produced a non-empty result --
-    # an explicitly-declared-but-empty value (e.g. `install_requires =`)
-    # is a genuine, authoritative "zero" that merge_project_metadata() must
-    # not silently fill in from a lower-priority source, the same
-    # None-vs-[] distinction pyproject.py's [project]-table path already
-    # applies to `keywords`/`urls`/`dependencies`/`authors`.
-    if _section_declares_key(cfg, "metadata", "author") or _section_declares_key(
-        cfg, "metadata", "author_email"
-    ):
-        prov["authors"] = "Source: setup.cfg | Field: metadata.author/author_email"
-        if authors:
-            prov["copyright_text"] = (
-                "Source: Pitloom generator | Method: inferred_from_authors"
-            )
-    if _section_declares_key(cfg, "metadata", "url") or _section_declares_key(
-        cfg, "metadata", "project_urls"
-    ):
-        prov["urls"] = "Source: setup.cfg | Field: metadata.url/project_urls"
-    if _section_declares_key(cfg, "options", "install_requires"):
-        prov["dependencies"] = "Source: setup.cfg | Field: options.install_requires"
-    if _section_declares_key(cfg, "options", "python_requires"):
-        prov["requires_python"] = "Source: setup.cfg | Field: options.python_requires"
-    if _section_declares_key(cfg, "metadata", "keywords"):
-        prov["keywords"] = "Source: setup.cfg | Field: metadata.keywords"
-
-    project_metadata = ProjectMetadata(
-        name=name,
-        version=version,
-        description=description,
-        readme=readme,
-        requires_python=requires_python,
-        license_name=license_name,
-        keywords=keywords,
-        authors=authors,
-        urls=urls,
-        dependencies=dependencies,
-        provenance=prov,
-    )
-
-    return project_metadata, _config_if_read(cfg, read_config)
+    return metadata, config
 
 
-def _config_if_read(cfg: configparser.ConfigParser, read: bool) -> PitloomConfig:
-    """``[tool:pitloom]`` from *cfg*, or the defaults without parsing it."""
-    return _read_pitloom_config_from_cfg(cfg) if read else PitloomConfig()
+def _config_if_read(
+    cfg: configparser.ConfigParser, read: bool, path: Path
+) -> PitloomConfig:
+    """``[tool:pitloom]`` from *cfg* (the file *path*), or the defaults
+    without parsing it."""
+    if not read:
+        return PitloomConfig()
+    return _read_pitloom_config_from_cfg(cfg, str(path), path)
 
 
-def setup_cfg_pitloom_config(text: str) -> PitloomConfig:
+def setup_cfg_pitloom_config(text: str, source: str | None = None) -> PitloomConfig:
     """``[tool:pitloom]`` from ``setup.cfg`` *text* (e.g. an sdist member),
     taken as :func:`read_setup_cfg` takes it for a directory: only when
     ``[metadata]`` names the project, else the defaults.
+
+    *source* names the file in an unknown-key ``WARNING:``.
 
     Only ``[tool:pitloom]`` is interpolated: a ``%`` elsewhere (e.g. in a
     ``[metadata]`` description) is not this function's concern.
 
     Raises:
-        ValueError: the text is not valid INI (``configparser.Error``) or
-            its ``[tool:pitloom]`` settings are invalid; one line.
+        ValueError: the text is not valid INI (``configparser.Error``,
+            ``config-malformed``), a ``[tool:pitloom]`` value has a bad ``%``
+            (``config-malformed``, naming its section, key and the ``%%``
+            escape) or the settings are invalid (``config-invalid``): a
+            :class:`~pitloom.messages.CodedValueError`, one line.
     """
     cfg = configparser.ConfigParser()
     try:
         cfg.read_string(text, source="setup.cfg")
         if not cfg.get("metadata", "name", raw=True, fallback="").strip():
             return PitloomConfig()
-        return _read_pitloom_config_from_cfg(cfg)
-    except configparser.Error as exc:  # also a value's bad % interpolation
-        # configparser spreads a parse error over several lines.
-        raise ValueError(" ".join(str(exc).split())) from exc
-
-
-_KNOWN_BOOL_KEYS = frozenset(
-    {
-        "pretty",
-        "describe-relationship",
-        "describe_relationship",
-        "offline",
-        "no-creation-tool",
-        "no_creation_tool",
-        "local",
-        "enabled",
-    }
-)
-
-
-def _bool_val(v: str) -> bool | None:
-    """Parse boolean values from INI strings."""
-    v = v.strip().lower()
-    if v in ("true", "1", "yes"):
-        return True
-    if v in ("false", "0", "no"):
-        return False
-    return None
-
-
-def _parse_sub_section(sub_raw: dict[str, str]) -> dict[str, Any]:
-    """Parse key-values of a sub-section table in setup.cfg."""
-    sub: dict[str, Any] = {}
-    for k, v in sub_raw.items():
-        if k in _KNOWN_BOOL_KEYS:
-            b = _bool_val(v)
-            sub[k] = b if b is not None else v.strip()
-        elif k == "files":
-            sub[k] = [f.strip() for f in v.splitlines() if f.strip()]
-        else:
-            sub[k] = v.strip()
-    return sub
+        return _read_pitloom_config_from_cfg(cfg, source)
+    except configparser.InterpolationError as exc:
+        problem = interpolation_problem(cfg, exc)
+        if source is None:
+            raise CodedValueError(
+                CONFIG_MALFORMED, line=INTERPOLATION_LINE, error=problem
+            ) from None
+        raise CodedValueError(
+            CONFIG_MALFORMED, line=INTERPOLATION_FILE_LINE, file=source, error=problem
+        ) from None
+    except configparser.Error as exc:
+        if source is None:
+            raise CodedValueError(
+                CONFIG_MALFORMED, line=INI_LINE, failure=exc
+            ) from None
+        raise CodedValueError(
+            CONFIG_MALFORMED, line=INI_FILE_LINE, file=source, failure=exc
+        ) from None
 
 
 def _pick_cfg_str(
     raw: dict[str, str], creation_raw: dict[str, str], *keys: str
 ) -> str | None:
-    """Pick the first non-empty value matching any of the candidate keys."""
-    for key in keys:
-        for src in (creation_raw, raw):
+    """Pick the first non-empty value matching any of the candidate keys,
+    ``[tool:pitloom:creation]`` first whatever the spelling, as ``_pick_str``
+    does for the TOML tables."""
+    for src in (creation_raw, raw):
+        for key in keys:
             val = src.get(key, "").strip()
             if val:
                 return val
@@ -411,7 +400,8 @@ def _parse_creator_from_cfg(
 
 def _clean_creation_keys(tool_pitloom: dict[str, Any]) -> None:
     """Strip legacy and moved creation keys from dictionaries."""
-    for key in _MOVED_CREATION_KEYS:
+    # "tool" is the single-tool spelling of ``creation-tool``, read apart.
+    for key in (*_MOVED_CREATION_KEYS, "tool"):
         tool_pitloom.pop(key, None)
         if "creation" in tool_pitloom:
             tool_pitloom["creation"].pop(key, None)
@@ -424,18 +414,19 @@ def _populate_sub_sections_from_cfg(
     cfg: configparser.ConfigParser, tool_pitloom: dict[str, Any]
 ) -> None:
     """Populate creation, provenance, content-type, and fragment sub-tables."""
-    creation_raw = _section_dict(cfg, "tool:pitloom:creation")
+    creation_raw = _pitloom_section(cfg, "tool:pitloom:creation")
     if creation_raw:
-        tool_pitloom["creation"] = _parse_sub_section(creation_raw)
+        tool_pitloom["creation"] = parse_sub_section("creation", creation_raw)
 
-    provenance_raw = _section_dict(cfg, "tool:pitloom:provenance")
+    provenance_raw = _pitloom_section(cfg, "tool:pitloom:provenance")
     if provenance_raw:
-        tool_pitloom["provenance"] = _parse_sub_section(provenance_raw)
+        tool_pitloom["provenance"] = parse_sub_section("provenance", provenance_raw)
 
-    content_type_raw = _section_dict(cfg, "tool:pitloom:content-type")
+    content_type_raw = _pitloom_section(cfg, "tool:pitloom:content-type")
     if content_type_raw:
-        ct = _parse_sub_section(content_type_raw)
-        override_raw = _section_dict(cfg, "tool:pitloom:content-type:override")
+        ct = parse_sub_section("content-type", content_type_raw)
+        # Every key is a pattern: none comes from [DEFAULT].
+        override_raw = _own_items(cfg, "tool:pitloom:content-type:override")
         if override_raw:
             ct["override"] = [
                 {"pattern": pat, "content-type": ctype}
@@ -443,36 +434,39 @@ def _populate_sub_sections_from_cfg(
             ]
         tool_pitloom["content-type"] = ct
 
-    fragment_raw = _section_dict(cfg, "tool:pitloom:fragment")
+    fragment_raw = _pitloom_section(cfg, "tool:pitloom:fragment")
     if fragment_raw:
-        tool_pitloom["fragment"] = _parse_sub_section(fragment_raw)
+        tool_pitloom["fragment"] = parse_sub_section("fragment", fragment_raw)
 
 
 def _read_pitloom_config_from_cfg(
     cfg: configparser.ConfigParser,
+    source: str | None = None,
+    path: Path | None = None,
 ) -> PitloomConfig:
-    """Read ``[tool:pitloom]`` settings from a parsed ``setup.cfg``."""
+    """Read ``[tool:pitloom]`` settings from a parsed ``setup.cfg``, named
+    *source* in an unknown-key ``WARNING:``; *path* is that file on disk,
+    ``None`` for an archive's member."""
     if not any(
         cfg.has_section(s) for s in cfg.sections() if s.startswith("tool:pitloom")
     ):
         return PitloomConfig()
 
-    raw = _section_dict(cfg, "tool:pitloom")
-    creation_raw = _section_dict(cfg, "tool:pitloom:creation")
+    raw = _pitloom_section(cfg, "tool:pitloom")
+    creation_raw = _pitloom_section(cfg, "tool:pitloom:creation")
 
     tool_pitloom: dict[str, Any] = {}
     data = {"tool": {"pitloom": tool_pitloom}}
 
     for k, v in raw.items():
-        if k in _KNOWN_BOOL_KEYS:
-            b = _bool_val(v)
-            tool_pitloom[k] = b if b is not None else v.strip()
-        elif k == "fragments":
+        if k == "fragments":
             tool_pitloom["fragment"] = {
                 "files": [f.strip() for f in v.splitlines() if f.strip()]
             }
+        elif k == ACCEPT_KEY:
+            tool_pitloom[k] = split_cfg_list(v)
         else:
-            tool_pitloom[k] = v.strip()
+            tool_pitloom[k] = coerce_cfg_value("", k, v)
 
     _populate_sub_sections_from_cfg(cfg, tool_pitloom)
 
@@ -480,21 +474,21 @@ def _read_pitloom_config_from_cfg(
     if creator:
         tool_pitloom["creator"] = creator
 
+    # [tool:pitloom] no-creation-tool, unless [tool:pitloom:creation] has
+    # either spelling
+    no_tool_keys = ("no-creation-tool", "no_creation_tool")
+    if not any(k in creation_raw for k in no_tool_keys):
+        for key in no_tool_keys:
+            if key in raw:
+                tool_pitloom.setdefault("creation", {})[key] = coerce_cfg_value(
+                    "creation", key, raw[key]
+                )
+
+    _clean_creation_keys(tool_pitloom)
+    # After the clean-up, which drops every single-valued spelling of it.
     tool_name = _pick_cfg_str(
         raw, creation_raw, "creation-tool", "creation_tool", "tool"
     )
     if tool_name:
         tool_pitloom["creation-tool"] = [{"name": tool_name}]
-
-    no_creation_tool = _pick_cfg_str(
-        raw, creation_raw, "no-creation-tool", "no_creation_tool"
-    )
-    if no_creation_tool is not None:
-        b = _bool_val(no_creation_tool)
-        if b is not None:
-            if "creation" not in tool_pitloom:
-                tool_pitloom["creation"] = {}
-            tool_pitloom["creation"]["no-creation-tool"] = b
-
-    _clean_creation_keys(tool_pitloom)
-    return parse_pitloom_config(data)
+    return parse_pitloom_config(data, is_setup_cfg=True, source=source, path=path)

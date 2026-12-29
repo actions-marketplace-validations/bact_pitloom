@@ -8,8 +8,9 @@ options as one value, shared by every usage surface.
 
 Every surface (CLI ``project``/``generate``/``embed-wheel``,
 :func:`pitloom.assemble.generate`, :func:`pitloom.assemble.generate_project_sbom`,
-:class:`pitloom.embed.ConfigOverrides`, :func:`pitloom.core.models.get_wheel_files`)
-takes one :class:`BuildOptions`, validated at construction. Each calls
+:class:`pitloom.core.config_cascade.ConfigOverrides`,
+:func:`pitloom.core.models.get_wheel_files`) takes one
+:class:`BuildOptions`, validated at construction. Each calls
 :meth:`BuildOptions.settle` or :meth:`BuildOptions.settle_not_applicable`
 as soon as it knows whether the target reaches file discovery, before any
 metadata read, so the "has no effect" ``WARNING:`` comes first. Both
@@ -28,15 +29,18 @@ import os
 from pathlib import Path
 
 from pitloom.core._models_wheel_types import (
-    BUILD_LOG_PREFIX,
     BuildSettings,
     resolve_build_timeout,
     validate_build_timeout,
 )
+from pitloom.core.bool_arguments import check_bool_fields
 from pitloom.core.no_effect import warn_no_effect
+from pitloom.core.option_names import option_name
 from pitloom.core.project import is_sdist_archive
 
-_ALLOW_FLAG = "--allow-build"
+#: Why a build flag has no effect without ``allow``: the reason's
+#: placeholder is written as the surface spells the option.
+_WITHOUT_ALLOW = "without {allow_build}"
 
 #: Reasons passed to :meth:`BuildOptions.settle_not_applicable` for a
 #: target that never reaches file discovery -- shared by the CLI handlers
@@ -50,8 +54,11 @@ NON_PROJECT_TARGET_REASON = (
     "for this target (no build-backend file discovery applies to "
     "env/wheel/model-file/Hugging-Face targets)"
 )
+REMOTE_REPOSITORY_REASON = (
+    "for a remote repository (it is untrusted: its build backend is never run)"
+)
 EXTERNAL_SBOM_REASON = (
-    "for an externally-supplied --sbom (embedded verbatim, never rescanned)"
+    "for an externally-supplied {sbom} (embedded verbatim, never rescanned)"
 )
 NO_PROJECT_DIR_REASON = "with no project directory to rescan"
 
@@ -64,9 +71,9 @@ def target_settle_plan(target: Path) -> tuple[bool, str | None]:
     ``ERROR:`` alone, with no build-flag warning ahead of it.
 
     One authority for that order and those reasons, shared by
-    :meth:`BuildOptions.settle_target` and :mod:`pitloom.embed`, which
-    settles each branch through its own ``EmbedFileCache`` instead and so
-    cannot call the method.
+    :meth:`BuildOptions.settle_target` and :mod:`pitloom._embed_generate`,
+    which settles each branch through its own ``EmbedFileCache`` instead
+    and so cannot call the method.
     """
     if is_sdist_archive(target):
         return True, SDIST_TARGET_REASON
@@ -97,11 +104,12 @@ class BuildOptions:
     The default instance means "no build flag given".
 
     Raises:
-        TypeError: ``allow``/``no_isolation`` is not a ``bool`` (a truthy
-            string such as ``"false"`` must never enable code execution),
-            or ``timeout`` is not an ``int``.
-        ValueError: ``timeout`` is outside
-            ``1..MAX_BUILD_TIMEOUT_SECONDS``.
+        pitloom.messages.CodedTypeError: ``allow``/``no_isolation`` is not a
+            ``bool`` (a truthy string such as ``"false"`` must never enable
+            code execution), or ``timeout`` is not an ``int``
+            (``option-invalid``).
+        pitloom.messages.CodedValueError: ``timeout`` is outside
+            ``1..MAX_BUILD_TIMEOUT_SECONDS`` (``option-invalid``).
     """
 
     allow: bool = False
@@ -109,26 +117,21 @@ class BuildOptions:
     timeout: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("allow", "no_isolation"):
-            value = getattr(self, name)
-            if not isinstance(value, bool):
-                raise TypeError(
-                    f"build option {name!r} must be bool, got {type(value).__name__}"
-                )
+        check_bool_fields(self)
         if self.timeout is not None:
             validate_build_timeout(self.timeout)
 
     @property
     def given(self) -> tuple[str, ...]:
-        """CLI spellings of the explicitly given flags, in CLI order."""
-        flags: list[str] = []
-        if self.allow:
-            flags.append(_ALLOW_FLAG)
-        if self.no_isolation:
-            flags.append("--no-build-isolation")
-        if self.timeout is not None:
-            flags.append("--build-timeout")
-        return tuple(flags)
+        """The explicitly given options, in CLI order, each as the surface
+        that runs spells it (``--build-timeout``, ``BuildOptions.timeout``:
+        :func:`~pitloom.core.option_names.option_name`)."""
+        given = (
+            ("allow_build", self.allow),
+            ("no_build_isolation", self.no_isolation),
+            ("build_timeout", self.timeout is not None),
+        )
+        return tuple(option_name(name) for name, on in given if on)
 
     def settings(self) -> BuildSettings | None:
         """The resolved settings for a real build, or ``None`` when
@@ -157,7 +160,7 @@ class BuildOptions:
         """
         if self.allow or not self.given:
             return self
-        warn_no_effect(BUILD_LOG_PREFIX, subject, self.given, f"without {_ALLOW_FLAG}")
+        warn_no_effect(subject, self.given, _WITHOUT_ALLOW, build=True)
         return BuildOptions()
 
     def settle_target(self, target: Path) -> BuildOptions:
@@ -188,7 +191,7 @@ class BuildOptions:
         :data:`SDIST_TARGET_REASON`. Idempotent the same way :meth:`settle`
         is: the returned (defaulted) value has no given flag to warn about.
         """
-        warn_no_effect(BUILD_LOG_PREFIX, subject, self.given, reason)
+        warn_no_effect(subject, self.given, reason, build=True)
         return BuildOptions()
 
 
@@ -196,6 +199,7 @@ __all__ = [
     "EXTERNAL_SBOM_REASON",
     "NO_PROJECT_DIR_REASON",
     "NON_PROJECT_TARGET_REASON",
+    "REMOTE_REPOSITORY_REASON",
     "BuildOptions",
     "SDIST_TARGET_REASON",
 ]

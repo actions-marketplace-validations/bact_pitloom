@@ -6,7 +6,7 @@
 """Tests for detect_build_backend() -- split out of test_setuptools_cfg.py
 to keep that file under this repo's file-size soft limit.
 
-See also: :mod:`tests.extract.test_setuptools_cfg` for setup.cfg field
+See also: :mod:`tests.extract.project.test_setuptools_cfg` for setup.cfg field
 parsing tests.
 """
 
@@ -88,12 +88,10 @@ def test_detect_backend_malformed_pyproject_logs_and_returns_none(
 
 
 def test_detect_backend_explicit_none_pyproject_data_skips_reread() -> None:
-    """Regression: a caller that already parsed ``pyproject.toml`` itself
-    and got ``None`` (missing/unparseable) should be able to pass that
-    ``None`` straight through -- ``detect_build_backend`` must not
-    re-open and re-parse the same file a second time for the same
-    answer, distinguishing this from simply omitting the argument
-    (which does mean "please read it for me")."""
+    """A caller that already parsed ``pyproject.toml`` and got ``None``
+    (missing/unparseable) can pass it through: ``detect_build_backend`` does
+    not re-parse the file, unlike an omitted argument (which means "read it
+    for me")."""
     content = "[build-system\nbroken toml"
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "pyproject.toml").write_text(content)
@@ -137,23 +135,10 @@ def test_detect_build_backend_empty_string() -> None:
         assert detect_build_backend(Path(d)) is None
 
 
-def test_detect_build_backend_pep518_only_falls_back_to_setuptools() -> None:
-    """A pyproject.toml with [build-system] but no build-backend key (a
-    legacy PEP 518-only declaration) is still detected as setuptools
-    when setup.cfg/setup.py back it up -- same fallback as when
-    pyproject.toml is absent entirely, not a silent None."""
-    content = '[build-system]\nrequires = ["setuptools"]\n'
-    with tempfile.TemporaryDirectory() as d:
-        (Path(d) / "pyproject.toml").write_text(content)
-        (Path(d) / "setup.cfg").write_text("[metadata]\nname = pkg\n")
-        assert detect_build_backend(Path(d)) == "setuptools"
-
-
 def test_detect_build_backend_unparseable_pyproject_falls_back_to_setuptools() -> None:
-    """Regression: a ``pyproject.toml`` that exists but is unparseable
-    (malformed TOML) must fall back to the same setup.cfg/setup.py check
-    as the file-absent and no-build-backend-key branches -- not return
-    ``None`` outright just because the file happens to exist."""
+    """A ``pyproject.toml`` that exists but is unparseable (malformed TOML)
+    falls back to the same setup.cfg/setup.py check as the file-absent and
+    no-build-backend-key branches, not ``None``."""
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "pyproject.toml").write_text("this is not [valid toml\n")
         (Path(d) / "setup.cfg").write_text("[metadata]\nname = pkg\n")
@@ -169,11 +154,10 @@ def test_detect_build_backend_unparseable_pyproject_no_fallback_is_none() -> Non
 
 
 def test_detect_build_backend_non_dict_build_system_falls_back() -> None:
-    """Regression: a ``build-system`` key that isn't a table (e.g. a
-    stray top-level ``build-system = "..."`` scalar instead of a
-    ``[build-system]`` section -- valid TOML, just the wrong shape) must
-    not crash ``.get()`` on it -- treated the same as no build-backend
-    resolvable, falling back to the setup.cfg/setup.py check."""
+    """A ``build-system`` key that is not a table (e.g. a top-level
+    ``build-system = "..."`` scalar; valid TOML, wrong shape) does not crash
+    ``.get()``: it is treated as no build-backend, falling back to the
+    setup.cfg/setup.py check."""
     content = 'build-system = "not-a-table"\n'
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "pyproject.toml").write_text(content)
@@ -182,10 +166,9 @@ def test_detect_build_backend_non_dict_build_system_falls_back() -> None:
 
 
 def test_detect_build_backend_non_string_build_backend_falls_back() -> None:
-    """Regression: a ``build-backend`` value that isn't a string (e.g. a
-    stray integer -- valid TOML, just the wrong type) must not crash on
-    string operations -- treated the same as no build-backend
-    resolvable, falling back to the setup.cfg/setup.py check."""
+    """A ``build-backend`` value that is not a string (e.g. an integer; valid
+    TOML, wrong type) does not crash string operations: it is treated as no
+    build-backend, falling back to the setup.cfg/setup.py check."""
     content = '[build-system]\nrequires = ["setuptools"]\nbuild-backend = 123\n'
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "pyproject.toml").write_text(content)
@@ -194,10 +177,8 @@ def test_detect_build_backend_non_string_build_backend_falls_back() -> None:
 
 
 def test_detect_build_backend_rejects_substring_lookalike() -> None:
-    """Regression: a build-backend whose top-level module merely
-    *contains* "setuptools" as a substring (but isn't setuptools) must
-    not be misdetected -- matching is on the top-level module name, not
-    substring containment."""
+    """A build-backend whose top-level module merely *contains* "setuptools" as
+    a substring is not setuptools: matching is on the top-level module name."""
     content = (
         "[build-system]\n"
         'requires = ["my-setuptools-shim"]\n'
@@ -233,3 +214,22 @@ def test_detect_build_backend_legacy_colon_suffix() -> None:
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "pyproject.toml").write_text(content)
         assert detect_build_backend(Path(d)) == "setuptools"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '[project]\nname = "pkg"\n',
+        "[build-system]\n",
+        '[build-system]\nrequires = ["setuptools"]\n',
+        "",
+    ],
+    ids=["no-table", "empty-table", "no-backend-key", "empty-file"],
+)
+def test_detect_build_backend_pep517_default_is_setuptools(
+    tmp_path: Path, content: str
+) -> None:
+    """No ``build-backend`` declared: PEP 517 frontends build with
+    setuptools' legacy backend, with or without a setup.cfg/setup.py."""
+    (tmp_path / "pyproject.toml").write_text(content, encoding="utf-8")
+    assert detect_build_backend(tmp_path) == "setuptools"

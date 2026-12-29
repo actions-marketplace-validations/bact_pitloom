@@ -3,25 +3,68 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Command-line interface for Pitloom's SBOM generator."""
+"""The ``verify-wheel`` subcommand: structural check of a wheel's embedded SBOM."""
 
 from __future__ import annotations
 
 import argparse
 import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from pitloom._sbom_format import check_spdx3_name_version, format_name_version_mismatch
+from pitloom._sbom_format import check_spdx3_name_version
 from pitloom._wheel_sbom_location import read_wheel_name_version_from_path
 from pitloom.assemble import RECOMMENDED_EXTENSIONS, EmbeddedSbomLocation
+from pitloom.cli._path_args import non_empty_name
 from pitloom.cli.commands.utils import (
     _collect_wheel_paths,
     _locate_and_detect,
     cli_error_handler,
+    report_wheel_failure,
+)
+from pitloom.cli.kv_output import print_kv
+from pitloom.core.internal_error import reraise_internal
+from pitloom.messages import say_summary
+from pitloom.messages.wheel_sboms import (
+    VERIFY_WHEEL_OK,
+    VERIFY_WHEEL_WARNED,
+    say_identity_mismatches,
+    warn_cross_check_gaps,
+    warn_not_spdx3,
+    warn_wrong_extension,
 )
 
 log = logging.getLogger(__name__)
+
+
+class _WarningCount(logging.Handler):
+    """Counts Pitloom's ``WARNING:`` records, prints none."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.number = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.number += record.levelno == logging.WARNING and (
+            record.name.split(".", 1)[0] == "pitloom"
+        )
+
+
+@contextmanager
+def _warnings_said() -> Iterator[Callable[[], bool]]:
+    """While open, whether Pitloom said a ``WARNING:``, whichever check or
+    read of the wheel said it. On the root logger, as a read may call
+    :func:`~pitloom.logging_config.configure_logging`, which replaces the
+    handlers of ``pitloom``."""
+    counter = _WarningCount()
+    logger = logging.getLogger()
+    logger.addHandler(counter)
+    try:
+        yield lambda: counter.number > 0
+    finally:
+        logger.removeHandler(counter)
 
 
 def _check_location(
@@ -29,53 +72,39 @@ def _check_location(
     location: EmbeddedSbomLocation,
     sbom_format: str | None,
 ) -> bool:
-    """Verify an *already disk-read* embedded SBOM's extension. Always
-    succeeds (location/format problems are WARNING:, not a failure) --
-    returns ``bool`` only for symmetry with :func:`_check_one_wheel`.
+    """Check that the embedded SBOM's extension is the one recommended for its
+    format; a mismatch, or an SBOM that is not SPDX 3 JSON-LD (its name and
+    version are then not checked either, :func:`_check_name_version`), is a
+    ``WARNING:``. Returns ``True`` always.
 
-    *location* must come from a real `_locate_embedded_sbom_or_report`
-    call against the wheel on disk -- never construct one from in-memory,
-    pre-write data to skip that read (see `embed_wheel.py`'s
-    `_run_post_embed_checks`: this split exists so `--verify --validate`
-    together share ONE disk read, not to avoid the read).
-
-    *sbom_format* is `detect_sbom_format(location.data)`'s result,
-    computed by the caller -- required, not optional-with-a-lazy-fallback,
-    because `None` is itself a valid detection result (unrecognized
-    format): a `sbom_format is None` fallback couldn't tell "caller didn't
-    detect it yet" from "caller detected it as unrecognized" and would
-    silently re-detect on every unrecognized-format wheel.
+    *location* and *sbom_format* (``None`` for an unrecognised format) come
+    from :func:`~pitloom.cli.commands.utils._locate_and_detect`, run once
+    against the wheel on disk, so ``--verify`` and ``--validate`` share one
+    read.
     """
     recommended = RECOMMENDED_EXTENSIONS.get(sbom_format) if sbom_format else None
     if recommended is None:
-        log.warning(
-            "%s: unrecognized SBOM format for %s; cannot check the "
-            "recommended extension",
-            wheel_path.name,
-            location.arcname,
-        )
+        warn_not_spdx3(log, wheel_path.name, location.arcname)
     elif not location.arcname.endswith(recommended):
-        log.warning(
-            "%s: %s doesn't use the recommended %r extension for its format",
-            wheel_path.name,
-            location.arcname,
-            recommended,
-        )
+        warn_wrong_extension(log, wheel_path.name, location.arcname, recommended)
     return True
 
 
 def _check_name_version(
     wheel_path: Path,
-    wheel_name: str | None,
-    wheel_version: str | None,
+    identity: tuple[str | None, str | None] | None,
     location: EmbeddedSbomLocation,
     sbom_format: str | None,
     *,
     fail_on_mismatch: bool,
 ) -> bool:
     """Cross-check the embedded SBOM's declared subject name/version
-    against the wheel's own ``.dist-info/METADATA`` name/version (see
-    :func:`pitloom._sbom_format.check_spdx3_name_version`).
+    against *identity*, the wheel's own ``.dist-info/METADATA`` name/version
+    (see :func:`pitloom._sbom_format.check_spdx3_name_version`).
+
+    Nothing is compared, or said again, where a line has already said why:
+    *identity* is ``None`` (no ``METADATA`` was read) or *sbom_format* is
+    (:func:`_check_location`).
 
     Non-fatal (`WARNING:`, returns ``True``) unless *fail_on_mismatch* --
     matches `_check_location`'s severity convention. Extraction failures
@@ -93,20 +122,18 @@ def _check_name_version(
     (always non-fatal, since it runs *after* an embed that either already
     passed this same pre-write check or was explicitly forced past it).
     """
-    mismatches, warnings = check_spdx3_name_version(
-        wheel_name, wheel_version, location.data, sbom_format
-    )
-    for warning in warnings:
-        log.warning("%s: %s", wheel_path.name, warning)
+    if identity is None or sbom_format is None:
+        return True
+    mismatches, gaps = check_spdx3_name_version(*identity, location.data, sbom_format)
+    warn_cross_check_gaps(log, wheel_path.name, gaps)
 
     if not mismatches:
         return True
 
-    message = format_name_version_mismatch(wheel_path.name, mismatches)
     if fail_on_mismatch:
-        log.error(message)
+        say_identity_mismatches(log, wheel_path.name, mismatches, level=logging.ERROR)
         return False
-    log.warning(message)
+    say_identity_mismatches(log, wheel_path.name, mismatches)
     return True
 
 
@@ -115,18 +142,23 @@ def _check_one_wheel(
 ) -> bool:
     """Verify one wheel's embedded SBOM location/extension and cross-check
     its declared name/version against the wheel's own METADATA. Returns
-    success."""
+    success; a wheel Pitloom refuses is reported as one ``ERROR:`` and fails
+    alone."""
     located = _locate_and_detect(wheel_path, sbom_filename)
     if located is None:
         return False
     location, sbom_format = located
     location_ok = _check_location(wheel_path, location, sbom_format)
-    wheel_name, wheel_version = read_wheel_name_version_from_path(wheel_path)
+    try:
+        identity = read_wheel_name_version_from_path(wheel_path, report=True)
+    except (ValueError, OSError) as exc:
+        reraise_internal(exc)
+        report_wheel_failure(exc, wheel_path)
+        return False
 
     version_ok = _check_name_version(
         wheel_path,
-        wheel_name,
-        wheel_version,
+        identity,
         location,
         sbom_format,
         fail_on_mismatch=fail_on_mismatch,
@@ -134,14 +166,14 @@ def _check_one_wheel(
     return location_ok and version_ok
 
 
-@cli_error_handler("wheel SBOM verification failed")
+@cli_error_handler
 def _run_verify_wheel_command(args: argparse.Namespace) -> int:
-    """Run `pitloom verify-wheel`.
+    """Run `loom verify-wheel`.
 
     Structural check: is an SBOM present at the PEP 770 location
     (``.dist-info/sboms/``), does its extension match the recommendation
     for its detected format, and does its declared subject name/version
-    match the wheel's own ``.dist-info/METADATA`` (PEP 503/440-normalized).
+    match the wheel's own ``.dist-info/METADATA`` (PEP 503/440-normalised).
     A name/version mismatch is a `WARNING:` by default; pass
     `--fail-on-mismatch` to make it an `ERROR:` (exit 1) instead. See
     `validate-wheel` for schema/SHACL content validation.
@@ -151,14 +183,20 @@ def _run_verify_wheel_command(args: argparse.Namespace) -> int:
         return 1
 
     all_ok = True
+    warned = 0
     for wheel_path in wheel_paths:
-        if not _check_one_wheel(
-            wheel_path, args.sbom_filename, fail_on_mismatch=args.fail_on_mismatch
-        ):
-            all_ok = False
+        with _warnings_said() as said:
+            ok = _check_one_wheel(
+                wheel_path, args.sbom_filename, fail_on_mismatch=args.fail_on_mismatch
+            )
+        warned += said()
+        print_kv(WHEEL=wheel_path.name, STATUS="ok" if ok else "failed")
+        all_ok = all_ok and ok
 
-    if all_ok:
-        print(f"pitloom verify-wheel: {len(wheel_paths)} wheel(s) OK")
+    if all_ok and warned:
+        say_summary(log, VERIFY_WHEEL_WARNED, number=len(wheel_paths), warned=warned)
+    elif all_ok:
+        say_summary(log, VERIFY_WHEEL_OK, number=len(wheel_paths))
     return 0 if all_ok else 1
 
 
@@ -168,7 +206,7 @@ def add_parser(subparsers: Any, _parent_parser: argparse.ArgumentParser) -> None
         "verify-wheel",
         help=(
             "Check a wheel's embedded SBOM is at the correct PEP 770 "
-            "location, uses its format's recommended extension, and its "
+            "location, has the extension recommended for its format, and its "
             "declared name/version match the wheel's own METADATA."
         ),
     )
@@ -180,7 +218,7 @@ def add_parser(subparsers: Any, _parent_parser: argparse.ArgumentParser) -> None
     )
     verify_parser.add_argument(
         "--sbom-filename",
-        type=str,
+        type=non_empty_name,
         default=None,
         metavar="NAME",
         help="Expect this exact filename under .dist-info/sboms/.",

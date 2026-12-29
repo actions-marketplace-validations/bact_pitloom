@@ -8,11 +8,13 @@
 
 A signal is simulated by calling the installed handler directly, as the
 interpreter would between two bytecodes, so no test depends on timing and
-a regression never kills the test process: ``signal.raise_signal`` is
+a failing guard never kills the test process: ``signal.raise_signal`` is
 always a spy here. Returning, it behaves as for PID 1 in a container, so
 the guard ends in its ``SystemExit(128 + signum)`` fallback.
 
-See also: tests/core/models_wheel/test_models_wheel_build_subprocess.py
+See also: tests/core/test_build_signals_arming.py (when a held signal
+ends the process, which guard installs the handlers, the cleanups' order),
+tests/core/models_wheel/test_models_wheel_build_subprocess.py
 (the wait loop that polls the guard),
 tests/core/models_wheel/test_models_wheel_build_and_read_cleanup.py
 (signals during the build's own cleanup),
@@ -25,7 +27,6 @@ SIGTERM/SIGHUP to a process running a build).
 from __future__ import annotations
 
 import signal
-import threading
 from collections.abc import Callable, Iterator
 from types import FrameType
 from unittest import mock
@@ -33,7 +34,14 @@ from unittest import mock
 import pytest
 
 from pitloom.core import build_signals
-from pitloom.core.build_signals import TerminationGuard, TerminationSignal
+from pitloom.core.build_signals import (
+    BUILD_ACTIVITY,
+    MODEL_SCAN_ACTIVITY,
+    GuardedActivity,
+    TerminationGuard,
+    TerminationSignal,
+)
+from pitloom.core.internal_error import InternalError
 from tests.build_and_read_shared import spied_raise_signal
 
 _Handler = Callable[[int, FrameType | None], object]
@@ -66,7 +74,7 @@ def test_nothing_installed_without_a_hold(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_hold_records_without_raising(raise_spy: mock.Mock) -> None:
-    with TerminationGuard() as guard, guard.hold():
+    with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
         handler = _current_handler()
         # Never raises: a signal must not abort whatever runs in a hold.
         handler(signal.SIGTERM, None)
@@ -89,7 +97,7 @@ def test_signal_in_hold_terminates_on_leaving_it_after_cleanups(
     )
     handlers: list[_Handler] = []
     with pytest.raises(SystemExit) as excinfo:
-        with TerminationGuard() as guard, guard.hold():
+        with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
             handlers.append(_current_handler())
             guard.add_cleanup(
                 lambda: events.append(("cleanup", signal.getsignal(signal.SIGTERM)))
@@ -109,7 +117,7 @@ def test_signal_in_hold_terminates_on_leaving_it_after_cleanups(
 
 def test_pending_signal_wins_over_exception_in_flight(raise_spy: mock.Mock) -> None:
     with pytest.raises(SystemExit) as excinfo:
-        with TerminationGuard() as guard, guard.hold():
+        with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
             _current_handler()(signal.SIGTERM, None)
             guard.raise_if_pending()
     raise_spy.assert_called_once_with(signal.SIGTERM)
@@ -133,7 +141,7 @@ def test_signal_outside_a_hold_terminates_in_the_handler(
         events.append(("cleanup", None))
 
     with TerminationGuard() as guard:
-        with guard.hold():
+        with guard.hold(BUILD_ACTIVITY):
             handler = _current_handler()
         guard.add_cleanup(cleanup)
         with pytest.raises(SystemExit) as excinfo:
@@ -142,6 +150,53 @@ def test_signal_outside_a_hold_terminates_in_the_handler(
     assert excinfo.value.code == 128 + signal.SIGTERM
     raise_spy.assert_called_once_with(signal.SIGTERM)
     assert "Build: received SIGTERM after the build" in caplog.text
+
+
+_SCAN = MODEL_SCAN_ACTIVITY
+_SCAN_LINE = "AI model scan: received SIGTERM {} the AI model file copy"
+
+
+@pytest.mark.usefixtures("raise_spy")
+@pytest.mark.parametrize(
+    ("activities", "in_hold", "expected"),
+    [
+        ((_SCAN,), True, _SCAN_LINE.format("during")),
+        ((_SCAN,), False, _SCAN_LINE.format("after")),
+        # The owner's latest hold names it, not the first one.
+        ((BUILD_ACTIVITY, _SCAN), False, _SCAN_LINE.format("after")),
+        ((_SCAN, BUILD_ACTIVITY), True, "Build: received SIGTERM during the build"),
+    ],
+)
+def test_message_names_the_latest_held_activity(
+    caplog: pytest.LogCaptureFixture,
+    activities: tuple[GuardedActivity, ...],
+    in_hold: bool,
+    expected: str,
+) -> None:
+    """The owner is an entry point that cannot know whether a build or a
+    scan runs inside it; the hold does."""
+    *earlier, last = activities
+    with pytest.raises(SystemExit), TerminationGuard() as guard:
+        for activity in earlier:
+            with guard.hold(activity):
+                pass
+        with guard.hold(last):
+            handler = _current_handler()
+            if in_hold:
+                handler(signal.SIGTERM, None)
+        handler(signal.SIGTERM, None)
+    assert expected in caplog.text
+    assert caplog.text.count("received SIGTERM") == 1
+
+
+@pytest.mark.usefixtures("raise_spy")
+def test_nested_hold_hands_the_name_back(caplog: pytest.LogCaptureFixture) -> None:
+    with pytest.raises(SystemExit), TerminationGuard() as guard:
+        with guard.hold(BUILD_ACTIVITY):
+            with guard.hold(_SCAN):
+                pass
+            _current_handler()(signal.SIGTERM, None)
+    assert "Build: received SIGTERM during the build" in caplog.text
 
 
 def test_interrupt_in_a_termination_cleanup_is_finished_by_the_owner(
@@ -162,7 +217,7 @@ def test_interrupt_in_a_termination_cleanup_is_finished_by_the_owner(
     outcome: BaseException | None = None
     try:
         with TerminationGuard() as guard:
-            with guard.hold():
+            with guard.hold(BUILD_ACTIVITY):
                 handler = _current_handler()
             guard.add_cleanup(cleanup)
             try:
@@ -182,19 +237,9 @@ def test_interrupt_in_a_termination_cleanup_is_finished_by_the_owner(
     raise_spy.assert_called_once_with(signal.SIGTERM)
 
 
-@pytest.mark.usefixtures("raise_spy")
-def test_cleanups_run_when_the_block_ends_by_an_exception() -> None:
-    cleanup = mock.Mock()
-    with pytest.raises(KeyboardInterrupt):
-        with TerminationGuard() as guard:
-            guard.add_cleanup(cleanup)
-            raise KeyboardInterrupt
-    cleanup.assert_called_once_with()
-
-
 def test_cleanups_dropped_on_normal_exit(raise_spy: mock.Mock) -> None:
     cleanup = mock.Mock()
-    with TerminationGuard() as guard, guard.hold():
+    with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
         guard.add_cleanup(cleanup)
     cleanup.assert_not_called()
     raise_spy.assert_not_called()
@@ -209,7 +254,7 @@ def test_nested_guard_joins_the_owner(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(signal, "signal", spy)
     cleanup = mock.Mock()
     with TerminationGuard() as owner:
-        with TerminationGuard() as nested, nested.hold():
+        with TerminationGuard() as nested, nested.hold(BUILD_ACTIVITY):
             assert nested is owner
             nested.add_cleanup(cleanup)
         # Still installed after the nested exit; its cleanup not run yet.
@@ -218,7 +263,7 @@ def test_nested_guard_joins_the_owner(monkeypatch: pytest.MonkeyPatch) -> None:
             with TerminationGuard():
                 raise KeyboardInterrupt
         cleanup.assert_not_called()
-        with owner.hold():
+        with owner.hold(BUILD_ACTIVITY):
             pass
     installs = [c for c in spy.call_args_list if c.args[1] is not signal.SIG_DFL]
     restores = [c for c in spy.call_args_list if c.args[1] is signal.SIG_DFL]
@@ -246,7 +291,7 @@ def test_signal_while_installing_handlers(
 
     monkeypatch.setattr(signal, "getsignal", getsignal)
     with pytest.raises(SystemExit) as excinfo:
-        with TerminationGuard() as guard, guard.hold():
+        with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
             pass
     assert fired, "no second termination signal to look up"
     assert excinfo.value.code == 128 + signal.SIGTERM
@@ -267,7 +312,7 @@ def test_interrupt_while_installing_restores_handlers(
 
     monkeypatch.setattr(signal, "signal", interrupted_signal)
     with pytest.raises(KeyboardInterrupt):
-        with TerminationGuard() as guard, guard.hold():
+        with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
             pytest.fail("entered")
     raise_spy.assert_not_called()
     assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
@@ -276,7 +321,7 @@ def test_interrupt_while_installing_restores_handlers(
 def test_handler_after_the_block_does_not_swallow(raise_spy: mock.Mock) -> None:
     """A handler left installed after the block (its restore failed)
     behaves as SIG_DFL would."""
-    with TerminationGuard() as guard, guard.hold():
+    with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
         handler = _current_handler()
     signal.signal(signal.SIGTERM, handler)
     handler(signal.SIGTERM, None)
@@ -291,9 +336,9 @@ def test_failing_warning_does_not_stop_termination(
     signal interrupted (``RuntimeError: reentrant call``); the process
     must still end by the signal."""
     warning = mock.Mock(side_effect=RuntimeError("reentrant call"))
-    monkeypatch.setattr(build_signals.log, "warning", warning)
+    monkeypatch.setattr(build_signals.log, "log", warning)
     with TerminationGuard() as guard:
-        with guard.hold():
+        with guard.hold(BUILD_ACTIVITY):
             handler = _current_handler()
         with pytest.raises(SystemExit):
             handler(signal.SIGTERM, None)
@@ -309,7 +354,7 @@ def test_restore_keeps_a_handler_installed_meanwhile() -> None:
     def third_party(signum: int, frame: object) -> None:
         del signum, frame
 
-    with TerminationGuard() as guard, guard.hold():
+    with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
         signal.signal(signal.SIGTERM, third_party)
     assert signal.getsignal(signal.SIGTERM) is third_party
 
@@ -325,7 +370,7 @@ def test_failed_restore_never_swallows_a_later_signal(
     real_signal = signal.signal
     caplog.set_level("DEBUG", logger=build_signals.__name__)
     try:
-        with TerminationGuard() as guard, guard.hold():
+        with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
             monkeypatch.setattr(
                 signal, "signal", mock.Mock(side_effect=OSError("restore failed"))
             )
@@ -365,7 +410,7 @@ def test_guard_can_be_entered_again(raise_spy: mock.Mock) -> None:
     cleanups = [mock.Mock(), mock.Mock()]
     for cleanup in cleanups:
         with pytest.raises(SystemExit), guard as owner:
-            with owner.hold():
+            with owner.hold(BUILD_ACTIVITY):
                 handler = _current_handler()
             owner.add_cleanup(cleanup)
             handler(signal.SIGTERM, None)
@@ -380,40 +425,12 @@ def test_entering_an_entered_guard_raises() -> None:
     """A nested exit of the same guard would end the outer block's
     protection early."""
     with TerminationGuard() as guard:
-        with pytest.raises(RuntimeError, match="already entered"), guard:
+        with pytest.raises(InternalError, match="already entered"), guard:
             pytest.fail("entered twice")
     # The failed entry left the owner intact: its exit released it.
     fresh = TerminationGuard()
     with fresh as owner:
         assert owner is fresh
-
-
-@pytest.mark.usefixtures("raise_spy")
-def test_handler_keeps_host_handler() -> None:
-    def host_handler(signum: int, frame: object) -> None:
-        del signum, frame
-
-    signal.signal(signal.SIGTERM, host_handler)
-    with TerminationGuard() as guard, guard.hold():
-        assert signal.getsignal(signal.SIGTERM) is host_handler
-    assert signal.getsignal(signal.SIGTERM) is host_handler
-
-
-@pytest.mark.usefixtures("raise_spy")
-def test_other_threads_neither_install_nor_join_the_main_owner() -> None:
-    seen: list[object] = []
-
-    def worker() -> None:
-        with TerminationGuard() as guard, guard.hold():
-            seen.append(guard)
-            seen.append(signal.getsignal(signal.SIGTERM))
-
-    with TerminationGuard() as owner:
-        thread = threading.Thread(target=worker)
-        thread.start()
-        thread.join()
-    assert seen[0] is not owner
-    assert seen[1] == signal.SIG_DFL
 
 
 @pytest.mark.usefixtures("raise_spy")
@@ -427,7 +444,7 @@ def test_sigbreak_handled_when_the_platform_has_it(
         monkeypatch.setattr(signal, "SIGBREAK", sigbreak, raising=False)
     previous = signal.signal(sigbreak, signal.SIG_DFL)
     try:
-        with TerminationGuard() as guard, guard.hold():
+        with TerminationGuard() as guard, guard.hold(BUILD_ACTIVITY):
             handler = signal.getsignal(sigbreak)
             assert callable(handler)
             handler(sigbreak, None)

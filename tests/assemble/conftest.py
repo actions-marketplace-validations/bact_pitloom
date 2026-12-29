@@ -5,39 +5,42 @@
 
 """Shared test helpers for tests/assemble/.
 
-Consolidates fixtures/helpers that were duplicated (or would become
-duplicated by splitting oversized test files) across multiple modules in
-this directory:
+Fixtures and helpers shared by multiple modules in this directory:
 
-- ``_FakeMetadata`` -- from ``test_deps_enrichment.py``.
-- ``_make_dummy_wheel`` / ``_SAMPLE_SPDX3_JSON`` -- from ``test_embed.py``.
-- ``_embed_sbom_entry`` -- previously near-identical ``_embed_sbom``/
-  ``_embed_raw`` helpers in ``test_verify_wheel_cli.py`` and
-  ``test_validate_wheel_cli.py``.
-- ``_DOC_NAME`` / ``_DOC_UUID`` / ``_make_ci`` -- previously byte-for-byte
-  duplicated (bar one comment) between ``test_annotation_provenance.py``
-  and ``test_spdx3_dataset.py``.
-- ``_make_subject`` -- from ``test_annotation_provenance.py``.
-- ``_make_meta`` -- from ``test_spdx3_dataset.py``.
+- ``_FakeMetadata`` -- installed-distribution stand-in for the
+  ``test_deps_enrichment_*`` modules.
+- ``_make_dummy_wheel`` / ``_SAMPLE_SPDX3_JSON`` -- minimal wheel and SBOM
+  for the ``test_embed_*`` modules.
+- ``_embed_sbom_entry`` -- embeds a raw SBOM entry into a wheel for the
+  verify/validate-wheel CLI tests.
+- ``_DOC_NAME`` / ``_DOC_UUID`` / ``_make_ci`` -- document identity and
+  CreationInfo for the ``test_annotation_provenance_*`` and
+  ``test_spdx3_dataset_*`` modules.
+- ``_make_subject`` -- annotation subject for the
+  ``test_annotation_provenance_*`` modules.
+- ``_make_meta`` -- model metadata for the ``test_spdx3_dataset_*`` modules.
 """
 
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import io
 import json
 import os
 import tarfile
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+from licenseid import get_default_db_path
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom._wheel_sbom_location import _find_dist_info_prefix
+from pitloom._wheel_sbom_location import find_dist_info_prefix
 from pitloom.core.dataset_metadata import DatasetMetadata
 from pitloom.core.models import compute_doc_uuid, generate_spdx_id
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
@@ -78,8 +81,9 @@ def _make_meta(**kwargs) -> DatasetMetadata:  # type: ignore[no-untyped-def]
 
 
 class _FakeMetadata:
-    """Minimal stand-in for the ``importlib.metadata.PackageMetadata``
-    protocol. ``__contains__`` is real, so production code's
+    """Minimal stand-in for the :class:`email.message.Message` that
+    ``deps_installed.get_pkg_metadata`` parses from raw ``METADATA``: give
+    multi-line values folded as written. ``__contains__`` is real, so production code's
     ``pkg_meta_get()`` (see ``pitloom.extract._extract_utils``) works
     against it without hitting ``__getitem__``'s missing-key path."""
 
@@ -88,10 +92,12 @@ class _FakeMetadata:
         fields: dict[str, str],
         project_urls: list[str] | None = None,
         license_files: list[str] | None = None,
+        classifiers: list[str] | None = None,
     ):
         self._fields = fields
         self._project_urls = project_urls or []
         self._license_files = license_files or []
+        self._classifiers = classifiers or []
 
     def __len__(self) -> int:
         return len(self._fields)
@@ -110,7 +116,9 @@ class _FakeMetadata:
             return self._project_urls
         if name == "License-File":
             return self._license_files
-        return failobj
+        if name == "Classifier":
+            return self._classifiers or failobj
+        return [self._fields[name]] if name in self._fields else failobj
 
     @property
     def json(self) -> dict[str, Any]:
@@ -154,8 +162,51 @@ _SAMPLE_SPDX3_JSON = json.dumps(
 )
 
 
+class _FakePackagePath:
+    """Minimal stand-in for ``importlib.metadata.PackagePath``: *path* in
+    the installed tree, its content written under *root*."""
+
+    def __init__(self, root: Path, path: str, content: str | None):
+        self._path = path
+        self._file = root / path
+        self._file.parent.mkdir(parents=True, exist_ok=True)
+        if content is None:  # a directory: present, but no file to read
+            self._file.mkdir()
+        else:
+            self._file.write_bytes(content.encode("utf-8"))
+
+    @property
+    def name(self) -> str:
+        return self._path.rsplit("/", maxsplit=1)[-1]
+
+    def __str__(self) -> str:
+        return self._path
+
+    def locate(self) -> Path:
+        return self._file
+
+
+# pylint: disable-next=too-few-public-methods
+class _FakeDistribution:
+    def __init__(self, root: Path, files: list[_FakePackagePath] | None):
+        self._root = root
+        self.files = files
+
+    def locate_file(self, path: str) -> Path:
+        return self._root / path
+
+    def read_text(self, filename: str) -> str | None:
+        if filename != "RECORD" or self.files is None:
+            return None
+        return "".join(f"{path},,\n" for path in self.files)
+
+
 def _spdx3_json_with_subject(
-    name: str | None, version: str | None, *, subject_type: str = "software_Package"
+    name: str | None,
+    version: str | None,
+    *,
+    subject_type: str = "software_Package",
+    pitloom_sbom_types: list[str] | None = None,
 ) -> str:
     """Render a minimal valid SPDX3 JSON-LD ``SpdxDocument`` ->
     ``software_Sbom`` -> subject-package id-chain, with a controllable
@@ -165,7 +216,9 @@ def _spdx3_json_with_subject(
 
     *name*/*version* of ``None`` omit that field from the subject node
     entirely (e.g. to model an `ai_AIPackage`-shaped subject with no
-    `software_packageVersion`).
+    `software_packageVersion`). *pitloom_sbom_types* makes it a Pitloom SBOM
+    of those ``software_sbomType`` values (a Pitloom ``SoftwareAgent`` and
+    the types on the ``software_Sbom``).
     """
     subject: dict[str, Any] = {
         "type": subject_type,
@@ -175,23 +228,25 @@ def _spdx3_json_with_subject(
         subject["name"] = name
     if version is not None:
         subject["software_packageVersion"] = version
-    return json.dumps(
+    sbom: dict[str, Any] = {
+        "type": "software_Sbom",
+        "spdxId": "https://spdx.org/spdxdocs/sample-doc-123/sbom",
+        "rootElement": [subject["spdxId"]],
+    }
+    graph: list[dict[str, Any]] = [
         {
-            "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
-            "@graph": [
-                {
-                    "type": "SpdxDocument",
-                    "spdxId": "https://spdx.org/spdxdocs/sample-doc-123",
-                    "rootElement": ["https://spdx.org/spdxdocs/sample-doc-123/sbom"],
-                },
-                {
-                    "type": "software_Sbom",
-                    "spdxId": "https://spdx.org/spdxdocs/sample-doc-123/sbom",
-                    "rootElement": [subject["spdxId"]],
-                },
-                subject,
-            ],
-        }
+            "type": "SpdxDocument",
+            "spdxId": "https://spdx.org/spdxdocs/sample-doc-123",
+            "rootElement": ["https://spdx.org/spdxdocs/sample-doc-123/sbom"],
+        },
+        sbom,
+        subject,
+    ]
+    if pitloom_sbom_types is not None:
+        sbom["software_sbomType"] = pitloom_sbom_types
+        graph.append({"type": "SoftwareAgent", "spdxId": "urn:a", "name": "Pitloom"})
+    return json.dumps(
+        {"@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": graph}
     )
 
 
@@ -226,14 +281,14 @@ def _embed_sbom_entry(
     deliberately non-conventional-extension or invalid-content fixtures
     that `embed-wheel`'s own self-correction makes otherwise unreachable.
 
-    Reuses production's own `_find_dist_info_prefix` (rather than a
+    Reuses production's own `find_dist_info_prefix` (rather than a
     second, test-only dist-info-detection algorithm) so this fixture
     can't silently diverge from what `find_embedded_sbom` actually looks
     for -- a single append-mode ZipFile handle can both read the
     existing namelist and write the new entry.
     """
     with zipfile.ZipFile(wheel_path, "a") as zf:
-        dist_info = _find_dist_info_prefix(zf, wheel_path)
+        dist_info = find_dist_info_prefix(zf, wheel_path)
         zinfo = zipfile.ZipInfo(
             f"{dist_info}sboms/{sbom_basename}", date_time=_resolve_zip_time()
         )
@@ -248,9 +303,13 @@ def _make_dummy_wheel(
     name: str = "demo_pkg",
     version: str = "1.0.0",
     requires_dist: tuple[str, ...] = (),
+    license_expression: str | None = None,
+    extra_members: Mapping[str, bytes] | None = None,
 ) -> Path:
     """Create a minimal valid wheel with a valid RECORD file, declaring
-    each *requires_dist* entry as a ``Requires-Dist`` header."""
+    each *requires_dist* entry as a ``Requires-Dist`` header and any
+    *license_expression* as a ``License-Expression`` header; *extra_members*
+    adds files (arcname -> bytes), each listed in RECORD."""
     directory.mkdir(parents=True, exist_ok=True)
     wheel_filename = f"{name}-{version}-py3-none-any.whl"
     wheel_path = directory / wheel_filename
@@ -259,6 +318,7 @@ def _make_dummy_wheel(
     init_code = b"__version__ = '1.0.0'\n"
     metadata_content = (
         f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+        + (f"License-Expression: {license_expression}\n" if license_expression else "")
         + "".join(f"Requires-Dist: {req}\n" for req in requires_dist)
     ).encode()
     wheel_content = (
@@ -273,7 +333,9 @@ def _make_dummy_wheel(
         h = base64.urlsafe_b64encode(d).decode("ascii").rstrip("=")
         return f"{arcname},sha256={h},{len(payload)}"
 
+    extras = dict(extra_members or {})
     records = [
+        *(_rec_entry(arc, payload) for arc, payload in extras.items()),
         _rec_entry(f"{name}/__init__.py", init_code),
         _rec_entry(f"{dist_info}/METADATA", metadata_content),
         _rec_entry(f"{dist_info}/WHEEL", wheel_content),
@@ -284,6 +346,7 @@ def _make_dummy_wheel(
 
     with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arcname, payload in (
+            *extras.items(),
             (f"{name}/__init__.py", init_code),
             (f"{dist_info}/METADATA", metadata_content),
             (f"{dist_info}/WHEEL", wheel_content),
@@ -309,8 +372,9 @@ def _make_sdist(
     *pyproject_tail* is appended to its ``pyproject.toml`` (e.g. a
     ``[tool.pitloom]`` table); *members* adds or replaces members by path
     under ``demo-1.0.0/`` (a name with ``/`` nests; a leading ``/`` puts it
-    at the archive root instead; ``None`` drops it). *fmt* is ``"tar"`` (``.tar.gz``) or
-    ``"zip"``.
+    at the archive root instead; ``None`` drops it). *fmt* is ``"tar"``
+    (``.tar.gz``) or ``"zip"``. The same arguments give the same bytes: the
+    SBOM states the file's hash.
     """
     entries = {
         "PKG-INFO": b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n",
@@ -328,12 +392,28 @@ def _make_sdist(
         sdist_path = tmp_path / "demo-1.0.0.zip"
         with zipfile.ZipFile(sdist_path, "w") as zf:
             for name, data in names.items():
-                zf.writestr(name, data)
+                zf.writestr(zipfile.ZipInfo(name), data)
         return sdist_path
     sdist_path = tmp_path / "demo-1.0.0.tar.gz"
-    with tarfile.open(sdist_path, "w:gz") as tf:
+    with (
+        gzip.GzipFile(sdist_path, "wb", mtime=0) as packed,
+        tarfile.open(fileobj=packed, mode="w") as tf,
+    ):
         for name, data in names.items():
             info = tarfile.TarInfo(name=name)
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
     return sdist_path
+
+
+@pytest.fixture(name="licenseid_db_path")
+def licenseid_db_path_fixture() -> Path:
+    """Skip if the LicenseID database has not been built yet.
+
+    Build with: ``licenseid update``. Only a missing file skips: a database
+    that exists but cannot be opened must fail the tests, not hide.
+    """
+    db = Path(get_default_db_path())
+    if not db.exists():
+        pytest.skip("licenseid database not built -- run 'licenseid update'")
+    return db

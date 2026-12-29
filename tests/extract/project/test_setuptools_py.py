@@ -6,19 +6,27 @@
 """Tests for metadata extraction from setup.py.
 
 See also:
-- :mod:`tests.extract.test_setuptools_cfg` for setup.cfg field-level tests.
-- :mod:`tests.extract.test_setuptools_integration` for merge, license, and
+- :mod:`tests.extract.project.test_setuptools_cfg` for setup.cfg field-level tests.
+- :mod:`tests.extract.project.test_setuptools_integration` for merge, license, and
   fixture tests.
 """
 
 from __future__ import annotations
 
+import ast
 import tempfile
 from pathlib import Path
 
 import pytest
 
+from pitloom.extract.project import setuptools_py
 from pitloom.extract.project.setuptools import read_setup_py
+from pitloom.extract.project.setuptools_py import (
+    _UNRESOLVABLE,
+    _ast_literal,
+    _extract_setup_kwargs,
+    read_setup_py_options,
+)
 
 from ..conftest import assert_declared_empty_authors_no_copyright_text
 
@@ -237,7 +245,7 @@ def test_read_setup_py_syntax_error() -> None:
     """read_setup_py raises ValueError on invalid Python syntax."""
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "setup.py").write_text("def unclosed_syntax(")
-        with pytest.raises(ValueError, match="Could not parse setup.py"):
+        with pytest.raises(ValueError, match="not valid Python"):
             read_setup_py(Path(d))
 
 
@@ -262,14 +270,9 @@ def test_read_setup_py_long_description_and_tuples() -> None:
 
 
 def test_ast_literal_distinguishes_none_element_from_unresolvable() -> None:
-    """A literal `None` list element must resolve to the list `[None]`,
-    not be treated the same as an unresolvable element (a Name/Call node)
-    -- both used to collapse to the same `None` return, silently
-    invalidating a list that happens to contain a real `None`."""
-    import ast  # pylint: disable=import-outside-toplevel
-
-    from pitloom.extract.project.setuptools_py import _UNRESOLVABLE, _ast_literal
-
+    """A literal `None` list element resolves to the list `[None]`, not treated
+    like an unresolvable element (a Name/Call node), so a list containing a
+    real `None` stays valid."""
     literal_none_list = ast.parse("[None]", mode="eval").body
     assert _ast_literal(literal_none_list) == [None]
 
@@ -279,14 +282,6 @@ def test_ast_literal_distinguishes_none_element_from_unresolvable() -> None:
 
 def test_ast_literal_dict_unpacking_and_calls() -> None:
     """_extract_setup_kwargs handles dict unpacking and non-setup calls."""
-    import ast  # pylint: disable=import-outside-toplevel
-
-    from pitloom.extract.project.setuptools_py import (
-        _ast_literal,
-        _extract_setup_kwargs,
-        _parse_setup_urls,
-    )
-
     code = (
         "print('hello')\n"
         "extra = {'a': 1}\n"
@@ -295,20 +290,86 @@ def test_ast_literal_dict_unpacking_and_calls() -> None:
         "**extra)\n"
     )
     tree = ast.parse(code)
-    kwargs = _extract_setup_kwargs(tree)
+    kwargs = _extract_setup_kwargs(tree, file=Path("setup.py"))
     assert kwargs.get("name") == "pkg"
-    assert kwargs.get("project_urls") == {"Docs": "https://doc"}
+    # a dict is a literal only whole: setup.cfg's is used instead
+    assert "project_urls" not in kwargs
+    for urls in ("{'Docs': U, 'H': 'h'}", "{U: 'x'}", "{1: 'x', 'D': 'd'}", "{**E}"):
+        tree = ast.parse(f"setup(project_urls={urls})")
+        assert "project_urls" not in _extract_setup_kwargs(tree, file=Path("setup.py"))
 
     # No setup call in AST returns empty dict
     no_setup_tree = ast.parse("x = 1\ny = 2\n")
-    assert _extract_setup_kwargs(no_setup_tree) == {}
+    # pylint: disable-next=use-implicit-booleaness-not-comparison
+    assert _extract_setup_kwargs(no_setup_tree, file=Path("setup.py")) == {}
 
-    # Non-string dict key ignored by _ast_literal
+    # a non-string key: not a dict setuptools reads as Pitloom does
     expr_stmt = ast.parse("{1: 'val', 'k': 'v'}").body[0]
     dict_node = expr_stmt.value  # type: ignore[attr-defined]
-    assert _ast_literal(dict_node) == {"k": "v"}
+    assert _ast_literal(dict_node) is _UNRESOLVABLE
 
-    # Non-dict project_urls and non-string values
-    assert _parse_setup_urls({"project_urls": "https://invalid"}) == {}
-    urls_dict = {"Docs": 123, "Home": "https://h"}
-    assert _parse_setup_urls({"project_urls": urls_dict}) == {"Home": "https://h"}
+
+def test_read_setup_py_options_values_and_sources(tmp_path: Path) -> None:
+    """Strings stripped (a licence as written), blanks left out, and the
+    provenance each option shares with its pair."""
+    (tmp_path / "setup.py").write_text(
+        "setup(name=' p ', license=' MIT ', classifiers=['a', ' '],"
+        " author_email='e@x', project_urls={'A': 'u'}, install_requires=None)\n",
+        encoding="utf-8",
+    )
+    options = read_setup_py_options(tmp_path)
+    assert {k: o.value for k, o in options.items()} == {
+        "name": "p",
+        "license": " MIT ",
+        "classifiers": ["a"],
+        "author_email": "e@x",
+        "project_urls": {"A": "u"},
+    }
+    assert options["author_email"].source.endswith("setup(author=...)")
+    assert options["project_urls"].source.endswith("setup(url=...)")
+    # None is setuptools' "not set": not a declared empty list
+    assert "install_requires" not in options
+    metadata = read_setup_py(tmp_path)[0]
+    assert "dependencies" not in metadata.provenance
+
+
+def test_read_setup_py_options_directory_is_no_setup_py(tmp_path: Path) -> None:
+    (tmp_path / "setup.py").mkdir()  # as a FIFO: none, never opened
+    with pytest.raises(FileNotFoundError):
+        read_setup_py_options(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    # a too deeply nested expression (a crash on Python 3.10)
+    [
+        (PermissionError("denied"), "could not read for the project metadata"),
+        (FileNotFoundError(), "setup.py"),  # gone since the check
+        (RecursionError(), "Python not parsed; nested"),
+        (MemoryError(), "Python not parsed; too long or nested"),
+    ],
+    ids=["unreadable", "vanished", "recursion", "memory"],
+)
+def test_read_setup_py_options_unreadable_file(
+    error: BaseException,
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "setup.py").write_bytes(b"setup()\n")
+
+    def fail(*_args: object, **_kwargs: object) -> bytes:
+        raise error
+
+    # Patched on this module's own names, not for every thread.
+    # pylint: disable-next=too-few-public-methods
+    class _Path(type(tmp_path)):  # type: ignore[misc]
+        read_bytes = fail
+
+    if isinstance(error, OSError):
+        project_dir: Path = _Path(tmp_path)
+    else:
+        project_dir = tmp_path
+        monkeypatch.setattr(setuptools_py, "parse_source", fail)
+    with pytest.raises((ValueError, FileNotFoundError), match=message):
+        read_setup_py_options(project_dir)

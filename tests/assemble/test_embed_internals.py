@@ -7,42 +7,43 @@
 prefix discovery, zip timestamp resolution, RECORD line updates, filename
 derivation, and archive-rewriting error paths.
 
-See also: test_embed_core.py, test_embed_cli.py -- this module's siblings,
-split from the original test_embed.py.
+See also: test_embed_core.py, test_embed_cli.py -- the siblings
+covering the core API and the CLI surface.
 """
 
 from __future__ import annotations
 
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from installer.sources import WheelFile
 
-from pitloom.embed import (
-    _derive_wheel_sbom_filename,
-    _find_dist_info_prefix,
-    _looks_like_pitloom_sbom,
-    _resolve_zip_timestamp,
-    _rewrite_wheel_archive,
-    _update_record_lines,
-    embed_sbom_in_wheel,
-    embed_wheel_sbom,
-)
+from pitloom._embed_stale import looks_like_pitloom_sbom
+from pitloom._embed_wheel import _derive_wheel_sbom_filename, _rewrite_wheel_archive
+from pitloom._embed_wheel_record import resolve_zip_timestamp, update_record_lines
+from pitloom._wheel_sbom_location import find_dist_info_prefix
+from pitloom.cli.options_resolve import _resolve_output_path
+from pitloom.core.config import PitloomConfig
+from pitloom.core.project import ProjectMetadata
+from pitloom.embed import embed_sbom_in_wheel, embed_wheel_sbom
+from pitloom.plugins._hatch_document import default_hook_sbom_basename
 
-from .conftest import _SAMPLE_SPDX3_JSON, _make_dummy_wheel
+from .conftest import _SAMPLE_SPDX3_JSON, _make_dummy_wheel, _spdx3_json_with_subject
 
 
 def test_find_dist_info_prefix_edge_cases(tmp_path: Path) -> None:
-    """Test _find_dist_info_prefix with single, matching, and ambiguous dist-infos."""
+    """Test find_dist_info_prefix with single, matching, and ambiguous dist-infos."""
     # 1. No dist-info
     p1 = tmp_path / "nodist-1.0.0-py3-none-any.whl"
     with zipfile.ZipFile(p1, "w") as zf:
         zf.writestr("nodist/module.py", "# code")
     with zipfile.ZipFile(p1, "r") as zf:
-        with pytest.raises(ValueError, match="no .dist-info directory found"):
-            _find_dist_info_prefix(zf, p1)
+        with pytest.raises(ValueError, match="no top-level .dist-info"):
+            find_dist_info_prefix(zf, p1)
 
     # 2. Multiple dist-info where one matches stem prefix
     p2 = tmp_path / "mypkg-1.0.0-py3-none-any.whl"
@@ -50,7 +51,7 @@ def test_find_dist_info_prefix_edge_cases(tmp_path: Path) -> None:
         zf.writestr("mypkg-1.0.0.dist-info/METADATA", "Name: mypkg\nVersion: 1.0.0\n")
         zf.writestr("other-1.0.0.dist-info/METADATA", "Name: other\nVersion: 1.0.0\n")
     with zipfile.ZipFile(p2, "r") as zf:
-        assert _find_dist_info_prefix(zf, p2) == "mypkg-1.0.0.dist-info/"
+        assert find_dist_info_prefix(zf, p2) == "mypkg-1.0.0.dist-info/"
 
     # 3. Multiple dist-info where none or multiple match stem prefix
     p3 = tmp_path / "unmatched-1.0.0-py3-none-any.whl"
@@ -58,48 +59,59 @@ def test_find_dist_info_prefix_edge_cases(tmp_path: Path) -> None:
         zf.writestr("pkg1-1.0.0.dist-info/METADATA", "Name: pkg1\n")
         zf.writestr("pkg2-1.0.0.dist-info/METADATA", "Name: pkg2\n")
     with zipfile.ZipFile(p3, "r") as zf:
-        with pytest.raises(ValueError, match="multiple .dist-info directories found"):
-            _find_dist_info_prefix(zf, p3)
+        with pytest.raises(ValueError, match="none the one the file name names"):
+            find_dist_info_prefix(zf, p3)
 
 
-def test_resolve_zip_timestamp_branches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test _resolve_zip_timestamp under various invalid/fallback conditions."""
-    # Invalid string in SOURCE_DATE_EPOCH
-    monkeypatch.setenv("SOURCE_DATE_EPOCH", "not-a-number")
-    ts, floored = _resolve_zip_timestamp(fallback=(1990, 5, 1, 12, 0, 0))
-    assert ts == (1990, 5, 1, 12, 0, 0)
-    assert floored is False
+_RECORDED = (1990, 5, 1, 12, 0, 0)
+_BEFORE = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_NOON = datetime(2020, 1, 2, 12, 0, 0, tzinfo=timezone(timedelta(hours=7)))
 
-    # Overflow in SOURCE_DATE_EPOCH
-    monkeypatch.setenv("SOURCE_DATE_EPOCH", "99999999999999999999999999999999999")
-    ts_overflow, floored_overflow = _resolve_zip_timestamp(
-        fallback=(1995, 1, 1, 0, 0, 0)
-    )
-    assert ts_overflow == (1995, 1, 1, 0, 0, 0)
-    assert floored_overflow is False
 
-    # Fallback with year < 1980 clamped to 1980
-    monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
-    ts_clamped, floored_clamped = _resolve_zip_timestamp(fallback=(1970, 1, 1, 0, 0, 0))
-    assert ts_clamped == (1980, 1, 1, 0, 0, 0)
-    assert floored_clamped is True
+@pytest.mark.parametrize(
+    ("epoch", "created", "expected"),
+    [
+        (None, None, (_RECORDED, False)),
+        ("0", None, ((1980, 1, 1, 0, 0, 0), True)),
+        # After 2107 a ZIP date cannot be stored: clamped to the ceiling.
+        # 32503679999 is 2999-12-31: Windows' date functions stop at 3000.
+        ("4607000000", None, ((2107, 12, 31, 23, 59, 58), True)),
+        ("32503679999", None, ((2107, 12, 31, 23, 59, 58), True)),
+        ("4354819198", None, ((2107, 12, 31, 23, 59, 58), False)),
+        # The date the run pins comes first, and is written in UTC.
+        ("0", _NOON, ((2020, 1, 2, 5, 0, 0), False)),
+        (None, _NOON, ((2020, 1, 2, 5, 0, 0), False)),
+        ("1700000000", _BEFORE, ((1980, 1, 1, 0, 0, 0), True)),
+    ],
+    ids=["record", "floor", "2115", "2999", "last", "both", "pinned", "early"],
+)
+def test_resolve_zip_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+    epoch: str | None,
+    created: datetime | None,
+    expected: tuple[tuple[int, ...], bool],
+) -> None:
+    if epoch is None:
+        monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
+    else:
+        monkeypatch.setenv("SOURCE_DATE_EPOCH", epoch)
+    assert resolve_zip_timestamp(_RECORDED, created) == expected
 
-    # Fallback None uses current time
-    ts_now, floored_now = _resolve_zip_timestamp(fallback=None)
-    assert ts_now[0] >= 2026
-    assert floored_now is False
 
-    # SOURCE_DATE_EPOCH itself before 1980 (e.g. SOURCE_DATE_EPOCH=0) is floored
-    monkeypatch.setenv("SOURCE_DATE_EPOCH", "0")
-    ts_epoch_floored, floored_epoch = _resolve_zip_timestamp()
-    assert ts_epoch_floored == (1980, 1, 1, 0, 0, 0)
-    assert floored_epoch is True
+@pytest.mark.parametrize("created", [None, _NOON], ids=["none", "pinned"])
+@pytest.mark.parametrize("invalid", ["not-a-number", "9" * 35], ids=["text", "huge"])
+def test_a_bad_source_date_epoch_fails_whatever_else_dates_the_entry(
+    monkeypatch: pytest.MonkeyPatch, invalid: str, created: datetime | None
+) -> None:
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", invalid)
+    with pytest.raises(ValueError, match="SOURCE_DATE_EPOCH"):
+        resolve_zip_timestamp(_RECORDED, created)
 
 
 def test_update_record_lines_empty_rows() -> None:
-    """Test _update_record_lines skips empty rows in RECORD string."""
+    """Test update_record_lines skips empty rows in RECORD string."""
     raw_record = "pkg/__init__.py,sha256=abc,10\n\n\npkg-1.0.dist-info/RECORD,,\n"
-    updated = _update_record_lines(
+    updated = update_record_lines(
         raw_record,
         "pkg-1.0.dist-info/sboms/pkg.spdx3.json",
         "hash123",
@@ -113,40 +125,27 @@ def test_update_record_lines_empty_rows() -> None:
 def test_embed_sbom_file_not_found(tmp_path: Path) -> None:
     """Test embed_sbom_in_wheel raises FileNotFoundError for missing wheel."""
     missing_wheel = tmp_path / "does_not_exist.whl"
-    with pytest.raises(FileNotFoundError, match="Wheel file not found"):
+    with pytest.raises(FileNotFoundError, match="wheel file not found"):
         embed_sbom_in_wheel(missing_wheel, "{}")
+
+
+def test_embed_wheel_sbom_not_found(tmp_path: Path) -> None:
+    """Test that embedding into a non-existent wheel
+    raises FileNotFoundError."""
+    with pytest.raises(FileNotFoundError):
+        embed_wheel_sbom(tmp_path / "does_not_exist.whl")
 
 
 def test_embed_sbom_in_wheel_corrupt_zip_raises_value_error(tmp_path: Path) -> None:
     """A wheel that isn't a valid ZIP -> ValueError, not zipfile.BadZipFile.
 
-    embed_sbom_in_wheel shares _open_wheel_zip with find_embedded_sbom
+    embed_sbom_in_wheel shares open_wheel_zip with find_embedded_sbom
     (see test_validate_wheel_corrupt_zip_errors), so it inherits the same
-    BadZipFile -> ValueError normalization."""
+    BadZipFile -> refusal normalisation."""
     corrupt_wheel = tmp_path / "notazip-1.0.0-py3-none-any.whl"
     corrupt_wheel.write_bytes(b"not a zip file at all")
-    with pytest.raises(ValueError, match="Invalid wheel archive"):
+    with pytest.raises(ValueError, match="wheel refused"):
         embed_sbom_in_wheel(corrupt_wheel, "{}")
-
-
-def test_embed_sbom_without_existing_record(tmp_path: Path) -> None:
-    """Test embed_sbom_in_wheel handles a wheel archive with no RECORD entry."""
-    wheel_path = tmp_path / "norec-1.0.0-py3-none-any.whl"
-    with zipfile.ZipFile(wheel_path, "w") as zf:
-        zf.writestr(
-            "norec-1.0.0.dist-info/METADATA",
-            "Name: norec\nVersion: 1.0.0\n",
-        )
-        zf.writestr("norec/__init__.py", "# empty\n")
-
-    embed_sbom_in_wheel(wheel_path, _SAMPLE_SPDX3_JSON)
-
-    with zipfile.ZipFile(wheel_path, "r") as zf:
-        assert "norec-1.0.0.dist-info/sboms/norec-1.0.0.spdx3.json" in zf.namelist()
-        assert "norec-1.0.0.dist-info/RECORD" in zf.namelist()
-        rec_text = zf.read("norec-1.0.0.dist-info/RECORD").decode("utf-8")
-        assert "norec-1.0.0.dist-info/sboms/norec-1.0.0.spdx3.json" in rec_text
-        assert "norec-1.0.0.dist-info/RECORD,," in rec_text
 
 
 def test_derive_wheel_sbom_filename_fallbacks(tmp_path: Path) -> None:
@@ -186,39 +185,158 @@ def test_derive_wheel_sbom_filename_fallbacks(tmp_path: Path) -> None:
         fn4 = _derive_wheel_sbom_filename(zf, ".dist-info/")
         assert fn4 == "sbom.spdx3.json"
 
+    # 5. A directory's name that holds a password
+    with zipfile.ZipFile(p1, "r") as zf:
+        fn5 = _derive_wheel_sbom_filename(zf, "https:u:S3CRET@h-1.0.dist-info/")
+        assert fn5 == "sbom.spdx3.json"
 
-def test_rewrite_wheel_archive_chmod_error(
-    monkeypatch: pytest.MonkeyPatch,
+
+@pytest.mark.parametrize(
+    ("name", "version", "expected"),
+    [
+        ("x\n", "1", "x_-1.spdx3.json"),
+        ("ev\x1b[31mil\n x", "1.0", "ev_[31mil__x-1.0.spdx3.json"),
+        ("my pkg", "1.0\x7f\u0085", "my_pkg-1.0__.spdx3.json"),
+        ("a/b\\c:d", "1", "a_b_c_d-1.spdx3.json"),
+        # Format characters (category Cf: bidi override, zero-width space).
+        ("a\u202eb\u200bc", "1", "a_b_c-1.spdx3.json"),
+        # Already safe: unchanged, as before escaping existed.
+        ("my-pkg", "1.0+local", "my-pkg-1.0+local.spdx3.json"),
+        # The longest name an installer accepts (255), and one more: the
+        # directory's own name instead.
+        ("a" * 242, "1", "a" * 242 + "-1.spdx3.json"),
+        ("a" * 243, "1", "pkg-1.0.spdx3.json"),
+        ("my-pkg", "1" * 5000, "pkg-1.0.spdx3.json"),
+        # A credential in either: the directory's own name too.
+        ("https://u:S3CRET@h/x", "1", "pkg-1.0.spdx3.json"),
+        ("https:u:S3CRET@h", "1", "pkg-1.0.spdx3.json"),
+        ("u:S3CRET@h:o/r", "1", "pkg-1.0.spdx3.json"),
+        ("my-pkg", "https://u:S3CRET@h/x", "pkg-1.0.spdx3.json"),
+    ],
+    ids=[
+        "newline",
+        "escape-and-folded",
+        "space-del-c1",
+        "separators",
+        "format-characters",
+        "safe",
+        "name-255-chars",
+        "name-256-chars",
+        "version-5000-digits",
+        "name-url",
+        "name-no-slash",
+        "name-scp",
+        "version-url",
+    ],
+)
+def test_the_default_sbom_name_replaces_only_what_is_unsafe_in_a_file_name(
+    tmp_path: Path, name: str, version: str, expected: str
+) -> None:
+    wheel = _make_dummy_wheel(tmp_path, "pkg", "1.0")
+
+    _, arcname, _, _ = embed_sbom_in_wheel(wheel, b"{}", identity=(name, version))
+
+    assert arcname == f"pkg-1.0.dist-info/sboms/{expected}"
+
+
+def test_the_default_sbom_name_of_a_safe_name_is_the_hatchling_hooks(
     tmp_path: Path,
 ) -> None:
-    """Test _rewrite_wheel_archive gracefully ignores OSError on os.chmod."""
-    wheel_path = _make_dummy_wheel(tmp_path, "chmodpkg", "1.0.0")
+    hatch = SimpleNamespace(
+        core=SimpleNamespace(raw_name="my-pkg"), version="1.0+local"
+    )
+    wheel = _make_dummy_wheel(tmp_path, "pkg", "1.0")
 
-    def _failing_chmod(path: Any, mode: int) -> None:
-        raise OSError("Permission denied simulation")
+    arcname = embed_sbom_in_wheel(wheel, b"{}", identity=("my-pkg", "1.0+local"))[1]
 
-    monkeypatch.setattr("pitloom._embed_wheel.os.chmod", _failing_chmod)
-    # Should complete without error
-    embed_sbom_in_wheel(wheel_path, _SAMPLE_SPDX3_JSON)
+    assert (
+        arcname.rsplit("/", 1)[1] == f"{default_hook_sbom_basename(hatch)}.spdx3.json"
+    )
 
 
-def test_rewrite_wheel_archive_temp_file_cleanup_on_error(
+@pytest.mark.parametrize(
+    ("dist_info", "metadata", "expected"),
+    [
+        # A folded header value, and the fallback to the directory's own name
+        # where METADATA names nothing: both escaped.
+        ("pkg-1.0", "Name: ev\x1b[31mil\n x\nVersion: 1.0\n", "ev_[31mil__x-1.0"),
+        ("ev\x1b[31mil one", "Summary: no name\n", "ev_[31mil_one"),
+    ],
+    ids=["folded-name", "fallback-prefix"],
+)
+def test_the_default_sbom_name_from_a_wheels_own_metadata_is_escaped(
+    tmp_path: Path, dist_info: str, metadata: str, expected: str
+) -> None:
+    wheel = tmp_path / "pkg-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as zf:
+        zf.writestr(f"{dist_info}.dist-info/METADATA", metadata)
+        zf.writestr(f"{dist_info}.dist-info/RECORD", "")
+
+    arcname = embed_sbom_in_wheel(wheel, b"{}")[1]
+
+    assert arcname == f"{dist_info}.dist-info/sboms/{expected}.spdx3.json"
+
+
+@pytest.mark.parametrize("unlink_fails", [False, True])
+def test_an_interrupted_rewrite_leaves_no_temporary_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unlink_fails: bool
+) -> None:
+    """The interrupt itself propagates, even where the cleanup fails."""
+    wheel = _make_dummy_wheel(tmp_path, "intpkg", "1.0.0")
+    before = wheel.read_bytes()
+
+    def interrupted(*_args: Any) -> None:
+        raise KeyboardInterrupt
+
+    def unlink_refused(*_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("busy")
+
+    monkeypatch.setattr("pitloom._embed_wheel.RefusingReader", interrupted)
+    if unlink_fails:
+        monkeypatch.setattr(Path, "unlink", unlink_refused)
+
+    with pytest.raises(KeyboardInterrupt):
+        embed_sbom_in_wheel(wheel, b"{}")
+
+    assert wheel.read_bytes() == before
+    assert unlink_fails or not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize(
+    ("target", "error", "expected"),
+    [
+        (
+            "zipfile.ZipFile.writestr",
+            RuntimeError("archive write failed"),
+            (RuntimeError, "archive write failed"),
+        ),
+        # e.g. Windows: the wheel is in use. A refused write is coded
+        # (file-unwritable), the system's text never quoted.
+        (
+            "os.replace",
+            PermissionError("file in use"),
+            (OSError, "could not write for the SBOM; PermissionError$"),
+        ),
+    ],
+    ids=["writestr", "replace"],
+)
+def test_a_failed_rewrite_leaves_no_temporary_file(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    target: str,
+    error: Exception,
+    expected: tuple[type[Exception], str],
 ) -> None:
-    """Test temporary file is cleaned up if archive write fails midway."""
     wheel_path = _make_dummy_wheel(tmp_path, "cleanuppkg", "1.0.0")
 
-    def _failing_writestr(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("Disk write simulation failed")
+    def _fail(*_args: Any, **_kwargs: Any) -> None:
+        raise error
 
-    monkeypatch.setattr("zipfile.ZipFile.writestr", _failing_writestr)
-    with pytest.raises(RuntimeError, match="Disk write simulation failed"):
+    monkeypatch.setattr(target, _fail)
+    with pytest.raises(expected[0], match=expected[1]):
         embed_sbom_in_wheel(wheel_path, _SAMPLE_SPDX3_JSON)
 
-    # Verify no .tmp files remain in parent dir
-    tmp_files = list(tmp_path.glob("*.tmp"))
-    assert not tmp_files
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_embed_sbom_in_wheel_chmod_oserror(
@@ -238,53 +356,18 @@ def test_embed_sbom_in_wheel_chmod_oserror(
     assert wheel_path.exists()
 
 
-def test_embed_wheel_sbom_not_found(tmp_path: Path) -> None:
-    """Test that embedding into a non-existent wheel
-    raises FileNotFoundError."""
-    with pytest.raises(FileNotFoundError):
-        embed_wheel_sbom(tmp_path / "does_not_exist.whl")
-
-
-def test_embed_sbom_in_wheel_replace_error_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Test that temp_path is cleaned up if os.replace fails
-    (e.g., Windows PermissionError)."""
-    wheel_path = _make_dummy_wheel(tmp_path, "replacepkg", "1.0.0")
-
-    def _failing_replace(src: str | Path, dst: str | Path) -> None:
-        raise PermissionError("Simulated file in use error")
-
-    monkeypatch.setattr("os.replace", _failing_replace)
-
-    with pytest.raises(PermissionError, match="Simulated file in use error"):
-        embed_sbom_in_wheel(wheel_path, _SAMPLE_SPDX3_JSON)
-
-    # Verify no .tmp files remain in parent dir
-    tmp_files = list(tmp_path.glob("*.tmp"))
-    assert not tmp_files
-
-
 def test_embed_sbom_drops_stale_sboms_from_archive(tmp_path: Path) -> None:
     """Test re-embedding drops prior SBOM from archive & RECORD."""
     wheel_path = _make_dummy_wheel(tmp_path, "stalepkg", "1.0.0")
+    sbom = _spdx3_json_with_subject("stalepkg", "1.0.0", pitloom_sbom_types=["build"])
 
     # 1. Embed initial SBOM under custom name 'first.spdx3.json'
-    embed_sbom_in_wheel(
-        wheel_path,
-        _SAMPLE_SPDX3_JSON,
-        sbom_filename="first.spdx3.json",
-    )
+    embed_sbom_in_wheel(wheel_path, sbom, sbom_filename="first.spdx3.json")
     with zipfile.ZipFile(wheel_path, "r") as zf:
         assert "stalepkg-1.0.0.dist-info/sboms/first.spdx3.json" in zf.namelist()
 
     # 2. Embed second SBOM under custom name 'second.spdx3.json'
-    embed_sbom_in_wheel(
-        wheel_path,
-        _SAMPLE_SPDX3_JSON,
-        sbom_filename="second.spdx3.json",
-    )
+    embed_sbom_in_wheel(wheel_path, sbom, sbom_filename="second.spdx3.json")
     with zipfile.ZipFile(wheel_path, "r") as zf:
         namelist = zf.namelist()
         assert "stalepkg-1.0.0.dist-info/sboms/second.spdx3.json" in namelist
@@ -298,15 +381,13 @@ def test_embed_sbom_drops_stale_sboms_from_archive(tmp_path: Path) -> None:
         wf.validate_record()
 
 
-def test_looks_like_pitloom_sbom_invalid_json_returns_false() -> None:
-    """Test _looks_like_pitloom_sbom returns False when content isn't valid JSON."""
-    assert _looks_like_pitloom_sbom(b"{not valid json") is False
-
-
-def test_looks_like_pitloom_sbom_non_list_graph_returns_false() -> None:
-    """Test _looks_like_pitloom_sbom returns False when @graph isn't a list."""
-    assert _looks_like_pitloom_sbom(b'{"@graph": "not-a-list"}') is False
-    assert _looks_like_pitloom_sbom(b"{}") is False
+@pytest.mark.parametrize(
+    "content",
+    [b"{not valid json", b'{"@graph": "not-a-list"}', b"{}"],
+    ids=["invalid-json", "graph-not-a-list", "no-graph"],
+)
+def test_looks_like_pitloom_sbom_rejects(content: bytes) -> None:
+    assert looks_like_pitloom_sbom(content) is False
 
 
 def test_embed_sbom_orig_mode_none_skips_chmod(
@@ -321,7 +402,7 @@ def test_embed_sbom_orig_mode_none_skips_chmod(
 
     def fake_exists(self: Path) -> bool:
         call_count["n"] += 1
-        if call_count["n"] == 2:
+        if call_count["n"] == 1:
             return False
         return real_exists(self)
 
@@ -338,7 +419,7 @@ def test_rewrite_wheel_archive_exception_when_temp_already_gone(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Test the except-block's cleanup guard when temp_path no longer exists
+    """Test the except-block's cleanup guard when temp_path does not exist
     by the time an exception is raised mid-write."""
     wheel_path = _make_dummy_wheel(tmp_path, "vanishtemp", "1.0.0")
 
@@ -378,3 +459,24 @@ def test_rewrite_wheel_archive_orig_mode_none(tmp_path: Path) -> None:
         )
     assert temp_path.exists()
     temp_path.unlink()
+
+
+@pytest.mark.parametrize(
+    ("name", "version"),
+    [("my-pkg", "1.0+local"), ("../../x", "1\n2"), ("con", None), ("a:b", "c/d")],
+)
+def test_every_surface_derives_one_default_sbom_name(
+    tmp_path: Path, name: str, version: str | None
+) -> None:
+    """Drift guard: the embed, the hook and the CLI name an SBOM alike."""
+    hatch = SimpleNamespace(core=SimpleNamespace(raw_name=name), version=version)
+    config = PitloomConfig()
+    cli = _resolve_output_path(
+        None, ProjectMetadata(name=name, version=version), config
+    )
+    assert cli.name == f"{default_hook_sbom_basename(hatch)}.spdx3.json"
+    assert cli.name == Path(cli.name).name  # never a path
+    if version:
+        wheel = _make_dummy_wheel(tmp_path, "pkg", "1.0")
+        arcname = embed_sbom_in_wheel(wheel, b"{}", identity=(name, version))[1]
+        assert arcname.rsplit("/", 1)[1] == cli.name

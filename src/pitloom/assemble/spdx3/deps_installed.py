@@ -3,270 +3,241 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Local installed metadata enrichment and PEP 508 parsing for dependencies.
+"""Local installed metadata enrichment and version resolution for dependencies.
 
-See also: :mod:`pitloom.assemble.spdx3.deps` for the public facade and PyPI enrichment.
+See also: :mod:`pitloom.assemble.spdx3.deps` for the public facade and PyPI
+enrichment, :mod:`pitloom.assemble.spdx3._dep_name` for a dependency's name.
 """
 
 from __future__ import annotations
 
+import email
 import logging
-from collections.abc import Iterable
-from importlib.metadata import PackageMetadata, PackageNotFoundError
-from importlib.metadata import metadata as get_pkg_metadata
-from importlib.metadata import version as get_package_version
+from collections.abc import Collection
+from importlib.metadata import PackageNotFoundError
+from typing import Final, Literal
 
-from packaging.requirements import InvalidRequirement, Requirement
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
-from packaging.utils import canonicalize_name
-from packaging.version import InvalidVersion
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom.assemble.spdx3.deps_license import _apply_license
+from pitloom.assemble.spdx3._dep_declared_pin import (
+    DeclaredPin,
+    _declared_pin,
+)
+from pitloom.assemble.spdx3._deps_license_files import dist_licences
+from pitloom.assemble.spdx3._deps_pin_checks import (
+    is_exact_pin_conflict,
+    satisfies_constraint,
+)
+from pitloom.assemble.spdx3.deps_license import WeakLicense, apply_dependency_license
 from pitloom.assemble.spdx3.deps_originator import (
     _apply_originator,
     _find_license_copyright,
     _parse_project_urls,
     _resolve_author_or_maintainer,
     _resolve_metadata_url,
+    dependency_author_claim,
+    dependency_licence_origin,
 )
-from pitloom.assemble.spdx3.provenance import ConflictCandidate, ProvenanceEncoder
+from pitloom.assemble.spdx3.provenance import (
+    INSTALLED_DEPENDENCY_SOURCE,
+    ProvenanceEncoder,
+)
+from pitloom.core import claim as cm
+from pitloom.core.core_metadata_text import (
+    CoreMetadataText,
+    distribution_metadata_text,
+    say_core_metadata,
+)
+from pitloom.core.installed_packages import (
+    installed_distribution as distribution,
+)
+from pitloom.core.installed_packages import misnamed_folders
+from pitloom.core.invocation import caller_claim
+from pitloom.core.legacy_entry import claims_entry
+from pitloom.core.licence_settings import DEFAULT_LICENCE_SETTINGS, LicenceSettings
 from pitloom.core.models import build_pypi_purl
-from pitloom.core.provenance import ProvenanceConfig
+from pitloom.core.pep508 import is_over_cap
+from pitloom.core.placeholder_words import stated_version
+from pitloom.core.provenance import (
+    ProvenanceConfig,
+)
+from pitloom.core.stand_in_values import UNKNOWN_VERSION
+from pitloom.core.stated_licence import joined_tried
 from pitloom.export.spdx3_json import Spdx3JsonExporter
+from pitloom.extract._core_metadata_license import (
+    core_metadata_licences,
+    core_metadata_license_with_source,
+)
+from pitloom.extract._dependency_licences import DependencyLicence
 from pitloom.extract._extract_utils import pkg_meta_get
-from pitloom.extract.lock._common import is_same_version, single_exact_pin
+from pitloom.extract.copyright_notices import COPYRIGHT_FIELD
+from pitloom.extract.env_left_out import unread_metadata
+from pitloom.extract.lock.common import is_same_version
+from pitloom.messages import emit
+from pitloom.messages.dependencies import (
+    DEPENDENCY_PIN_CONFLICT,
+    EXACT_PIN_KEPT_LINE,
+    LOCKED_KEPT_LINE,
+    LOCKED_OVER_PLACEHOLDER_LINE,
+    LOCKED_UNCHECKED_LINE,
+    REQUIREMENT_INVALID,
+    say_declared_placeholder,
+)
+from pitloom.messages.metadata import (
+    warn_dependency_metadata_other_name,
+    warn_dependency_metadata_unread,
+)
 
-_VERSION_OPERATORS = ("===", "~=", "!=", "==", ">=", "<=", ">", "<")
+#: Where a dependency's version came from (:func:`_resolve_version`): an
+#: exact pin of its requirement, the project's lock, or the environment
+#: Pitloom runs in.
+VersionFrom = Literal["pin", "lock", "environment"]
+VERSION_FROM_PIN: Final = "pin"
+VERSION_FROM_LOCK: Final = "lock"
+VERSION_FROM_ENVIRONMENT: Final = "environment"
 _HOMEPAGE_LABELS = ("homepage", "home page", "home")
 _DOWNLOAD_LABELS = ("download",)
-
-#: Shared fallback G2 ``source`` label for a dependency's locked-resolved
-#: version candidate, when no real per-document provenance string is
-#: available. Used by both :func:`_resolve_dependency_with_conflict` (via
-#: its *locked_provenance* param) and
-#: :mod:`pitloom.assemble.spdx3.document` (as the default for
-#: ``metadata.provenance.get("locked_dependencies", ...)``) -- kept as one
-#: constant so the two never hand-type diverging wording.
-_DEFAULT_LOCKED_PROVENANCE = "Source: lock file | Method: resolved_lockfile"
 
 log = logging.getLogger(__name__)
 
 
-def _parse_dep_name(dep: str) -> str:
-    """Return the bare package name from a PEP 508 dependency specifier."""
-    try:
-        return Requirement(dep).name
-    except InvalidRequirement:
-        pass
-    for op in _VERSION_OPERATORS:
-        if op in dep:
-            return dep.split(op)[0].strip()
-    return dep.strip()
+def caller_list_entry(field: str) -> str:
+    """The entry of a project's declared (*field* ``dependencies``) or
+    locked (``locked_dependencies``) list when its metadata has none: the
+    library caller that gave the list, handing on what the project states.
+    It walks the stack for the caller's file: ask only for a list that is
+    not empty."""
+    return claims_entry(caller_claim(field, asserter=cm.ORIGINATOR))
 
 
-def _extract_pin_from_unparseable(dep: str) -> str | None:
-    """Extract an exact pin (== or ===) from an unparseable requirement string."""
-    dep_spec = dep.split(";", 1)[0] if ";" in dep else dep
-    if not dep_spec or "," in dep_spec:
-        return None
-    for op in ("===", "=="):
-        if op not in dep_spec:
-            continue
-        prefix, pin_part = dep_spec.split(op, 1)
-        if any(other in prefix for other in _VERSION_OPERATORS):
-            return None
-        pin_part = pin_part.strip()
-        if not pin_part or "*" in pin_part:
-            return None
-        try:
-            exact = single_exact_pin(SpecifierSet(f"{op}{pin_part}"))
-            return exact[1] if exact is not None else None
-        except InvalidSpecifier:
-            return None
-    return None
+def list_entry(given: str | None, field: str, items: Collection[object] | None) -> str:
+    """The entry of the list *field* that holds *items*: *given*, else, for
+    one that is not empty, :func:`caller_list_entry`; else ``""``."""
+    return given or (caller_list_entry(field) if items else "")
 
 
-def _extract_exact_pin(dep: str) -> tuple[Requirement | None, str | None]:
-    """Parse *dep* into a Requirement and extract an exact pin (== or ===),
-    if any of its (possibly several) specifier clauses is one.
+def get_pkg_metadata(dep_name: str) -> email.message.Message[str, str]:
+    """*dep_name*'s installed Core Metadata, parsed from its raw ``METADATA``
+    (else ``PKG-INFO``, else an old single-file ``.egg-info``) text as the
+    wheel and sdist readers parse theirs:
+    :attr:`importlib.metadata.Distribution.metadata` dedents every
+    multi-line value, which also strips a licence text's own indent when
+    it starts with a blank line (the Apache ``LICENSE``). No text is said here
+    only where no file can be named (:func:`_say_unread`)."""
+    read = distribution_metadata_text(distribution(dep_name))
+    if read == CoreMetadataText("") and unread_metadata(dep_name) is None:
+        # In a ZIP archive, or of a finder of its own: missing, empty or refused.
+        read = read._replace(no_headers=True)
+    say_core_metadata(log, read, package=dep_name)
+    return email.message_from_string(read.text)
 
-    Unlike :func:`pitloom.extract.lock._common.single_exact_pin` (which
-    requires the *entire* specifier set to be one exact pin -- correct for
-    a lock file's own ``version`` field, always a single specifier), a
-    general PEP 508 dependency string can legitimately combine an exact
-    pin with another clause (e.g. ``foo==1.2.3,!=1.2.3.dev0``) and still be
-    fully determined by that pin. Requiring the specifier set to contain
-    *only* the pin would wrongly treat such a dependency as unpinned,
-    letting a conflicting *locked_version* override a declared exact
-    version -- the opposite of "explicit pin beats local environment".
+
+def say_misnamed(dep_name: str) -> None:
+    """The ``WARNING:`` of each folder named for the package *dep_name* that
+    is ignored, as its metadata states the name of another
+    (:func:`~pitloom.core.installed_packages.misnamed_folders`)."""
+    for folder, stated in misnamed_folders(dep_name):
+        warn_dependency_metadata_other_name(
+            log, folder=folder, package=dep_name, stated=stated
+        )
+
+
+def get_package_version(dep_name: str) -> str | None:
+    """The version the installed *dep_name*'s metadata states, as written;
+    ``None`` for none.
+
+    Raises:
+        importlib.metadata.PackageNotFoundError: It is not installed.
     """
+    # A text that is not UTF-8 is not said here: get_pkg_metadata() reads the
+    # same file, and says it.
+    read = distribution_metadata_text(distribution(dep_name))
+    return email.message_from_string(read.text).get("Version")
+
+
+def _environment_version(dep_name: str) -> str | None:
+    """The version of the installed *dep_name*; ``None`` when it is not
+    installed, or its metadata states none or a placeholder."""
     try:
-        req = Requirement(dep)
-    except InvalidRequirement:
-        return None, _extract_pin_from_unparseable(dep)
-    for spec in req.specifier:
-        if spec.operator in ("==", "===") and "*" not in spec.version:
-            return req, spec.version
-    return req, None
-
-
-def _is_exact_pin_conflict(
-    req: Requirement | None, pinned: str, locked_version: str
-) -> bool:
-    """Return True if locked_version conflicts with declared exact pin."""
-    if req is not None and req.specifier:
-        try:
-            return not req.specifier.contains(locked_version, prereleases=True)
-        except InvalidVersion:
-            pass
-    return not is_same_version(locked_version, pinned)
-
-
-def _satisfies_constraint(req: Requirement | None, locked_version: str) -> bool | None:
-    """Return whether locked_version satisfies req.specifier, or ``None``
-    when that can't be determined at all (dep was unparseable, so its
-    declared constraint -- if any -- is unknown, not merely absent)."""
-    if req is None:
+        version = stated_version(get_package_version(dep_name))
+    except PackageNotFoundError:
         return None
-    if not req.specifier:
-        return True
-    try:
-        return req.specifier.contains(locked_version, prereleases=True)
-    except InvalidVersion:
+    return version if isinstance(version, str) and version.strip() else None
+
+
+def _say_unread(
+    pkg_meta: email.message.Message[str, str], dep_name: str, version: str | None
+) -> None:
+    """The ``WARNING:`` that the metadata file of the installed *dep_name*,
+    to be recorded with *version*, cannot be opened, if that is why
+    *pkg_meta* states nothing, not even a name."""
+    unread = None if pkg_meta_get(pkg_meta, "Name") else unread_metadata(dep_name)
+    if unread is not None:
+        file, problem = unread
+        warn_dependency_metadata_unread(
+            log,
+            file=file,
+            problem=problem,
+            version_known=version not in (None, UNKNOWN_VERSION),
+        )
+
+
+def _check_locked(
+    dep_name: str, dep: str, declared: DeclaredPin, locked_version: str
+) -> bool:
+    """Say when *locked_version*, which stands, does not meet *dep*'s
+    constraint (*declared*, as :func:`_declared_pin` reads it), or cannot
+    be checked against it; whether the line said that a placeholder pin
+    gave way. The line names what was compared (:meth:`DeclaredPin.compared`),
+    as the conflict record holds it."""
+    satisfies = satisfies_constraint(declared.req, locked_version)
+    if satisfies:
         return False
+    if satisfies is None:
+        if not is_over_cap(dep):  # its parse said the cap
+            emit(
+                log,
+                REQUIREMENT_INVALID,
+                logging.WARNING,
+                line=LOCKED_UNCHECKED_LINE,
+                dependency=dep,
+                version=locked_version,
+            )
+        return False
+    emit(
+        log,
+        DEPENDENCY_PIN_CONFLICT,
+        logging.WARNING,
+        line=LOCKED_OVER_PLACEHOLDER_LINE if declared.gave_way else LOCKED_KEPT_LINE,
+        package=dep_name,
+        kept=locked_version,
+        dropped=declared.compared(dep),
+    )
+    return declared.gave_way
 
 
-def build_dependency_version_conflict(
+def _say_locked(
+    dep_name: str,
     dep: str,
+    declared: DeclaredPin,
     locked_version: str,
     *,
-    dep_source: str,
-    locked_source: str,
-) -> list[ConflictCandidate] | None:
-    """Return the 2-candidate G2 conflict list for *dep* vs *locked_version*
-    (G2, field ``"dependency_version"``), or ``None`` when they agree or the
-    disagreement can't be determined.
-
-    Deliberately re-derives the disagreement independently of
-    :func:`_resolve_version`'s own winner-selection (re-parsing *dep* via
-    :func:`_extract_exact_pin` and re-running
-    :func:`_is_exact_pin_conflict`/:func:`_satisfies_constraint`) rather than
-    being threaded through it -- widening `_resolve_version`'s
-    ``tuple[str, str | None]`` return type would break every one of its
-    ~24 existing 2-tuple-unpacking call sites in
-    ``tests/assemble/test_deps_resolution_pins.py``,
-    ``tests/assemble/test_deps_enrichment_names_versions.py``, and
-    ``tests/assemble/test_assembly_edge_cases.py`` (a
-    ``ValueError: too many values to unpack``), plus its 2 other production
-    call sites in ``_document_locked_deps.py``. The small amount of
-    duplicated parsing this costs is worth it for zero blast radius; do not
-    "simplify" this later by merging it back into `_resolve_version`.
-
-    Both candidates are ``role="declared"`` (see role-vocabulary.md: neither
-    side is Pitloom's own independently-run detection procedure -- both are
-    the subject's own stated claim, just from two different files -- this
-    deviates from license's declared/detected split). No ``ref`` is set on
-    either candidate: a dependency version has exactly one native slot
-    (already filled by `_resolve_version`'s own winner-selection, unchanged
-    here), not a second element to point at.
-
-    Returns ``None`` (never ``[]``) when: there is no genuine disagreement,
-    or when the declared constraint couldn't be parsed at all -- an
-    inability to verify is not the same as a confirmed conflict, and must
-    not be reported as one.
-    """
-    req, pinned = _extract_exact_pin(dep)
-    if pinned is not None:
-        if not _is_exact_pin_conflict(req, pinned, locked_version):
-            return None
-        return [
-            {"value": pinned, "role": "declared", "source": dep_source},
-            {"value": locked_version, "role": "declared", "source": locked_source},
-        ]
-
-    satisfies = _satisfies_constraint(req, locked_version)
-    if satisfies is None or satisfies:
-        # None = declared constraint unparseable, can't confirm a genuine
-        # disagreement -- distinct from "confirmed no conflict" (satisfies
-        # is True). Neither case gets a ConflictCandidate list.
-        return None
-    if req is None or not req.specifier:  # pragma: no cover
-        # Unreachable: _satisfies_constraint only returns False when req is
-        # not None and req.specifier is non-empty. Kept for mypy narrowing
-        # instead of an `assert` (production code, never test-only).
-        return None
-    declared_value = str(req.specifier)
-    return [
-        {"value": declared_value, "role": "declared", "source": dep_source},
-        {"value": locked_version, "role": "declared", "source": locked_source},
-    ]
-
-
-def _resolve_dependency_with_conflict(
-    dep: str,
-    locked_versions: dict[str, str] | None,
-    dep_provenance: str,
-    locked_provenance: str | None,
-) -> tuple[str, str, str, str | None, list[ConflictCandidate] | None]:
-    """Resolve one declared dependency string's name, authoritative version,
-    version-provenance note, and (when a lock file supplied a conflicting
-    version) its G2 conflict candidates.
-
-    Extracted out of :func:`~pitloom.assemble.spdx3.deps.add_dependencies`'s
-    own loop body purely to keep that function's cognitive complexity under
-    the repo's flake8 ceiling -- no independent reuse beyond that one caller.
-    """
-    dep_name = _parse_dep_name(dep)
-    locked_ver = (
-        locked_versions.get(canonicalize_name(dep_name))
-        if locked_versions is not None
-        else None
-    )
-    dep_version, version_note = _resolve_version(
-        dep_name, dep, locked_version=locked_ver
-    )
-    conflict_candidates = (
-        build_dependency_version_conflict(
-            dep,
-            locked_ver,
-            dep_source=dep_provenance,
-            locked_source=locked_provenance or _DEFAULT_LOCKED_PROVENANCE,
+    said: set[str],
+) -> None:
+    """Say what *locked_version* stands over: the constraint it does not
+    meet (:func:`_check_locked`), then the placeholder pin dropped unless
+    that line says it. An exact pin whose marker is false here, when the
+    two differ, is left to the caller that knows the package's other
+    strings (:func:`~pitloom.assemble.spdx3._dep_groups.group_dependencies`)."""
+    said_by_check = _check_locked(dep_name, dep, declared, locked_version)
+    if (
+        declared.dropped is not None
+        and not said_by_check
+        and not declared.left_for(locked_version)
+    ):
+        say_declared_placeholder(
+            log, dep_name, declared.dropped, said=said, kept=locked_version
         )
-        if locked_ver is not None
-        else None
-    )
-    return dep, dep_name, dep_version, version_note, conflict_candidates
-
-
-def merge_conflict_candidates(
-    candidate_lists: Iterable[list[ConflictCandidate] | None],
-) -> list[ConflictCandidate] | None:
-    """Merge multiple 2-candidate G2 lists (one per raw declared dependency
-    string that collapsed into the same grouped ``software_Package``) into
-    one deduped list, or ``None`` if none of them conflicted.
-
-    Without this, when more than one raw declared string for the same
-    package resolves to the same locked version (e.g. two extras declaring
-    different, individually-conflicting version ranges), only the first
-    conflicting entry would be reported and any other genuinely-differing
-    declared value would be silently dropped from the SBOM. Deduping by
-    ``(value, role, source)`` naturally collapses the shared locked-side
-    candidate (identical across every input list, since all resolve against
-    the same locked version and provenance) down to one, while keeping each
-    distinct declared-side value.
-    """
-    merged: list[ConflictCandidate] = []
-    seen: set[tuple[str, str, str]] = set()
-    for candidates in candidate_lists:
-        if candidates is None:
-            continue
-        for candidate in candidates:
-            key = (candidate["value"], candidate["role"], candidate["source"])
-            if key not in seen:
-                seen.add(key)
-                merged.append(candidate)
-    return merged or None
 
 
 def _resolve_version(
@@ -275,13 +246,17 @@ def _resolve_version(
     *,
     locked_version: str | None = None,
     warn: bool = True,
-) -> tuple[str, str | None]:
-    """Resolve the authoritative version string and provenance note for *dep*.
+    said: set[str] | None = None,
+) -> tuple[str, VersionFrom | None]:
+    """Resolve the authoritative version string for *dep* and where it came
+    from (:data:`VersionFrom`; ``None`` for the stand-in ``unknown``).
 
     Honours the "explicit pin beats local environment" rule: an exact pin
     (``==`` or ``===``) declared directly on the dependency is authoritative;
     it cannot be silently overridden by whatever happens to be installed in
     Pitloom's own execution environment or a conflicting lock file entry.
+    An exact pin whose environment marker is false here leaves the cascade
+    when the lock states a version (:func:`_declared_pin`).
 
     Likewise, a *locked_version* provided by a project lock file (PEP 751
     ``pylock.toml``, ``uv.lock``, ``poetry.lock``, etc.) for a direct dependency
@@ -289,59 +264,61 @@ def _resolve_version(
     over the host environment. When it does not satisfy the declared constraint
     in *dep*, a warning is emitted.
 
+    A placeholder pin (``===UNKNOWN``) dropped from *dep*
+    (:func:`_declared_pin`) is said once per package in the memo *said*
+    (one of its own when ``None``): ``dependency-pin-conflict/placeholder``,
+    unless the ``dependency-pin-conflict`` line that says it gave way is
+    said instead.
+
     The installed-environment lookup is a fallback for the case where neither
-    pins an exact version.
+    pins an exact version. The installed version stands over a constraint in
+    *dep* it does not meet; its warning is left to the caller that knows the
+    package's other strings
+    (:func:`~pitloom.assemble.spdx3._dep_groups.group_dependencies`).
     """
-    req, pinned = _extract_exact_pin(dep)
+    declared = _declared_pin(dep, locked_version)
+    req, pinned = declared.req, declared.pinned
+    memo = set() if said is None else said
     if pinned is not None:
         if (
             warn
             and locked_version is not None
-            and _is_exact_pin_conflict(req, pinned, locked_version)
+            and is_exact_pin_conflict(req, pinned, locked_version)
         ):
-            log.warning(
-                "Locked version %r for dependency %r conflicts with declared"
-                " exact pin %r -- using declared pin",
-                locked_version,
-                dep_name,
-                pinned,
+            emit(
+                log,
+                DEPENDENCY_PIN_CONFLICT,
+                logging.WARNING,
+                line=EXACT_PIN_KEPT_LINE,
+                package=dep_name,
+                kept=pinned,
+                dropped=locked_version,
             )
-        return pinned, None
+        if warn and declared.dropped is not None:
+            say_declared_placeholder(
+                log,
+                dep_name,
+                declared.dropped,
+                said=memo,
+                kept=pinned,
+                kept_from="declared",
+            )
+        return pinned, VERSION_FROM_PIN
 
     if locked_version is not None:
         if warn:
-            satisfies = _satisfies_constraint(req, locked_version)
-            if satisfies is None:
-                log.warning(
-                    "Dependency %r declared as %r couldn't be parsed -- its"
-                    " constraint (if any) can't be verified against locked"
-                    " version %r, using it anyway",
-                    dep_name,
-                    dep,
-                    locked_version,
-                )
-            elif not satisfies:
-                log.warning(
-                    "Locked version %r for dependency %r does not satisfy declared"
-                    " constraint %r -- using locked version",
-                    locked_version,
-                    dep_name,
-                    dep,
-                )
-        return locked_version, "Version resolved: Project lock file"
+            _say_locked(dep_name, dep, declared, locked_version, said=memo)
+        return locked_version, VERSION_FROM_LOCK
 
-    try:
-        return get_package_version(dep_name), (
-            "Version resolved: Build-time environment (importlib.metadata)"
-        )
-    except PackageNotFoundError:
-        pass
-
-    return "unknown", None
+    if warn and declared.dropped is not None:
+        say_declared_placeholder(log, dep_name, declared.dropped, said=memo)
+    installed = _environment_version(dep_name)
+    if installed is not None:
+        return installed, VERSION_FROM_ENVIRONMENT
+    return UNKNOWN_VERSION, None
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
-# pylint: disable=too-many-locals
+# pylint: disable-next=too-many-arguments,too-many-locals
 def _enrich_from_installed(
     dep_name: str,
     dep_package: spdx3.software_Package,
@@ -354,20 +331,32 @@ def _enrich_from_installed(
     provenance_config: ProvenanceConfig | None = None,
     encoder: ProvenanceEncoder | None = None,
     offline: bool = False,
-    content_type_method: str = "auto",
+    content_type_detector: str = "auto",
+    licence_settings: LicenceSettings = DEFAULT_LICENCE_SETTINGS,
+    weak: WeakLicense | None = None,
+    installed_source: str = INSTALLED_DEPENDENCY_SOURCE,
+    entries: dict[str, str] | None = None,
 ) -> set[str]:
-    """Populate optional fields on a dependency package from installed metadata."""
+    """Populate optional fields on a dependency package from installed metadata.
+
+    *weak* holds an ``UNKNOWN``/``NOASSERTION`` licence for the caller to emit
+    last (see :class:`~pitloom.assemble.spdx3.deps_license.WeakLicense`;
+    ``None``: it is left out).
+    *installed_source* names the record in provenance; *entries*, the
+    package's own provenance entries, takes those of its copyright
+    text and licences."""
     try:
-        pkg_meta: PackageMetadata = get_pkg_metadata(dep_name)
+        pkg_meta = get_pkg_metadata(dep_name)
     except PackageNotFoundError:
         return set()
 
-    installed_version = pkg_meta_get(pkg_meta, "Version")
     target_version = expected_version or dep_package.software_packageVersion
+    _say_unread(pkg_meta, dep_name, target_version)
+    installed_version = pkg_meta_get(pkg_meta, "Version")
     if (
         installed_version
         and target_version
-        and target_version != "unknown"
+        and target_version != UNKNOWN_VERSION
         and not is_same_version(installed_version, target_version)
     ):
         return set()
@@ -397,10 +386,11 @@ def _enrich_from_installed(
         repo_url = home_page
 
     version = dep_package.software_packageVersion
-    if version and version != "unknown":
-        dep_package.software_packageUrl = build_pypi_purl(dep_name, version)
+    purl = build_pypi_purl(dep_name, version)
+    if purl is not None and version and version != UNKNOWN_VERSION:
+        dep_package.software_packageUrl = purl
 
-    originators = _resolve_author_or_maintainer(pkg_meta)
+    originators = _resolve_author_or_maintainer(pkg_meta, dep_name)
     if _apply_originator(
         originators,
         dep_package,
@@ -411,30 +401,41 @@ def _enrich_from_installed(
         repo_url=repo_url,
         provenance_config=provenance_config,
         encoder=encoder,
-        provenance_source=f"Source: installed metadata | Package: {dep_name}",
+        author_claim=dependency_author_claim(installed_source, dep_name),
         offline=offline,
-        content_type_method=content_type_method,
+        content_type_detector=content_type_detector,
     ):
         filled.add("originator")
 
-    copyright_text = _find_license_copyright(dep_name, pkg_meta)
-    if copyright_text:
-        dep_package.software_copyrightText = copyright_text
+    notices = _find_license_copyright(dep_name, pkg_meta)
+    if notices.text is not None:
+        dep_package.software_copyrightText = notices.text
+        if entries is not None:
+            entries[COPYRIGHT_FIELD] = notices.entry
         filled.add("copyright")
 
-    license_id = pkg_meta_get(pkg_meta, "License-Expression") or pkg_meta_get(
-        pkg_meta, "License"
+    origin = dependency_licence_origin(installed_source, dep_name)
+    metadata = DependencyLicence(
+        *core_metadata_license_with_source(pkg_meta, origin),
+        core_metadata_licences(pkg_meta, origin),
     )
-    if _apply_license(
-        license_id,
-        f"Source: installed metadata | Package: {dep_name}",
+    own = dist_licences(
+        dep_name,
+        pkg_meta,
+        metadata.value,
+        installed_source,
+        beside_stated=licence_settings.read_dependency_files,
+    )
+    if apply_dependency_license(
+        metadata,
+        own.files,
         dep_package,
-        creation_info,
-        doc_name,
-        doc_uuid,
+        (creation_info, doc_name, doc_uuid),
         exporter,
-        provenance_config=provenance_config,
-        encoder=encoder,
+        variant=licence_settings.variant,
+        weak=weak,
+        entries=entries,
+        tried=joined_tried(own.tried, notices.tried),
     ):
         filled.add("license")
 

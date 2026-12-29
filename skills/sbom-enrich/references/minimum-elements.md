@@ -1,6 +1,6 @@
 ---
 Created: 2026-08-12
-Last-Modified: 2026-09-20
+Last-Modified: 2026-12-25
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -8,187 +8,206 @@ SPDX-License-Identifier: CC0-1.0
 
 # SBOM minimum elements checklists
 
-Companion to `../SKILL.md`
-(<https://github.com/bact/pitloom/blob/main/skills/sbom-enrich/SKILL.md)'s>
-"Complete a standard's minimum elements" section. Three
-checklists -- NTIA 2021, CISA 2026, and G7 SBOM for AI 2026 -- each mapped to the
-Pitloom/SPDX 3 field that carries it today, so the agent can tell a real gap from
-something the base SBOM already covers before asking the user anything.
+See also: [`minimum-elements-g7.md`](minimum-elements-g7.md) (G7 SBOM for
+AI 2026, every cluster), [`minimum-elements-bsi.md`](minimum-elements-bsi.md)
+(BSI), [`minimum-elements-questions.md`](minimum-elements-questions.md) (the
+question bank for elements that cannot be derived).
 
-**Which checklist applies:** CISA 2026 *supersedes* NTIA 2021 (same core principles,
-renamed/split/added fields -- see the "2021 name" column below) and is the current
-baseline unless the user specifically asks for the 2021 version (e.g. an older
-contract or policy cites it by name). G7 SBOM for AI 2026 is **additive** -- apply it
-only when the base SBOM has an `ai_AIPackage` element, on top of whichever general
-checklist applies.
+Companion to
+[`../SKILL.md`](https://github.com/bact/pitloom/blob/main/skills/sbom-enrich/SKILL.md)'s
+"Complete a standard's minimum elements" section. Five checklists -- NTIA 2021,
+FSCT 2024, CISA 2026, G7 SBOM for AI 2026 and BSI TR-03183-2 v2.1 -- each
+mapped to the Pitloom/SPDX 3 field that carries it today, so the agent can tell
+a real gap from something the base SBOM already covers before asking the user
+anything. See also `minimum-elements-workflow.md` (step detail, and how to run
+and read the optional checker).
 
-Status legend: **covered** -- Pitloom emits this deterministically, nothing to do.
-**conditional** -- emitted only when a dependency resolves against PyPI/installed
-metadata, or similar; verify per-run, don't assume. **gap** -- this workflow's actual
-job. **not automatable** -- no file or answer this workflow can gather will satisfy
-it; say so plainly rather than implying it can be filled.
+**Which checklist applies:** CISA 2026 *supersedes* NTIA 2021 (same core
+principles, renamed/split/added fields -- see the "2021 name" column below) and
+is the current baseline unless the user specifically asks for another one (e.g.
+an older contract or policy cites NTIA 2021 by name). FSCT 2024 (CISA's
+*Framing Software Component Transparency*, third edition) and BSI TR-03183-2
+(the German BSI technical guideline) apply only when named. G7 SBOM for AI 2026
+is **additive** -- apply it only when the base SBOM has an `ai_AIPackage`
+element, on top of whichever general checklist applies.
 
-The "covered"/"conditional"/"gap" calls below were re-checked on 2026-09-20 against the
-assembly code (`assemble/spdx3/_ai_package.py`, `ai.py`, `dataset.py`, `document.py`)
-and a fresh `loom project`/`loom model` run -- not against a single sample SBOM, which
-misses fields the sample's model format never carried. Re-verify if the assembly code
-has changed since.
+**Checker ids** (`sbomcheck -s spdx3 -c <id>`, see
+`minimum-elements-workflow.md`): `ntia`, `fsct3` (`fsct3-min` is a deprecated
+alias that works with a `WARNING:`), `cisa2026`, `g7ai`, `bsi`. Rule ids are
+`BOM-<STANDARD>-<id>`: NTIA `BOM-NTIA2021-DF-001` to `-007`; FSCT
+`BOM-FSCT2024-META-001` to `-005`, `COMP-001` to `-008`; CISA
+`BOM-CISA2026-META-001` to `-009`, `COMP-001` to `-008`, `PP-001` to `-006`; BSI
+`BOM-BSI2025-DOC-001` to `-003`, `COMP-001` to `-017`; G7
+`BOM-G7AI2026-<cluster>-<n>`, cluster `MD`, `SLP`, `MDL`, `DP`, `INF`, `SP` or
+`KPI`, a recommendation under a requirement written `MDL-006.1`. A rule the
+checker's rule file marks `catalogue-only` is listed but never checked, and is
+reported `out-of-scope`. The checker's `present` means the property it looks for
+exists, not that its value is right or that the standard's intent is met (NTIA's
+and CISA's author rules accept Pitloom's own software-agent creator, for
+example). The component rules of every standard judge each package reachable
+from the SBOM root through composition and dependency relationships, plus
+datasets and models linked by `trainedOn`/`testedOn`; a dataset linked in no way
+is not judged.
+
+Status legend: **covered** -- Pitloom emits this deterministically.
+**conditional** -- emitted only when a source has it (a dependency resolving
+against installed metadata or PyPI, a format's field); verify per run. **gap**
+-- this workflow's actual job. **not automatable** -- no file or answer this
+workflow can gather will satisfy it; say so plainly rather than implying it can
+be filled.
+
+The "covered"/"conditional"/"gap" calls and every checker rule id, provision,
+carrier and `out-of-scope` call below were compared with the assembly code
+(`assemble/spdx3/`), the readers (`extract/`), the checker's rule files and real
+runs on Pitloom 0.21.0, checker `82a63b9`, 2026-10-23 (the ten scenarios were
+run again at the current pin `2355afc` on 2026-12-25, with the same outcomes):
+`sbomcheck -s spdx3 -c <id> -r json`, all five ids, on the ten scenario SBOMs of
+`tests/conformance/g7ai_shared.py` (outcomes equal to
+`tests/fixtures/conformance/*-expected.tsv` rule by rule; NTIA has no such
+table), a Hatchling
+`uv.lock` project with dependencies, author e-mails, a `LICENSE`, URLs, creators
+and a model (online and `--offline`), `loom model` on every format's fixture and
+a real Hub model, and a `loom.run` fragment with a Croissant file. Re-verify if
+the assembly code or the checker pin has changed.
 
 ## NTIA 2021 (7 data fields + 6 practices)
 
-Field names below are the 2021 originals; CISA 2026's Appendix B documents each rename.
+Field names below are the 2021 originals; CISA 2026's Appendix B documents each
+rename.
 
 | 2021 element | Pitloom/SPDX 3 field | Status |
 | :--- | :--- | :--- |
-| Supplier Name | dependency: `originatedBy` -> `Agent` via `_apply_originator`/PyPI JSON API (`deps_originator.py`, called from `deps.py`'s `_enrich_from_pypi`); main package: `software_Package.suppliedBy`, but only set when `[[tool.pitloom.creator]]` is configured (`document.py`'s `_build_main_package`) | conditional (deps, PyPI-resolvable only); **gap** for the main package unless `[[tool.pitloom.creator]]` is set -- same config also fixes `Author of SBOM Data` below, see the note there. Note the field differs: deps get `originatedBy`, only the main package gets `suppliedBy` |
+| Supplier Name | dependency: `originatedBy` -> `Person` (with its e-mail; an `Organization` for a group such as `... et al.`) from installed metadata (also `--offline`) or the PyPI JSON API (`deps_originator.py`); main package: `originatedBy` -> one `Person` per `[project].authors` entry (only a contributor group such as `et al.` is an `Organization`), and `suppliedBy` only for the first creator (`[[tool.pitloom.creator]]` or `--creator-*`) that is not a `software-agent` (`document.py`) | conditional (deps, installed- or PyPI-resolvable only); main package: **covered** by `originatedBy` when authors are declared, a **gap** for `suppliedBy` unless a person, organisation or generic-agent creator is set -- the same config fixes `Author of SBOM Data` below; an AI model: `originatedBy` from structured fields, `suppliedBy` only on the Hugging Face route (see `minimum-elements-g7.md`, "Model producer") |
 | Component Name | `software_Package.name` / `ai_AIPackage.name` | covered |
-| Version of the Component | `software_packageVersion` (explicit `"unknown"` string when not resolvable -- already matches the 2021/2026 "indicate unknown" guidance) | covered |
-| Other Unique Identifiers | `software_packageUrl` (PURL); main package always, deps only when resolvable | conditional |
-| Dependency Relationship | `Relationship`/`LifecycleScopedRelationship` (`contains`, `dependsOn`, `hasDataFile`, `generates`, etc.) | covered |
-| Author of SBOM Data | `CreationInfo.createdBy` -> `SoftwareAgent` named "Pitloom" (the *tool*, not a person/org) unless `[[tool.pitloom.creator]]` is configured | **gap** unless the project configures `[[tool.pitloom.creator]]` -- check that first before asking the user. **One config answers two elements at once:** the same creator Agent also becomes the main package's `suppliedBy` (`document.py`: "so only assert it for a real named creator -- not for the default SoftwareAgent 'Pitloom', which is the SBOM tool, not the package's supplier"), so this single fix closes both `Author of SBOM Data`/`SBOM Author` *and* `Supplier Name`/`Component Producer` for the main package in one answer -- lead with this when ranking gaps by effort-to-impact |
+| Version of the Component | `software_packageVersion`; absent when no source states a version, for the main package and for a dependency alike (one that is neither pinned with `==`, locked nor installed; PyPI is never asked for it) | conditional; **gap** for a package with no version: a lock file, or a run where the project's dependencies are installed, gives a dependency its version; for the main package ask, fill via fragment |
+| Other Unique Identifiers | `software_packageUrl` (PURL): main package `pkg:pypi/...` when its version is known; every dependency, without `@<version>` when that is unknown; a model `pkg:huggingface/...` or `pkg:generic/<file>?checksum=...` (see `minimum-elements-g7.md`, "Model identifier"; none for a model that is a directory); a dataset only with an http(s) download URL | conditional |
+| Dependency Relationship | `Relationship`/`LifecycleScopedRelationship` (`contains`, `dependsOn` with scope `runtime` (no scope from `loom env`), `hasOptionalDependency` for extras, `generates`, etc.; `hasDataFile` from a `.py` file to a model file only with `--scan-model-usage`, and from a `loom.run` script to a model it uses, `use_model()`; `set_model()` gives `generates`). The checker counts only `contains`, `dependsOn`, `hasStaticLink` and `hasDynamicLink` | covered for a project; **gap** for a single-model SBOM |
+| Author of SBOM Data | `CreationInfo.createdBy` -> `SoftwareAgent` named "Pitloom" (the *tool*, not a person/org) unless `[[tool.pitloom.creator]]` or `--creator-name`/`--creator-type`/`--creator-email` names one | **gap** unless the project configures `[[tool.pitloom.creator]]` (or the run passed `--creator-*`) -- check that first before asking the user. **One config answers two elements at once:** the same creator also becomes the main package's `suppliedBy` unless it is a `software-agent` (a program that made the SBOM did not supply the package), closing `Author of SBOM Data`/`SBOM Author` *and* the supplier in one answer -- lead with this when ranking gaps by effort-to-impact |
 | Timestamp | `CreationInfo.created` | covered |
 
-Practices (process expectations, not data fields -- report as satisfied/not by
-observation, nothing to draft a fragment for): Depth (Pitloom's dependency graph has
-no fixed depth limit -- covered), Known Unknowns (Pitloom's `"unknown"` string
-convention -- covered), Distribution and Access Control (deployment concern, out of
-scope), Accommodation of Mistakes (re-run `loom` to regenerate -- covered),
-Automation Support (SPDX 3 JSON-LD is machine-processable -- covered), Frequency
-(deployment/process concern, out of scope).
+Checker (`-c ntia`, rules `BOM-NTIA2021-DF-001` to `-007`, in the table's
+order: supplier, name, version, identifier, dependency relationship, author,
+timestamp): the supplier rule reads `suppliedBy` on every package, so it is
+missing for a model file or a model in a project, for every dataset and
+dependency (Pitloom sets no `suppliedBy` on them) and for the main package
+without a non-`software-agent` creator; the author rule accepts the default
+`Pitloom` software agent; the dependency rule is document-level: a `contains`,
+`dependsOn`, `hasStaticLink` or `hasDynamicLink` between two elements of the
+document (no other type counts), so it is missing for a single-model SBOM.
+
+Practices (process expectations, not data fields: report satisfied/not by
+observation, nothing to draft): Depth (no fixed depth limit -- covered), Known
+Unknowns (Pitloom writes no marker for an unknown version, the property is just
+absent: name those packages in the report), Distribution and Access Control and
+Frequency (out of scope), Accommodation of Mistakes (re-run `loom` --
+covered), Automation Support (SPDX 3 JSON-LD -- covered).
+
+## FSCT 2024 (baseline attributes, minimum expected level; checker `fsct3`)
+
+Rule ids are `BOM-FSCT2024-<id>`. "Pitloom" says what a default run writes,
+checked with `loom model`/`loom project` and `sbomcheck -c fsct3` on
+2026-10-23 (Pitloom 0.21.0).
+
+| Id | Element | SPDX 3 field the checker reads | Pitloom | Checked |
+| :--- | :--- | :--- | :--- | :--- |
+| META-001 | Author Name | `CreationInfo.createdBy` | fills (the default `Pitloom` software agent counts; FSCT means the SBOM's author, so name a person or organisation: `--creator-name`/`--creator-type`/`--creator-email` or `[[tool.pitloom.creator]]`) | yes |
+| META-002 | Timestamp | `CreationInfo.created` | fills | yes |
+| META-003 | SBOM Type | `software_sbomType` | fills | yes |
+| META-004 | Primary Component | `rootElement` | fills (the `software_Sbom` names the root package or model) | no (`out-of-scope`) |
+| META-005 | Dependency Relationship | a `contains`, `dependsOn`, `hasStaticLink` or `hasDynamicLink` between two elements of the document (`hasOptionalDependency` does not count) | fills for a project (its `contains` and `dependsOn` links); none in a single-model SBOM, and a `loom model` base merges no fragment | yes |
+| COMP-001 | Component Name | `name` | fills | yes |
+| COMP-002 | Version | `software_packageVersion` | the main package when a source states one; a dependency that is pinned with `==`, locked or installed; a model only when its format states one, or a Hugging Face model's commit (see `minimum-elements-g7.md`, "Model version"); a dataset only when its source states one (a Hub dataset's commit) | yes |
+| COMP-003 | Supplier Name | `suppliedBy` | the main package only with `[[tool.pitloom.creator]]` or `--creator-*` (the first creator that is not a `software-agent` becomes its supplier); a Hugging Face model (its owner); never a dependency, a dataset, a model file or a model in a project: the user must supply it | yes |
+| COMP-004 | Unique Identifier | `software_packageUrl`, `software_contentIdentifier` or a packageUrl/cpe/swid/swhid/gitoid `externalIdentifier` | fills (a PURL on every dependency, a main package with a known version and a hashed model file, a `swhid` on the main element from a Git URL; a dataset needs an http(s) download URL) | yes |
+| COMP-005 | Cryptographic Hash | `verifiedUsing` | see CISA's hash row | no |
+| COMP-006 | Relationship (per component, with completeness) | -- | Pitloom writes no `completeness` | no |
+| COMP-007 | License | `hasConcludedLicense` only (not `NoAssertionLicense`) | the main package's when one of its sources (metadata, `LICENSE`, `CITATION.cff`, `codemeta.json`) declares an SPDX licence and none disagrees; two that disagree are both declared and none is concluded (fix the source, or conclude one by fragment); a licence text is read only with the LicenseID database (`licenseid update --source packaged`); a dependency's by the same rule, from its installed metadata, else its installed licence files, else PyPI: `missing` for one that states none, only text that names no SPDX licence (`BSD`), or two that differ (a `conflict` annotation on it): show the user both and conclude the one they pick by fragment, never one of your own choice; a model's or dataset's is declared only, so `missing`: the user can conclude one by fragment | yes |
+| COMP-008 | Copyright Notice | `software_copyrightText` (`NOASSERTION` counts as missing) | the main package when its licence files carry copyright lines (else `NOASSERTION`); a dependency when its installed copy's licence files do; a model or dataset none | yes |
 
 ## CISA 2026 (current baseline; 10 metadata + 7 component fields + 6 practices)
+
+The tables follow the standard's own elements. The checker counts 23 rules: 9
+metadata (the dependency relationship is a component rule), 8 component (hash
+value and hash algorithm are two) and 6 practices.
 
 ### SBOM Metadata
 
 | Element | Pitloom/SPDX 3 field | Status |
 | :--- | :--- | :--- |
 | SBOM Author | see NTIA 2021's "Author of SBOM Data" row above -- same gap, same one-config fix | **gap** unless `[[tool.pitloom.creator]]` configured |
-| SBOM Author Signature | none | **not automatable** -- needs the project's own signing infrastructure (NIST SP 800-57 Pt. 1); ask whether one exists, don't attempt to fake it |
+| SBOM Author Signature | none | **not automatable** -- needs the project's own signing infrastructure (NIST SP 800-57 Pt. 1); ask whether one exists, never fake it |
 | SBOM Data Format Name | implicit: `@context` is the SPDX 3 JSON-LD context | covered (self-describing by format, no explicit field needed) |
 | SBOM Data Format Version | `CreationInfo.specVersion` (e.g. `"3.0.1"`) | covered |
-| SBOM Generation Context | `software_Sbom.software_sbomType` (`source`/`build`/`analyzed`/`deployed`/`runtime` -- CISA 2026's own examples, "before build"/"build"/"after build", map onto this enum) | covered |
+| SBOM Generation Context | `software_Sbom.software_sbomType` (`source`/`build`/`analyzed`/`deployed`/`runtime`; CISA 2026's "before build"/"build"/"after build" map onto it) | covered |
 | SBOM Timestamp | `CreationInfo.created` | covered |
 | SBOM Tool Name | `Tool.name` (e.g. `"Pitloom"`) | covered |
-| SBOM Tool Version | embedded in `Tool.summary` (e.g. `"Pitloom 0.12.0"`) -- a free-text string, not a discrete version property, because **SPDX 3.0.1 itself has no native `Tool.version` property** (`creation_info.py`'s docstring: added in 3.1-dev; the `summary` text is Pitloom's deliberate workaround, same pattern used for enrichment-run tools) | covered, but only as embedded text -- if a consumer needs a structured field this is a spec-version limitation, not something a fragment can fix |
-| SBOM Version | none -- no field tracks a version for the SBOM document itself, distinct from the tool's version | **gap**, and not one this workflow can fill safely (the SBOM author would need to adopt a real versioning scheme for their SBOM outputs, not just answer a question once) -- report as unaddressed, don't fabricate a `"1.0"` |
-| SBOM Dependency Relationship | see Component Dependency Relationship below -- same field, same coverage | covered |
+| SBOM Tool Version | `Tool.summary` text (`"Pitloom 0.23.0"`) and the `Tool`'s `packageUrl` `externalIdentifier` (`pkg:pypi/pitloom@0.23.0`): **SPDX 3.0.1 has no `Tool.version` property** (added in 3.1-dev; `creation_info.py`) | covered through these workarounds only -- a spec-version limitation, not something a fragment can fix; `META-008` is `out-of-scope` |
+| SBOM Version | none -- no field tracks a version for the SBOM document itself, distinct from the tool's version | **gap** this workflow cannot fill safely (it needs a real versioning scheme for the SBOM outputs) -- report it as unaddressed, never fabricate a `"1.0"` |
+| SBOM Dependency Relationship | see Component Dependency Relationship below -- same field, same coverage | covered for a project; **gap** for a single-model SBOM |
 
 ### Component Data
 
 | Element | Pitloom/SPDX 3 field | Status |
 | :--- | :--- | :--- |
-| Component Producer | dependency: `originatedBy` via `_apply_originator` (`deps_originator.py`) from PyPI JSON API; main package: `software_Package.suppliedBy`, only when `[[tool.pitloom.creator]]` is configured | conditional (deps, PyPI-resolvable only); **gap** for the main package unless `[[tool.pitloom.creator]]` is set -- see NTIA's "Supplier Name" row above |
-| Component Dependency Relationship | `Relationship`/`LifecycleScopedRelationship` | covered |
-| Component Hash Value / Algorithm | `verifiedUsing` (`{"algorithm": "sha256", "hashValue": ...}`); set on every `software_File` (including dataset and model files), lock-file-resolved dependencies (via SHA-256 digests in supported lock files, taking priority and applied in both online and offline builds), and PyPI-resolved deps (`_extract_release_hash` fallback, `deps_pypi.py`). The main package carries the SHA-256 Merkle root over its files (`document.py`; commented as not a single-artifact hash) for `loom project`, the Hatchling hook and source-plus-wheel embedding; **not** set on the main package of a standalone-wheel embed (no source tree, `merkle_root=None`), nor on `ai_AIPackage`/`dataset_DatasetPackage` elements | conditional -- present on deps only when a definite version resolves; on the main package, check the SBOM rather than assuming (Merkle root, not an artifact hash); the AI/dataset package-level gaps are listed under G7 below |
+| Component Producer | dependency: `originatedBy` via `_apply_originator` (`deps_originator.py`) from installed metadata or the PyPI JSON API; main package: `originatedBy` from `[project].authors`, and `suppliedBy` only for a non-`software-agent` creator; an AI model: `originatedBy`, see `minimum-elements-g7.md`, "Model producer"; a dataset: `originatedBy` its stated creator (a Croissant creator, a Hub dataset owner, a library caller's `creator`) | conditional (deps, installed- or PyPI-resolvable only); main package **covered** when authors are declared -- see NTIA's "Supplier Name" row above; a dataset a **gap** when no source states a creator |
+| Component Dependency Relationship | `Relationship`/`LifecycleScopedRelationship` (what counts: NTIA's "Dependency Relationship" row above) | covered for a project; **gap** for a single-model SBOM |
+| Component Hash Value / Algorithm | `verifiedUsing` (`{"algorithm": "sha256", "hashValue": ...}`, plus a `sha512` entry on a file Pitloom reads itself); set on every `software_File` (dataset and model files too), on dependencies from a supported lock file's SHA-256 (online and offline), else PyPI's (`deps_pypi.py`). The main package carries a SHA-256 Merkle root over its payload files, commented as not a single-artefact hash, in a project, wheel and embed SBOM; **not** on an sdist SBOM (the SBOM of an sdist or wheel file, local or from a PyPI URL, has the file's own SHA-256, commented `SHA-256 of the archive file`), a project with a Git LFS pointer among its files (`git lfs pull` gives it one), a Hugging Face model, a model that is a directory (its files carry theirs), or a `dataset_DatasetPackage` outside `loom.run` | conditional -- deps only when a definite version resolves; the main package's is a Merkle root, not an artefact hash, but for the file's own of a wheel or sdist; AI/dataset package-level gaps: `minimum-elements-g7.md` |
 | Component Identifiers | `software_packageUrl` (PURL) | conditional, same as NTIA's "Other Unique Identifiers" |
-| Component License | `simplelicensing_SimpleLicensingText` + relationship (main package, from `project.license`); deps via PyPI JSON API (`_extract_pypi_license`) | conditional (deps, PyPI-resolvable only); main package usually covered when `pyproject.toml` declares a license |
+| Component License | `simplelicensing_LicenseExpression` (a valid SPDX expression, or a `LicenseRef-loom-text-<hash>` whose `customIdToUri` maps to a `simplelicensing_SimpleLicensingText` holding other text) + `hasDeclaredLicense`/`hasConcludedLicense` relationship (main package, from `project.license`, then its `License ::` classifiers: declared when the package states it, including a `loom env` package's own metadata; each licence file declares too; what they agree on, or a library caller's `license_concluded`, is concluded); deps from installed metadata, then classifiers, then their installed licence files, then the PyPI JSON API, declared and concluded alike (statements that differ: a conflict annotation, none concluded). No licence stated = **no relationship**; `NoAssertionLicense`/`NoneLicense` individuals only when a source said `NOASSERTION`/`UNKNOWN`/`NONE` | conditional (deps: installed or PyPI-resolvable only); main package usually covered when `pyproject.toml` declares a licence; a missing relationship is a **gap** |
 | Component Name | `software_Package.name` | covered |
-| Component Version | `software_packageVersion` | covered |
+| Component Version | `software_packageVersion` | conditional, same as NTIA's "Version of the Component" |
 
 ### Practices and Processes
 
-Mostly process observations, not fields to fill: Accommodation of Updates to SBOM
-Data (re-run `loom` -- covered), Coverage (Pitloom walks the full dependency
-graph -- covered, but a mixed-ecosystem project has real gaps outside Python; see
-`sbom-generate`'s "Known limitations"), Distribution and Delivery (deployment
-concern, out of scope), Explicitly Identifying Unknown Information (Pitloom's
-`"unknown"`/`NOASSERTION` convention -- covered, and this workflow's final report
-should follow the same convention for anything the user declines to answer),
-Frequency (process concern, out of scope), Machine-Processable Data (SPDX 3
+Process observations, not fields to fill: Accommodation of Updates (re-run
+`loom` -- covered), Coverage (the full Python dependency graph -- covered; a
+mixed-ecosystem project has real gaps outside Python, see `sbom-generate`'s
+"Known limitations"), Distribution and Delivery and Frequency (out of scope),
+Explicitly Identifying Unknown Information (`NoAssertionLicense` for a licence a
+source calls unknown -- covered; an unstated licence has no relationship and an
+unknown version no property, so name them in the final report, as anything the
+user declines to answer), Machine-Processable Data (SPDX 3
 JSON-LD -- covered).
+
+### Checker (`-c cisa2026`, rules `BOM-CISA2026-<id>`)
+
+14 of 23 rules are checked: META-001 author (`createdBy`, any value, so the
+default software agent passes), META-003/-004 format name and version
+(`specVersion`), META-005 generation context, META-006 timestamp, META-007 tool
+name (`createdUsing`), COMP-001 producer (`originatedBy` on every package),
+COMP-002 dependency relationship (document-level), COMP-003/-004 hash (any
+`Hash` with a value, so the main package's Merkle root passes), COMP-005
+identifiers, COMP-006 licence (`hasDeclaredLicense` only; a dependency's
+licence from PyPI or its installed copy is declared), COMP-007 name, COMP-008 version.
+`out-of-scope`: META-002 signature, META-008 tool version, META-009 SBOM
+version, PP-001 to PP-006. Usual misses (all in `cisa2026-expected.tsv`):
+COMP-001 for a dataset or a model whose source names no producer,
+COMP-002 for a single-model SBOM, COMP-006 for a model whose source states no
+licence, COMP-008 for a model
+file that states no version, COMP-003/-004 for a Hugging Face model or any
+dataset outside `loom.run` (no hash); beyond that table, COMP-001, -003, -004,
+-006 (and -008 unless pinned with `==`) for a dependency that is neither locked
+nor installed on an `--offline` run, and COMP-003 to -005 for a model that is a directory.
 
 ## G7 SBOM for AI 2026 (additive -- apply only when an `ai_AIPackage` is present)
 
-### Models cluster
+Moved to [`minimum-elements-g7.md`](minimum-elements-g7.md): every cluster
+(Models, System Level Properties, Dataset Properties, Infrastructure,
+Security Properties, KPI), what the checker reads and what the user must
+supply.
 
-| Element | Pitloom/SPDX 3 field | Status |
-| :--- | :--- | :--- |
-| Model name | `ai_AIPackage.name` | covered |
-| Model identifier | DOI as `ExternalIdentifier` (type `other`) and the hub page as an `altWebPage` `externalRef`, when the source carries them; no PURL or hub-id identifier | conditional; **gap** when the model has neither a DOI nor a hub page |
-| Model version | `software_packageVersion`, when the format/source carries one (GGUF, ONNX `model_version`, PT2 extra file, Safetensors `modelspec.version`, Hugging Face) | conditional -- verify per model type |
-| Model timestamp | `CreationInfo.created` on the AI package's own `CreationInfo` | covered |
-| Model producer | none -- the Hugging Face Hub `author` is captured into `extra_data` only, never emitted as an `Agent` | **gap** |
-| Model description | `ai_AIPackage.description`, when the format/source carries one (GGUF, ONNX, PT2, Safetensors, Hugging Face; distinct from the *main* `software_Package.description`) | conditional -- verify per model type |
-| Model hash value / algorithm | none -- `verifiedUsing` is not set on `ai_AIPackage` (`_build_ai_package`), even though the shipped model file's own `software_File` carries a SHA-256 and is linked by `contains` | **gap** -- do not recompute; the hash is already in the SBOM on the linked `software_File`, so a fragment can reuse it. A core wiring fix is planned, separate from this skill |
-| Model properties (architecture, parameter count, etc.) | `ai_typeOfModel` (type + architecture) and `ai_hyperparameter` (list of `DictionaryEntry`, incl. quantization) | covered for architecture/type/hyperparameters; parameter count is a **gap** (not promoted to its own field, even where a format's raw metadata exposes it) |
-| Model input-output properties | `ai_informationAboutApplication` (JSON string) | covered when the model format's extractor populates it; verify per model type |
-| Model training properties | not distinctly modeled (see `ai_typeOfModel` for the closest overlap) | **gap** -- ask/read for training technique detail (pre-training vs. fine-tuning vs. RLHF, etc.) |
-| Model license | `LicenseExpression` relationships (declared/concluded) on the AI package, built by the same `build_license_elements` as the main package; source is the model file (PT2), the Hugging Face card, or local model-card enrichment (`enrich/readme.py`) | conditional -- **gap** only when none of those carry a license; then `sbom-enrich`'s prose-inference steps (2-6) are the way to fill it, reuse them rather than re-deriving |
-| Model external references | `externalRef` (arXiv as `documentation`, hub page as `altWebPage`) and DOI as `ExternalIdentifier`, when the source carries them | conditional; **gap** when it carries none |
+## BSI TR-03183-2 v2.1 (SBOM content, section 5.2; checker `bsi`)
 
-### Dataset Properties cluster
-
-Applies to each `dataset_DatasetPackage`.
-
-| Element | Pitloom/SPDX 3 field | Status |
-| :--- | :--- | :--- |
-| Dataset name | `dataset_DatasetPackage.name` | covered |
-| Dataset description | `description`, when the source (Croissant) carries one; datasets named only in a model card or Hugging Face metadata get a name and download URL, nothing more | conditional |
-| Dataset content | `dataset_datasetType`, `dataset_dataPreprocessing`, `dataset_datasetSize` (record count) | covered when a Croissant file declares them (type defaults to `noAssertion`); finer content description (format, structure) is a **gap** |
-| Dataset identifier | `software_downloadLocation` and `software_packageVersion` when known; no public/citable identifier beyond that (the `spdxId` is internal) | conditional; **gap** for a citable ID |
-| Dataset hash | none on `dataset_DatasetPackage` (no `verifiedUsing`, `dataset.py`); a dataset file scanned as a project file carries its SHA-256 on its own `software_File` | **gap** at package level; the hash is already on the linked `software_File` when the file ships with the project |
-| Dataset provenance | `dataset_dataCollectionProcess` (free text), creator as a `publishedBy` `Agent`, and `trainedOn`/`testedOn` relationships to the model, when the relationship exists (the fields themselves only from a Croissant file) | conditional -- origin/lineage beyond that is a **gap** -- the classic `sbom-enrich` prose-inference target |
-| Dataset statistical properties | `dataset_datasetSize` only | **gap** for anything beyond record count, generally **not automatable** without the user running their own analysis |
-| Dataset sensitivity | `dataset_hasSensitivePersonalInformation`, `dataset_anonymizationMethodUsed`, `dataset_knownBias`, `dataset_intendedUse`, when a Croissant file declares them | conditional -- when the source is silent, ask the user directly (PII/copyright/sensitive-data flags are not derivable from files alone) |
-| Dataset dependency relationship | `Relationship` (`generates`, `hasDataFile`) captures pipeline-derivation edges already | covered for pipeline-derived datasets |
-| Dataset license | none emitted -- `DatasetMetadata.license` is extracted (Croissant) but `dataset.py` never reads it | **gap** in the output; check the dataset's Croissant file/card first, then fill via fragment. A core wiring fix is planned |
-
-### System Level Properties, Infrastructure, Security Properties, KPI clusters
-
-Not modeled by Pitloom's current `ai_AIPackage` mapping at all -- every element in
-these four clusters (System name/components/producer/version/timestamp/data
-flow/data usage/input-output properties, Intended application area; Infrastructure
-software/hardware; Security controls/compliance/policy info/vulnerability
-referencing; Security metrics, Operational performance KPIs) is a **gap**, and
-several (Security Properties, KPIs) are largely **not automatable** from repo
-content alone -- they describe the deployed system's operational/security posture,
-not the model artifact. Treat these as the lowest-priority tier: only pursue them if
-the user explicitly asks for full G7 coverage, and expect most to end up reported as
-open gaps rather than filled.
-
-## Question bank (educated guesses for hard-to-derive elements)
-
-Use these as a starting point for the "where might this information be" prompt the
-skill gives the user for elements it can't resolve itself -- adapt to what's actually
-in the project.
-
-- **SBOM Author** (when `[[tool.pitloom.creator]]` isn't set): "Pitloom's own
-  `CreationInfo` currently only names Pitloom itself as the generating tool, not the
-  person or organisation that ran it. Who should be recorded as the SBOM author --
-  you, or an organisation? This can also be set permanently via
-  `[[tool.pitloom.creator]]` in `pyproject.toml` (note the double brackets -- it's an
-  array of tables) so future runs don't need to ask -- and it also fills in Component
-  Producer for the main package at the same time."
-- **Component/Model Producer**: "Is this dependency/model something your
-  organisation built, or a third-party component? If third-party, do you know the
-  maintaining organisation or project (check the package's PyPI page, GitHub org, or
-  model card)?"
-- **SBOM Author Signature**: "This requires a detached digital signature over the
-  SBOM using your organisation's own signing infrastructure (see NIST SP 800-57
-  Pt. 1 for key-management guidance). Pitloom doesn't generate signatures -- do you
-  already have a signing process, or is this out of scope for now?"
-- **Model license**: "Does the model have its own license, separate from the
-  project's? Check the model card / a `LICENSE` file next to the model weights, or
-  the hub page if it came from Hugging Face."
-- **Dataset provenance**: "Where did this dataset come from -- collected in-house,
-  downloaded from a public source, or derived from another dataset in this project?
-  Check the dataset's own README/data card, or a data-collection/labeling pipeline
-  doc if one exists."
-- **Dataset sensitivity**: "Does this dataset contain personal data (PII),
-  copyrighted material, or other sensitive content (financial, medical, national
-  security)? This generally can't be inferred from the data alone -- best answered
-  by whoever curated it."
-- **Model training properties**: "What training approach was used -- pre-training
-  from scratch, fine-tuning an existing model, RLHF, or something else? A model
-  card's 'Training' or 'Methodology' section usually states this if one exists."
+Moved to [`minimum-elements-bsi.md`](minimum-elements-bsi.md): element table,
+what Pitloom writes and what the user must supply.
 
 ## Optional extra check (not a required step)
 
-If the target standard is NTIA/CISA and the user wants an independent cross-check,
-the community `ntia-conformance-checker` tool
-(<https://github.com/spdx/ntia-conformance-checker>) can validate an SPDX document
-against the NTIA baseline. This is a manual, optional step the user can run
-themselves -- it is not wired into this skill, and its absence shouldn't block
-anything here. The mandatory validation step remains the `sbom-validate` skill
-(<https://github.com/bact/pitloom/blob/main/skills/sbom-validate/SKILL.md>; minimal
-fallback: `pip install "pitloom[validate]"` then `loom fragment validate <file>`).
+The community `ntia-conformance-checker` (`sbomcheck`) checks an SPDX 3
+document against all five standards. How to install it, run it and read its
+outcomes, and what to do per `missing` rule: `minimum-elements-workflow.md`
+("Cross-check with the checker"). It is optional and never replaces the
+mandatory `sbom-validate` pass
+(<https://github.com/bact/pitloom/blob/main/skills/sbom-validate/SKILL.md>;
+minimal fallback: `pip install "pitloom[validate]>=0.25.2"` then
+`loom fragment validate <file>`).

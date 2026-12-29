@@ -1,6 +1,6 @@
 ---
 Created: 2026-02-06
-Last-Modified: 2026-08-30
+Last-Modified: 2026-11-05
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -12,9 +12,9 @@ See also: [file-map.md](file-map.md) for the full project directory tree.
 
 ## Project overview
 
-Successfully implemented a complete, production-ready prototype of an SBOM
-(Software Bill of Materials) generator for Python projects.  Supports
-Hatchling, Poetry, and setuptools build backends.  The generator produces
+An SBOM (Software Bill of Materials) generator for Python projects and AI
+models.  Supports the Hatchling, Poetry, setuptools, Flit and PDM build
+backends (`src/pitloom/extract/project/`).  The generator produces
 SPDX 3.0 compliant SBOMs in JSON-LD format.
 
 ## What was delivered
@@ -23,9 +23,9 @@ SPDX 3.0 compliant SBOMs in JSON-LD format.
 
 1. **SPDX 3.0 data models** (`spdx-python-model`)
    - Fully migrated to the official `spdx-python-model` library
-   - Proper JSON-LD serialization and validation
+   - Proper JSON-LD serialisation and validation
    - Deterministic UUIDv5 SPDX document IDs (`compute_doc_uuid`) keyed on
-     project name, version, normalized dependencies,
+     project name, version, normalised dependencies,
      and SHA-256 Merkle root of wheel files
    - Per-element sequential IDs (`generate_spdx_id`) reproducible across builds
 
@@ -40,15 +40,18 @@ SPDX 3.0 compliant SBOMs in JSON-LD format.
    - `project/setuptools.py`, `project/setuptools_cfg.py`, `project/setuptools_py.py` --
      extract metadata from `setup.cfg` and `setup.py` for setuptools projects;
      `detect_build_backend()` auto-selects the right extractor;
-     `merge_metadata()` fills gaps across sources (setup.cfg > setup.py)
+     a `setup()` keyword overrides the same `setup.cfg` option, as setuptools does
+   - `project/flit.py`, `project/pdm.py` -- Flit and PDM dynamic-field
+     resolution within the `[project]` path
    - Domain-specific extractors are grouped into subpackages: `project/`
      (build backends), `lock/` (lock files), `ai_model/` (model formats),
      `dataset/` (datasets), `remote/` (remote registries/hubs), alongside
      top-level modules `wheel.py`, `env.py`, `binary.py`, `scanner.py`
    - `wheel.py` -- reads metadata from built `.whl` files (Analyzed SBOM) and
-     computes file-level SHA-256 hashes
-   - `env.py` -- delegates to `pipdeptree` to extract a complete dependency
-     graph of the active installed environment (Deployed SBOM)
+     computes file-level SHA-256 and SHA-512 hashes
+   - `env.py` -- delegates to `pipdeptree --json` to extract a complete
+     dependency graph of the active installed environment (Deployed SBOM);
+     see [deployed-env-pipdeptree.md](deployed-env-pipdeptree.md)
    - `binary.py` -- heuristic scanner that detects bundled third-party binary
      libraries (e.g. `.so`, `.dylib`) within wheel files (phantom dependencies)
    - Extracts project metadata (name, version, description, authors, URLs)
@@ -66,8 +69,8 @@ SPDX 3.0 compliant SBOMs in JSON-LD format.
      for source code (Source SBOM)
    - `generate_wheel_sbom()` and `generate_model_sbom()` orchestrate the
      pipeline for built wheels and AI models
-     (Analyzed SBOM), utilizing `wheel.py`, `ai.py`, and `binary.py`
-     to identify phantom dependencies
+     (Analyzed SBOM), using `extract/wheel.py`, `extract/ai_model/`
+     and `extract/binary.py` to identify phantom dependencies
    - `generate_env_sbom()` orchestrates the pipeline for active
      environments (Deployed SBOM), mapping the tree using `env.py`
    - Builds `DocumentModel` from extracted metadata
@@ -94,30 +97,33 @@ SPDX 3.0 compliant SBOMs in JSON-LD format.
    - `__main__.py` is a thin entry point only: logging setup and
      `args.func(args)` dispatch. Argparse construction (`cli/parser.py`),
      CLI-vs-`pyproject.toml`-vs-default option resolution (`cli/options.py`),
-     `--verbose` reporting (`cli/verbose.py`), the `ids` subcommand
-     (`cli/ids.py`), and each subcommand's own `_run_<verb>_command()` +
+     `--verbose` reporting (`cli/verbose.py`), the `id` subcommand
+     (`cli/id.py`), and each subcommand's own `_run_<verb>_command()` +
      `add_parser()` (`cli/commands/*.py`, one module per subcommand) all
      live under `cli/` -- see
-     [cli-test-coverage-roadmap.md](../design/cli-test-coverage-roadmap.md)
+     [cli-test-coverage-roadmap.md](cli-test-coverage-roadmap.md)
      for the per-module breakdown
    - User-friendly argparse-based CLI with input-centric subcommands
-     (`project`, `wheel`, `model`, `env`, `merge`, `embed-wheel`, `ids`)
+     (`project`, `wheel`, `model`, `env`, `merge`, `enrich`, `fragment`,
+     `embed-wheel`, `verify-wheel`, `validate-wheel`, `id`)
      and a smart entrypoint `loom generate [TARGET]` (requires `-o`,
      unlike the input-centric subcommands, which each have an obvious
      target-derived default filename)
    - Emitted SBOM data model strictly complies with CISA 6 SBOM Types
      (Source, Build, Analyzed, Deployed, Runtime per CISA April 2023 guide)
      and SPDX 3.0.1
-   - `loom project` scans unbuilt source directories or `.tar.gz`/`.zip` sdist
-     archives (Source SBOM)
+   - `loom project` scans unbuilt source directories, `.tar.gz`/`.zip` sdist
+     archives or Git repository URLs (Source SBOM; see
+     [remote-git-ingestion.md](remote-git-ingestion.md))
    - `loom wheel` scans built `.whl` archives (Analyzed SBOM)
    - `loom model` scans local model files or Hugging Face repositories with
      explicit `--offline` support (Analyzed AIBOM)
    - `loom env` scans the active installed environment (Deployed SBOM)
    - `loom merge` stitches dynamic execution fragments (Runtime SBOM)
-   - Python API harmonized 1:1 (`pitloom.generate()`,
+   - Python API harmonised 1:1 (`pitloom.generate()`,
      `generate_project_sbom()`, `generate_wheel_sbom()`,
-     `generate_model_sbom()`, `generate_env_sbom()`)
+     `generate_model_sbom()`, `generate_env_sbom()`,
+     `generate_merged_sbom()`, `enrich_model()`)
    - See [working-docs/implementation/cli-ux.md](cli-ux.md)
    - Default output filename derived from project metadata
      (`{name}-{version}.spdx3.json`)
@@ -148,7 +154,7 @@ SPDX 3.0 compliant SBOMs in JSON-LD format.
 
 1. **Model & provenance tests**
    - SPDX ID generation
-   - CreationMetadata serialization and provenance tracking
+   - CreationMetadata serialisation and provenance tracking
    - `spdx-python-model` validation
 
 2. **Metadata extraction tests**
@@ -158,7 +164,7 @@ SPDX 3.0 compliant SBOMs in JSON-LD format.
 
 3. **Generator integration tests**
    - End-to-end SBOM generation
-   - Generic fragment merging via Deserialization
+   - Generic fragment merging via Deserialisation
 
 4. **SDK tracker tests**
    - `test_loom.py` verifies both Decorator and Context Manager tracking
@@ -176,10 +182,10 @@ SPDX 3.0 compliant SBOMs in JSON-LD format.
 1. **README.md**: Complete usage guide with examples
 2. **working-docs/implementation/demo.md**:
    Prototype capabilities and validation
-3. **working-docs/implementation/demo-provenance.md**: Provenance tracking demo
+3. **working-docs/implementation/provenance/demo-provenance.md**: Provenance tracking demo
 4. **working-docs/design/format-neutral-representation.md**:
    Multi-format support plan
-5. **working-docs/design/metadata-provenance.md**:
+5. **working-docs/implementation/provenance/metadata-provenance.md**:
    Provenance tracking specification
 6. **working-docs/design/metadata-sources.md**:
    Metadata sources research and integration plan
@@ -191,7 +197,7 @@ SPDX 3.0 compliant SBOMs in JSON-LD format.
 
 > **Historical snapshot, early prototype.** The invocation and element
 > counts below predate the input-centric CLI subcommands
-> (`project`/`wheel`/`model`/`env`/`generate`/`ids`) and
+> (`project`/`wheel`/`model`/`env`/`generate`/`id`, among others) and
 > provenance-as-Annotation (see
 > [annotation-provenance.md](provenance/annotation-provenance.md)) -- a current run
 > uses `loom project <path>` (or `loom generate <path>`), not the bare
@@ -250,10 +256,10 @@ package for the CLI surface and a `tests/` tree that mirrors
 
 ### 2. Extensible design
 
-- Easy to add new extractors (PDM, Flit, etc.)
+- Easy to add new extractors (as Poetry, setuptools, PDM and Flit were)
 - Easy to add new assemblers/exporters (CycloneDX, AIDOC, etc.) consuming
   the same `DocumentModel` -- no changes to extractors needed
-- Clean separation of concerns: extractors -> `DocumentModel` -> serializers
+- Clean separation of concerns: extractors -> `DocumentModel` -> serialisers
 
 ### 3. Best practices
 
@@ -270,9 +276,9 @@ package for the CLI surface and a `tests/` tree that mirrors
 | Package Metadata | ✅ | ✅ | ✅ Complete |
 | Dependencies | ✅ | ✅ | ✅ Complete |
 | Relationships | ✅ | ✅ | ✅ Complete |
-| File-level Details | ✅ | ⚠️ | 🔄 Roadmap |
+| File-level Details | ✅ | ✅ | ✅ Complete |
 | AI/Dataset Profiles | ✅ | ✅ | ✅ Complete |
-| License Expressions | ✅ | ⚠️ | 🔄 Roadmap |
+| License Expressions | ✅ | ✅ | ✅ Complete |
 
 **Legend:**
 

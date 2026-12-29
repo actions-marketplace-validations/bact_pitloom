@@ -4,10 +4,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for ``pitloom.assemble.spdx3.deps_license`` -- license-element
-creation/truncation, declared-vs-concluded classification, and the
-defensive relationship-build raise. Split out of
-test_deps_enrichment_pypi_fallback.py to keep that file under this repo's
-file-size soft limit.
+creation/truncation, the two-candidate conflict rules (``NOASSERTION`` never
+conflicts, ``NONE`` does against a real licence), and the defensive
+relationship-build raise.
 
 See also: test_deps_enrichment_originator_license.py for the
 higher-level, pipeline-integration license tests.
@@ -18,155 +17,144 @@ higher-level, pipeline-integration license tests.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom.assemble.spdx3.deps_license import (
-    _build_license_relationship,
-    _get_or_create_license_element,
-    _is_license_concluded,
-    build_license_elements,
+from pitloom.assemble.spdx3._license_elements import (
+    LicenseElement,
+    license_element,
 )
+from pitloom.assemble.spdx3._license_relationship import build_license_relationship
+from pitloom.assemble.spdx3.deps_license import add_stated_license
+from pitloom.core.license_text_ref import text_ref
 from pitloom.core.models import _clear_doc_counters, compute_doc_uuid
 from pitloom.export.spdx3_json import Spdx3JsonExporter
+from tests._license_graph import graph_of, new_document, two_packages
 
 from .conftest import _make_ci
 
 
-def test_get_or_create_license_element_truncates_long_name() -> None:
+@pytest.mark.parametrize(
+    ("value", "name"),
+    [
+        ("X" * 60, "X" * 60),
+        ("X" * 61, "X" * 57 + "..."),
+        ("X" * 80, "X" * 57 + "..."),
+        # a whole custom licence text: only its first line names it
+        (
+            "Custom License\nAll rights reserved.\nSee LICENSE for details.",
+            "Custom License",
+        ),
+    ],
+    ids=["60", "61", "80", "multi-line"],
+)
+def test_a_licence_element_has_a_short_name(value: str, name: str) -> None:
     doc_uuid = compute_doc_uuid("longlicense", "1.0", [])
     _clear_doc_counters(doc_uuid)
     exporter = Spdx3JsonExporter()
-    ci = _make_ci()
-    long_id = "X" * 80
 
-    spdx_id = _get_or_create_license_element(
-        long_id, "Source: test", ci, "longlicense", doc_uuid, exporter
-    )
+    doc = (_make_ci(), "longlicense", doc_uuid)
+    element = license_element(value, doc, exporter)
 
-    license_text = exporter.object_set.obj_by_id[spdx_id]
+    assert element is not None
+    wrapper = exporter.object_set.obj_by_id[element.spdx_id]
+    assert isinstance(wrapper, spdx3.simplelicensing_LicenseExpression)
+    (entry,) = wrapper.simplelicensing_customIdToUri
+    assert isinstance(entry, spdx3.DictionaryEntry) and entry.value is not None
+    license_text = exporter.object_set.obj_by_id[entry.value]
     assert isinstance(license_text, spdx3.simplelicensing_SimpleLicensingText)
-    assert license_text.name == "X" * 57 + "..."
-    assert len(license_text.name) == 60
+    assert license_text.name == name
+    assert license_text.simplelicensing_licenseText == value
 
 
-def test_get_or_create_license_element_truncates_at_first_newline() -> None:
-    """A multi-line license_id (e.g. full custom license text used as its
-    own LicenseRef identifier) must use only its first line as the
-    element's display name."""
-    doc_uuid = compute_doc_uuid("multilinelicense", "1.0", [])
-    _clear_doc_counters(doc_uuid)
-    exporter = Spdx3JsonExporter()
-    ci = _make_ci()
-    multiline_id = "Custom License\nAll rights reserved.\nSee LICENSE for details."
-
-    spdx_id = _get_or_create_license_element(
-        multiline_id, "Source: test", ci, "multilinelicense", doc_uuid, exporter
-    )
-
-    license_text = exporter.object_set.obj_by_id[spdx_id]
-    assert isinstance(license_text, spdx3.simplelicensing_SimpleLicensingText)
-    assert license_text.name == "Custom License"
-    assert license_text.simplelicensing_licenseText == multiline_id
-
-
-def test_is_license_concluded_transparent_no_method_classified_as_declared() -> None:
-    """A transparent, method-less source (e.g. read straight out of
-    pyproject.toml, not detected/inferred) is classified as declared, not
-    concluded -- every shipped extractor's real license_concluded
-    provenance is non-transparent (a LICENSE/CITATION.cff/codemeta.json
-    scan), so this only fires for a value a future/library-API caller
-    supplies directly, but build_license_elements()'s single-candidate
-    mode must still classify it correctly rather than assuming "concluded"
-    just because the caller happened to populate license_concluded."""
-    assert (
-        _is_license_concluded({"source": "pyproject.toml", "field": "license"}) is False
-    )
-
-
-def test_is_license_concluded_non_transparent_source_classified_as_concluded() -> None:
-    """A non-transparent source (e.g. an independent LICENSE-file scan) is
-    classified as concluded even with no explicit Method: tag."""
-    assert _is_license_concluded({"source": "LICENSE"}) is True
-
-
-def test_is_license_concluded_method_tag_always_wins() -> None:
-    """An explicit Method: tag (a detection heuristic ran) always means
-    concluded, regardless of source transparency."""
-    assert (
-        _is_license_concluded(
-            {"source": "pyproject.toml", "method": "licenseid_detection"}
-        )
-        is True
-    )
-
-
-def test_build_license_elements_single_candidate_transparent_source_is_declared() -> (
-    None
-):
-    """build_license_elements() in single-candidate mode, given a
-    transparent/method-less provenance, must return (rel_declared,
-    None) -- not silently return None for both halves, which would leave
-    the caller with no relationship to add at all for a value it does
-    have."""
-    doc_uuid = compute_doc_uuid("single-candidate", "1.0", [])
-    _clear_doc_counters(doc_uuid)
-    exporter = Spdx3JsonExporter()
-    ci = _make_ci()
-
-    rel_declared, rel_concluded = build_license_elements(
-        license_id="MIT",
-        package_spdx_id="https://example.com/Package-1",
-        license_provenance="Source: pyproject.toml | Field: project.license_concluded",
-        creation_info=ci,
-        doc_name="single-candidate",
-        doc_uuid=doc_uuid,
-        exporter=exporter,
-    )
-
-    assert rel_concluded is None
-    assert rel_declared is not None
-    assert rel_declared.relationshipType == spdx3.RelationshipType.hasDeclaredLicense
-
-
-def test_build_license_elements_empty_string_concluded_id_is_single_candidate() -> None:
-    """An empty-string concluded_license_id (never a meaningful license id,
-    unlike a field like requires_python where "" can mean "explicitly no
-    constraint") must dispatch to single-candidate mode exactly like None
-    -- not silently enter two-candidate mode with a spurious empty second
-    candidate."""
-    doc_uuid = compute_doc_uuid("empty-concluded", "1.0", [])
-    _clear_doc_counters(doc_uuid)
-    exporter = Spdx3JsonExporter()
-    ci = _make_ci()
-
-    rel_declared, rel_concluded = build_license_elements(
-        license_id="MIT",
-        package_spdx_id="https://example.com/Package-1",
-        license_provenance="Source: pyproject.toml | Field: project.license",
-        creation_info=ci,
-        doc_name="empty-concluded",
-        doc_uuid=doc_uuid,
-        exporter=exporter,
-        concluded_license_id="",
-    )
-
-    assert rel_concluded is None
-    assert rel_declared is not None
-    assert rel_declared.relationshipType == spdx3.RelationshipType.hasDeclaredLicense
+def test_a_stated_licence_is_one_relationship() -> None:
+    """The licence of a model or a dataset: its element and one relationship,
+    declared, neither with provenance; nothing for a blank value."""
+    exporter, ci, doc_uuid = new_document("one")
+    doc = (ci, "one", doc_uuid)
+    assert not add_stated_license(" ", "https://x/1#P", doc, exporter)
+    found = add_stated_license("MIT", "https://x/1#P", doc, exporter)
+    (_, element), (_, relationship) = found
+    assert isinstance(element, spdx3.simplelicensing_LicenseExpression)
+    assert isinstance(relationship, spdx3.Relationship)
+    assert relationship.relationshipType == spdx3.RelationshipType.hasDeclaredLicense
+    assert not [e for e in graph_of(exporter) if e["type"] == "Annotation"]
 
 
 def test_build_license_relationship_raises_when_relationship_build_fails() -> None:
     """``build_relationship`` returns ``None`` when ``from_id`` is ``None``;
-    ``_build_license_relationship`` must fail loudly rather than silently
+    ``build_license_relationship`` must fail loudly rather than silently
     swallow it."""
     ci = _make_ci()
     with pytest.raises(ValueError, match="Failed to build relationship"):
-        _build_license_relationship(
+        build_license_relationship(
             None,  # type: ignore[arg-type]
-            "http://spdx.org/spdxdocs/license-1",
+            LicenseElement("http://spdx.org/spdxdocs/license-1", "MIT"),
             spdx3.RelationshipType.hasDeclaredLicense,
-            ci,
-            "doc",
-            "uuid",
+            (ci, "doc", "uuid"),
         )
+
+
+@pytest.mark.parametrize("value", ["Acme custom terms", "MIT OR", "MIT"])
+def test_a_licence_relationship_targets_an_any_license_info(value: str) -> None:
+    """``hasDeclaredLicense``/``hasConcludedLicense`` accept only an
+    ``AnyLicenseInfo``: a text is reached through a ``LicenseExpression``
+    that maps its ``LicenseRef-`` to the text element."""
+    graph = two_packages([value])
+    by_id = {e["spdxId"]: e for e in graph if "spdxId" in e}
+    targets = [
+        by_id[t]
+        for e in graph
+        if e.get("relationshipType") in ("hasDeclaredLicense", "hasConcludedLicense")
+        for t in e["to"]
+    ]
+    assert targets
+    assert {t["type"] for t in targets} == {"simplelicensing_LicenseExpression"}
+    if value == "MIT":
+        return
+    (entry,) = targets[0]["simplelicensing_customIdToUri"]
+    assert entry["key"] == targets[0]["simplelicensing_licenseExpression"]
+    assert by_id[entry["value"]]["type"] == "simplelicensing_SimpleLicensingText"
+    assert by_id[entry["value"]]["simplelicensing_licenseText"] == value
+
+
+def _texts(graph: list[dict[str, Any]]) -> list[str]:
+    return sorted(
+        e["simplelicensing_licenseText"]
+        for e in graph
+        if e["type"] == "simplelicensing_SimpleLicensingText"
+    )
+
+
+def test_a_user_expression_spelled_as_a_text_ref_does_not_take_the_text() -> None:
+    """``LicenseRef-loom-text-<hash>`` as a licence of its own (the hash is
+    computable) maps to no text: a later text of that hash still gets its
+    own text element and a mapped wrapper."""
+    ref = text_ref("Foo Terms")
+    graph = two_packages([ref, "Foo Terms"])
+    assert _texts(graph) == ["Foo Terms"]
+    by_id = {e["spdxId"]: e for e in graph if "spdxId" in e}
+    targets = [
+        by_id[t]
+        for e in graph
+        if e.get("relationshipType") == "hasDeclaredLicense"
+        for t in e["to"]
+    ]
+    assert [bool(t.get("simplelicensing_customIdToUri")) for t in targets] == [
+        False,
+        True,
+    ]
+
+
+def test_a_text_ref_expression_of_a_user_stays_its_own_element() -> None:
+    """The user's expression and the text's wrapper share one string, not
+    one element: the same declared value is the same element each time."""
+    ref = text_ref("Foo Terms")
+    graph = two_packages([ref, "Foo Terms", ref])
+    targets = [
+        e["to"][0] for e in graph if e.get("relationshipType") == "hasDeclaredLicense"
+    ]
+    assert len(targets) == 3
+    assert targets[0] == targets[2] != targets[1]

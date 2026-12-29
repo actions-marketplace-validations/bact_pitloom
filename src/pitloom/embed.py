@@ -5,79 +5,71 @@
 
 """Embed SPDX 3 SBOMs into built Python wheels (PEP 770).
 
-See also: :mod:`pitloom._embed_wheel` for ZIP archive manipulation and
-RECORD updating; :mod:`pitloom._embed_build_sbom` for the Build SBOM made
-from a project directory's rescan and the wheel's own files.
+See also: :mod:`pitloom._embed_wheel` for ZIP archive manipulation;
+:mod:`pitloom._embed_wheel_checks` for the refusals before an embed;
+:mod:`pitloom._embed_wheel_record` for RECORD updating;
+:mod:`pitloom._embed_build_sbom` for the Build SBOM made from a project
+directory's rescan and the wheel's own files;
+:mod:`pitloom._embed_generate` for generating the SBOM JSON to embed,
+:mod:`pitloom._embed_given_sbom` for reading one given to embed.
 """
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 from pathlib import Path
 
-from spdx_python_model.bindings import v3_0_1 as spdx3
-
-from pitloom._embed_build_sbom import (
-    EmbedFileCache,
-    _build_sbom_from_project_and_wheel,
+from pitloom._embed_build_sbom import EmbedFileCache
+from pitloom._embed_generate import (
+    _generate_embed_sbom_json,
+    _resolve_embed_registry,
 )
-from pitloom._embed_wheel import (
-    _DEFAULT_FILE_ATTR,
-    _ZIP_EPOCH_FLOOR,
-    _calculate_record_hash,
-    _derive_wheel_sbom_filename,
-    _looks_like_pitloom_sbom,
-    _plan_embed,
-    _resolve_zip_timestamp,
-    _rewrite_wheel_archive,
-    _update_record_lines,
-    _validate_sbom_filename,
-    embed_sbom_in_wheel,
-)
+from pitloom._embed_given_sbom import warn_mismatch_flag
+from pitloom._embed_wheel import embed_sbom_in_wheel
+from pitloom._embed_wheel_checks import RECORD_SIGNATURES, refuse_unembeddable_wheel
+from pitloom._sbom_document import embedded_extension
+from pitloom._sbom_file_hashes import files_with_other_hashes
 from pitloom._sbom_format import (
     RECOMMENDED_EXTENSIONS,
     VALIDATED_FORMATS,
     check_spdx3_name_version,
     detect_sbom_format,
-    format_name_version_mismatch,
 )
-from pitloom._sbom_io import write_text_lf
+from pitloom._sbom_io import (
+    refuse_empty_output,
+    refuse_empty_path,
+    write_sbom_output,
+)
 from pitloom._wheel_sbom_location import (
     EmbeddedSbomLocation,
-    _find_dist_info_prefix,
     find_embedded_sbom,
+    read_wheel_name_version_from_path,
 )
-from pitloom.assemble.spdx3.document import build as assemble_spdx3
-from pitloom.core.build_options import (
-    EXTERNAL_SBOM_REASON,
-    NO_PROJECT_DIR_REASON,
-    BuildOptions,
-    target_settle_plan,
-)
+from pitloom.core.bool_arguments import checked_bools
 from pitloom.core.config import PitloomConfig
-from pitloom.core.config_cascade import (
-    ConfigOverrides,
-    apply_overrides,
-    resolve_standalone_config,
-)
+from pitloom.core.config_cascade import ConfigOverrides
 from pitloom.core.creation import CreationMetadata
-from pitloom.core.document import DocumentModel
-from pitloom.core.inert_options import (
-    EMBED_PROJECT,
-    EMBED_SBOM,
-    EMBED_STANDALONE,
-    INERT,
-    settle_inert,
-)
-from pitloom.core.project import ProjectMetadata
-from pitloom.core.provenance import normalize_max_source_metadata_bytes
+from pitloom.core.file_names import is_plain_file_name, sbom_base_name, sbom_file_name
+from pitloom.core.option_names import option_name
+from pitloom.core.wheel_dist_info import require_wheel_file
 from pitloom.export.spdx3_json import SPDX3_JSONLD_EXTENSION
-from pitloom.extract.binary import find_phantom_dependencies
-from pitloom.extract.project import read_project
-from pitloom.extract.wheel import read_wheel
-from pitloom.ids import IdRegistry, resolve_explicit_registry, resolve_registry
+from pitloom.extract.authors import AuthorSplit
+from pitloom.extract.wheel import read_wheel, wheel_identity
+from pitloom.id_registry import IdRegistry
 from pitloom.logging_config import configure_logging
+from pitloom.messages.config import (
+    Parameter,
+    invalid_type,
+    invalid_value,
+    require_path_argument,
+)
+from pitloom.messages.wheel_sboms import (
+    embed_kept_on_failure,
+    identity_mismatch_error,
+    say_identity_mismatches,
+    warn_cross_check_gaps,
+    warn_other_hashes,
+)
 
 log = logging.getLogger(__name__)
 
@@ -85,62 +77,90 @@ __all__ = [
     "ConfigOverrides",
     "EmbedFileCache",
     "EmbeddedSbomLocation",
-    "_DEFAULT_FILE_ATTR",
     "RECOMMENDED_EXTENSIONS",
+    "RECORD_SIGNATURES",
     "VALIDATED_FORMATS",
-    "_ZIP_EPOCH_FLOOR",
-    "_build_sbom_from_project_and_wheel",
-    "_build_sbom_standalone_wheel",
-    "_calculate_record_hash",
-    "_derive_wheel_sbom_filename",
     "detect_sbom_format",
-    "_find_dist_info_prefix",
-    "_generate_embed_sbom_json",
-    "_looks_like_pitloom_sbom",
-    "_plan_embed",
-    "_resolve_zip_timestamp",
-    "_rewrite_wheel_archive",
-    "_update_record_lines",
-    "_validate_sbom_filename",
+    "checked_embed_basename",
     "embed_filename",
     "embed_sbom_in_wheel",
     "embed_wheel_sbom",
     "find_embedded_sbom",
+    "refuse_unembeddable_wheel",
 ]
 
 
-def embed_filename(sbom_basename: str | None) -> str | None:
+def embed_filename(
+    sbom_basename: str | None, extension: str = SPDX3_JSONLD_EXTENSION
+) -> str | None:
     """The file name an SBOM is embedded under for *sbom_basename*
-    (``--sbom-basename``/``[tool.pitloom] sbom-basename``), or ``None`` for
-    the default name. Shared by ``embed-wheel`` and ``wheel --embed``."""
+    (``--sbom-basename``/``[tool.pitloom] sbom-basename``, checked by
+    :func:`pitloom.core.file_names.sbom_file_name`), or ``None`` for the
+    default name. Shared by ``embed-wheel`` and ``wheel --embed``. *extension*
+    is that of the SBOM's format
+    (:func:`~pitloom._sbom_document.embedded_extension`); a base name that ends
+    in it already does not get it twice."""
     if not sbom_basename:
         return None
-    return (
-        f"{sbom_basename.removesuffix(SPDX3_JSONLD_EXTENSION)}{SPDX3_JSONLD_EXTENSION}"
-    )
+    name = sbom_file_name(sbom_basename)
+    if extension == SPDX3_JSONLD_EXTENSION:
+        return name
+    base = name.removesuffix(SPDX3_JSONLD_EXTENSION)
+    return base if base.lower().endswith(extension) else f"{base}{extension}"
+
+
+def checked_embed_basename(sbom_basename: str | None) -> str | None:
+    """*sbom_basename*, named as the surface that runs spells it
+    (``--sbom-basename`` on the command line, ``sbom_basename`` in the
+    library: :func:`~pitloom.core.option_names.option_name`), as
+    :func:`~pitloom.core.file_names.sbom_base_name` leaves it (``None``,
+    no name, as given), once the embedded SBOM's file name it makes
+    (``<base>.spdx3.json``) is known to be a plain file name. Called before
+    anything is generated, so a name that is a path (``../x``) fails before
+    the SBOM is made or a build runs, not at the last step.
+
+    Raises:
+        pitloom.messages.CodedTypeError: *sbom_basename* is not a string
+            (``option-invalid``).
+        pitloom.messages.CodedValueError: *sbom_basename* is empty or not a
+            plain file name (``option-invalid``).
+    """
+    if sbom_basename is None:
+        return None
+    where = Parameter(option_name("sbom_basename"))
+    if not isinstance(sbom_basename, str):
+        raise invalid_type(where, "file-name", sbom_basename)
+    if not sbom_basename:
+        raise invalid_value(where, "non-empty", got=sbom_basename)
+    base = sbom_base_name(sbom_basename, where)
+    if not is_plain_file_name(f"{base}{SPDX3_JSONLD_EXTENSION}"):
+        raise invalid_value(where, "file-name", got=sbom_basename)
+    return base
 
 
 def _enforce_sbom_name_version(
     wheel_filename: str,
-    wheel_name: str | None,
-    wheel_version: str | None,
+    identity: tuple[str | None, str | None] | None,
     sbom_json: str,
     *,
     allow_mismatch: bool,
 ) -> None:
     """Cross-check an externally-supplied ``--sbom``'s declared subject
-    name/version against the target wheel's own METADATA, *before*
-    anything is written to the wheel.
+    name/version against *identity*, the target wheel's own METADATA, *before*
+    anything is written to the wheel. ``None``, a wheel whose METADATA could not
+    be read (said by its reader), compares nothing.
 
-    Raises ``ValueError`` on a genuine mismatch unless *allow_mismatch* --
-    the embed is refused outright rather than writing a known-wrong SBOM
-    and relying on a later `verify-wheel`/`--verify` to catch it, since
-    nothing is on disk yet to roll back. *allow_mismatch* downgrades a
-    mismatch to a `WARNING:` and lets the embed proceed (for CI/automation
-    that wants best-effort embedding). Extraction failures (unsupported
-    format, unexpected graph shape) are always a non-fatal `WARNING:`,
-    regardless of *allow_mismatch* -- "couldn't check" is never escalated
-    to "refused."
+    Raises ``wheel-sbom-conflict`` (a
+    :class:`~pitloom.messages.CodedValueError`, so a ``ValueError``) on a
+    genuine mismatch unless *allow_mismatch*: each part of the identity that
+    differs but the last is said as an ``ERROR:`` first, the last is the
+    error. The embed is refused outright rather than writing a known-wrong
+    SBOM and relying on a later `verify-wheel`/`--verify` to catch it, since
+    nothing is on disk yet to roll back. *allow_mismatch* downgrades each
+    part to a `WARNING:` and lets the embed proceed (for CI/automation that
+    wants best-effort embedding). Extraction failures (unsupported format,
+    unexpected graph shape) are always a non-fatal `WARNING:`, regardless of
+    *allow_mismatch* -- "couldn't check" is never escalated to "refused."
 
     Fatal-by-default here, unlike `verify-wheel`'s own WARNING-by-default
     (:func:`pitloom.cli.commands.verify_wheel._check_name_version`) --
@@ -148,26 +168,24 @@ def _enforce_sbom_name_version(
     written, so refusing is cheap (nothing to roll back), whereas
     verify-wheel inspects an already-built wheel after the fact.
     """
+    if identity is None:
+        return
     sbom_data = sbom_json.encode("utf-8")
     sbom_format = detect_sbom_format(sbom_data)
-    mismatches, warnings = check_spdx3_name_version(
-        wheel_name, wheel_version, sbom_data, sbom_format
-    )
-    for warning in warnings:
-        log.warning("%s: %s", wheel_filename, warning)
+    mismatches, gaps = check_spdx3_name_version(*identity, sbom_data, sbom_format)
+    warn_cross_check_gaps(log, wheel_filename, gaps)
 
     if not mismatches:
         return
 
-    message = format_name_version_mismatch(wheel_filename, mismatches)
     if allow_mismatch:
-        log.warning(message)
+        say_identity_mismatches(log, wheel_filename, mismatches)
         return
-    raise ValueError(message)
+    raise identity_mismatch_error(log, wheel_filename, mismatches)
 
 
-# pylint: disable=too-many-arguments
-# pylint: disable-next=too-many-locals
+@checked_bools
+# pylint: disable-next=too-many-arguments,too-many-locals
 def embed_wheel_sbom(
     wheel_path: Path | str,
     *,
@@ -177,257 +195,159 @@ def embed_wheel_sbom(
     output_path: Path | str | None = None,
     sbom_basename: str | None = None,
     creation_metadata: CreationMetadata | None = None,
-    registry: str | Path | IdRegistry | None = None,
+    id_registry: str | Path | IdRegistry | None = None,
     overrides: ConfigOverrides | None = None,
     allow_mismatch: bool = False,
+    allow_signed_wheel: bool = False,
     file_cache: EmbedFileCache | None = None,
 ) -> tuple[Path, str, str, tuple[str, ...], bool]:
     """Generate and embed a PEP 770 SBOM into a built Python wheel.
 
-    When *sbom_path* supplies an externally-generated SBOM, its declared
-    subject name/version is cross-checked against the wheel's own
-    ``.dist-info/METADATA`` before anything is written -- see
-    :func:`_enforce_sbom_name_version`. A genuine mismatch raises
-    ``ValueError`` unless *allow_mismatch*. A Pitloom-generated SBOM
-    (*sbom_path* unset) is never checked -- it's built from this same
-    *wheel_metadata*, so it can't diverge.
+    When *sbom_path* supplies an externally-generated SBOM, its declared subject
+    name/version is cross-checked against the wheel's own ``.dist-info/METADATA`` before
+    anything is written -- see :func:`_enforce_sbom_name_version`. A genuine mismatch
+    raises ``ValueError`` unless *allow_mismatch*. A file it lists with another hash
+    than the wheel's is one ``WARNING:`` and the SBOM is embedded, as is the wheel's own
+    SHA-256, which the embed changes; an SBOM in CycloneDX
+    or SPDX 2 JSON keeps that format's extension. A signed wheel
+    (``RECORD.jws``/``RECORD.p7s``) raises ``ValueError`` unless *allow_signed_wheel*,
+    which removes the signature the embed would invalidate. A Pitloom-generated SBOM
+    (*sbom_path* unset) is never checked: it is built from the wheel's own metadata.
+
+    With *project_dir* (the project the wheel was built from) the SBOM is a
+    Build SBOM from that directory's rescan and the wheel's own files;
+    without it, an Analyzed SBOM of the wheel alone. *pitloom_config*
+    replaces the project's own ``[tool.pitloom]``; *overrides* are the
+    per-run settings (:class:`~pitloom.core.config_cascade.ConfigOverrides`);
+    *sbom_basename*, *creation_metadata* and *id_registry* are as for
+    :func:`~pitloom.assemble.generate`. *output_path* also receives a copy of
+    the SBOM JSON.
 
     *file_cache*: advanced/batch use only -- share one
     :class:`EmbedFileCache` across several calls that target the same
     *project_dir*/*pitloom_config*/``overrides.build_options`` (e.g. one
     wheel per call, in a loop) to resolve *project_dir*'s file list (and
     run any ``--allow-build`` real PEP 517 build) once for the whole
-    batch instead of once per call, and to warn about each ineffective
-    build flag once for the batch. Left ``None`` (the default), this
+    batch instead of once per call. A batch logs each ineffective-option
+    warning, the model-usage ``INFO:`` hint and each gated-format ``INFO:``
+    once. Left ``None`` (the default), this
     call resolves and cleans up its own file list. When given, *this*
     call does NOT clean up -- make every call of the batch inside one
     ``with EmbedFileCache() as file_cache:`` block, whose exit does; a
-    cache used outside its block raises :class:`RuntimeError`.
+    cache used outside its block raises
+    :class:`~pitloom.core.internal_error.InternalError`.
+
+    Returns:
+        ``(wheel path, SBOM arcname in the wheel, SBOM JSON, arcnames removed,
+        floored)``, as :func:`~pitloom._embed_wheel.embed_sbom_in_wheel`
+        returns them, with the SBOM JSON third.
+
+    Raises:
+        pitloom.messages.CodedTypeError: An argument is of the wrong type
+            (a path that is no ``str`` or ``os.PathLike``, a ``bool``
+            that is not one): ``option-invalid``, before anything is read.
+        ValueError: The wheel is refused as a whole
+            (:class:`~pitloom.core.wheel_dist_info.WheelRefused`: not a ZIP
+            archive, a member cannot be read, two members have one name or
+            one holds a NUL, a member of its own ``.dist-info`` has a
+            non-conforming name),
+            it has no single own ``.dist-info``, or the SBOM's name/version
+            mismatches (see above). The wheel is left as it was.
+        FileNotFoundError: Nothing is at *wheel_path*, or not a regular
+            file (``input-not-found``, carrying the code).
+        pitloom.messages.CodedValueError: *output_path*, *sbom_path*,
+            *project_dir* or *sbom_basename* is ``""``, or *sbom_basename*
+            is not a plain file name (``option-invalid``), refused first;
+            *wheel_path* cannot be looked at
+            (``file-unreadable``: a directory on its way refuses search), or
+            a URL field of the SBOM holds a credential the run does not
+            accept in the ``refuse`` mode (``credentials-unsafe/refused``;
+            the SBOM at *sbom_path* is
+            checked as given, by ``overrides.credentials``
+            alone, and never rewritten). The wheel is left as it was.
+        pitloom.messages.CodedOSError: The system refused a write
+            (``file-unwritable``): the new wheel (named by its file name;
+            the wheel is left as it was) or the ``-o`` copy at
+            *output_path* (as given), written after the wheel, which then
+            holds the SBOM; or a read of a member of the wheel
+            (``file-unreadable``, an I/O error).
+        OSError: The file itself cannot be opened (its own permissions, a
+            transient I/O error).
     """
     configure_logging()
-    wheel_obj = Path(wheel_path).resolve()
-    wheel_metadata, _ = read_wheel(wheel_obj)
+    refuse_empty_output(output_path)
+    require_path_argument(wheel_path, "wheel_path")
+    # An empty option, as --sbom '' or --project-dir '' is: never read as ".".
+    for name, value in (("sbom_path", sbom_path), ("project_dir", project_dir)):
+        if value is not None:
+            refuse_empty_path(value, name)
+    sbom_basename = checked_embed_basename(sbom_basename)
+    require_wheel_file(wheel_path)
+    # Not resolved: a symlink's name is the one judged, and the one the
+    # embed reports; ``embed_sbom_in_wheel`` resolves to write.
+    wheel_obj = Path(wheel_path).absolute()
     eff_overrides = overrides if overrides is not None else ConfigOverrides()
+    if allow_mismatch and sbom_path is None:
+        warn_mismatch_flag(wheel_obj.name, file_cache)
+    if sbom_path is None:
+        # Fails on a declared-but-bad registry before the wheel is read. An
+        # external SBOM never touches the registry, so only without
+        # *sbom_path*. The resolved registry replaces *id_registry*, so
+        # _generate_embed_sbom_json() does not load the file again.
+        id_registry = _resolve_embed_registry(
+            project_dir, pitloom_config, id_registry, eff_overrides.credentials
+        )
+    # Before the SBOM is generated: that may run a build.
+    refuse_unembeddable_wheel(wheel_obj, allow_signed_wheel)
+    # The wheel's split Author-email is warned about only where its authors
+    # are used.
+    author_splits: list[AuthorSplit] = []
+    wheel_metadata, wheel_files = read_wheel(
+        wheel_obj, author_splits=author_splits, describe=sbom_path is None
+    )
 
-    sbom_json, eff_basename = _generate_embed_sbom_json(
+    sbom_json, eff_basename, creation_datetime = _generate_embed_sbom_json(
         wheel_metadata,
+        wheel_path=wheel_obj,
         project_dir=project_dir,
         pitloom_config=pitloom_config,
         sbom_path=sbom_path,
         sbom_basename=sbom_basename,
         creation_metadata=creation_metadata,
-        registry=registry,
+        id_registry=id_registry,
         overrides=eff_overrides,
         file_cache=file_cache,
+        author_splits=author_splits,
     )
     if sbom_path is not None:
-        # wheel_metadata.name defaults to the sentinel "unknown" (never
-        # None) when METADATA has no Name header -- comparing that
-        # placeholder against the SBOM would either report a bogus
-        # mismatch or silently "match" an SBOM literally named "unknown".
-        # `provenance` only gains a "name"/"version" key when a real
-        # header was found (see `_populate_metadata_from_email`), so it's
-        # the correct signal for "was this field actually present" --
-        # the same real-None-on-missing semantics `read_wheel_name_version`
-        # (verify-wheel's own path) already has.
-        wheel_name = (
-            wheel_metadata.name if "name" in wheel_metadata.provenance else None
-        )
-        wheel_version = (
-            wheel_metadata.version if "version" in wheel_metadata.provenance else None
-        )
+        # The headers as verify-wheel reads them (read_wheel() keeps no
+        # placeholder name), so both judge one METADATA alike; not reported
+        # again.
         _enforce_sbom_name_version(
             wheel_obj.name,
-            wheel_name,
-            wheel_version,
+            read_wheel_name_version_from_path(wheel_obj),
             sbom_json,
             allow_mismatch=allow_mismatch,
         )
+        warn_other_hashes(
+            log,
+            wheel_obj.name,
+            files_with_other_hashes(sbom_json.encode("utf-8"), wheel_files),
+        )
+    # The identity just read goes down, so the embed does not read (and warn
+    # about) the same METADATA again.
     res_path, arcname, removed_arcnames, timestamp_floored = embed_sbom_in_wheel(
-        wheel_obj, sbom_json, sbom_filename=embed_filename(eff_basename)
+        wheel_obj,
+        sbom_json,
+        sbom_filename=embed_filename(
+            eff_basename, embedded_extension(sbom_json.encode("utf-8"))
+        ),
+        identity=wheel_identity(wheel_metadata),
+        allow_signed_wheel=allow_signed_wheel,
+        creation_datetime=creation_datetime,
     )
 
-    if output_path is not None:
-        write_text_lf(output_path, sbom_json)
+    with embed_kept_on_failure(log, wheel_obj.name):
+        write_sbom_output(sbom_json, output_path)
 
     return res_path, arcname, sbom_json, removed_arcnames, timestamp_floored
-
-
-def _settle_build_options(
-    build_options: BuildOptions,
-    file_cache: EmbedFileCache | None,
-    subject: object,
-    reason: str | None = None,
-) -> BuildOptions:
-    """Settle *build_options* for one wheel: once per batch through
-    *file_cache* when given (see :meth:`EmbedFileCache.settle`), else
-    right here."""
-    if file_cache is not None:
-        return file_cache.settle(build_options, subject, reason)
-    if reason is None:
-        return build_options.settle(subject)
-    return build_options.settle_not_applicable(subject, reason)
-
-
-def _settle_embed_options(
-    kind: str,
-    subject: object,
-    given: dict[str, object],
-    overrides: ConfigOverrides,
-    file_cache: EmbedFileCache | None,
-) -> ConfigOverrides:
-    """Warn about every option in *given* that *kind* cannot use, and
-    normalise the byte cap -- once per batch through *file_cache* when
-    given, so a batch warns once, as :meth:`EmbedFileCache.settle` does for
-    the build flags. Returns *overrides* with the cap normalised, so the
-    per-wheel :func:`apply_overrides` finds nothing left to warn about."""
-    given_names = frozenset(name for name, value in given.items() if value is not None)
-
-    def settle() -> None:
-        settle_inert(kind, subject, given)
-
-    def normalise() -> int | None:
-        value = overrides.max_source_metadata_bytes
-        if value is None or "max_source_metadata_bytes" in INERT[kind]:
-            return None  # an inert cap warned above; no second warning
-        return normalize_max_source_metadata_bytes(value)
-
-    if file_cache is None:
-        settle()
-        cap = normalise()
-    else:
-        file_cache.once(("inert", kind, given_names), settle)
-        cap = file_cache.once(
-            ("max_source_metadata_bytes", overrides.max_source_metadata_bytes),
-            normalise,
-        )
-    return dataclasses.replace(overrides, max_source_metadata_bytes=cap)
-
-
-# pylint: disable=too-many-arguments
-def _generate_embed_sbom_json(
-    wheel_metadata: ProjectMetadata,
-    *,
-    project_dir: Path | str | None,
-    pitloom_config: PitloomConfig | None,
-    sbom_path: Path | str | None,
-    sbom_basename: str | None,
-    creation_metadata: CreationMetadata | None,
-    registry: str | Path | IdRegistry | None,
-    overrides: ConfigOverrides,
-    file_cache: EmbedFileCache | None = None,
-) -> tuple[str, str | None]:
-    """Resolve the SBOM JSON to embed and its effective basename.
-
-    *file_cache*: see :func:`embed_wheel_sbom`'s own docstring -- passed
-    through unchanged to :func:`_build_sbom_from_project_and_wheel`,
-    the only branch below that reaches file discovery at all.
-    """
-    given = {
-        **{
-            field.name: getattr(overrides, field.name)
-            for field in dataclasses.fields(ConfigOverrides)
-        },
-        "registry": registry,
-        "creation_metadata": creation_metadata,
-        "pitloom_config": pitloom_config,
-        "project_dir": project_dir,
-    }
-    if sbom_path is not None:
-        _settle_build_options(
-            overrides.build_options,
-            file_cache,
-            wheel_metadata.name,
-            EXTERNAL_SBOM_REASON,
-        )
-        _settle_embed_options(
-            EMBED_SBOM, wheel_metadata.name, given, overrides, file_cache
-        )
-        return Path(sbom_path).read_text(encoding="utf-8"), sbom_basename
-
-    if project_dir is None:
-        _settle_build_options(
-            overrides.build_options,
-            file_cache,
-            wheel_metadata.name,
-            NO_PROJECT_DIR_REASON,
-        )
-        overrides = _settle_embed_options(
-            EMBED_STANDALONE, wheel_metadata.name, given, overrides, file_cache
-        )
-        cfg = resolve_standalone_config(pitloom_config, overrides)
-        sbom_json = _build_sbom_standalone_wheel(
-            wheel_metadata,
-            cfg,
-            creation_metadata or cfg.creation_metadata,
-            resolve_explicit_registry(registry, cfg.ids_file),
-        )
-        return sbom_json, sbom_basename or cfg.sbom_basename
-
-    proj_root = Path(project_dir).resolve()
-    # This is the one branch that reaches file discovery, so settle a
-    # stray no_isolation/timeout (and warn about it) before the
-    # project-config read below -- a direct embed_wheel_sbom() caller
-    # that didn't already settle upstream still gets the warning first,
-    # ahead of any config-parse WARNING: that read can produce.
-    settle, reason = target_settle_plan(proj_root)
-    settled_build_options = (
-        _settle_build_options(overrides.build_options, file_cache, proj_root, reason)
-        if settle
-        else overrides.build_options
-    )
-    if pitloom_config is None:
-        # Only [tool.pitloom] config is used here -- skip the lock/pin
-        # cascade (embed-wheel is build-stage; a source-stage lock file's
-        # resolved dependencies must never leak into an embedded SBOM) and
-        # skip in-tree installed-metadata resolution (same build-stage
-        # rationale, and this caller discards the metadata anyway).
-        _, cfg, _ = read_project(
-            proj_root,
-            include_locked_dependencies=False,
-            include_installed_metadata=False,
-        )
-    else:
-        cfg = pitloom_config
-
-    overrides = _settle_embed_options(
-        EMBED_PROJECT, proj_root, given, overrides, file_cache
-    )
-    cfg = apply_overrides(cfg, overrides)
-    sbom_json = _build_sbom_from_project_and_wheel(
-        proj_root,
-        wheel_metadata,
-        cfg,
-        resolve_registry(proj_root, registry if registry is not None else cfg.ids_file),
-        creation_metadata or cfg.creation_metadata,
-        build_options=settled_build_options,
-        file_cache=file_cache,
-    )
-    return sbom_json, sbom_basename or cfg.sbom_basename
-
-
-def _build_sbom_standalone_wheel(
-    wheel_metadata: ProjectMetadata,
-    cfg: PitloomConfig,
-    creation_metadata: CreationMetadata,
-    registry: IdRegistry | None,
-) -> str:
-    """Build the SBOM for a wheel embedded with no source project directory.
-
-    *cfg* holds only explicit settings (an explicitly named config and the
-    per-run overrides); nothing is borrowed from the current directory.
-    """
-    doc = DocumentModel(
-        project=wheel_metadata,
-        creation_metadata=creation_metadata,
-        ai_models=[],
-        phantom_dependencies=find_phantom_dependencies(wheel_metadata.files),
-    )
-    exporter = assemble_spdx3(
-        doc,
-        merkle_root=None,
-        sbom_type=spdx3.software_SbomType.analyzed,
-        registry=registry,
-        **cfg.assemble_options,
-    )
-    return exporter.to_json(pretty=False)

@@ -19,26 +19,44 @@ layer that drops a parameter warns about it, and a parameter its callee
 accepts is left for the callee to settle.
 
 No leading underscore: imported by :mod:`pitloom.assemble`,
-:mod:`pitloom.embed` and :mod:`pitloom.cli`.
+:mod:`pitloom._embed_generate`, :mod:`pitloom.cli` and
+:mod:`pitloom.extract.scanner`.
 
-See also: :mod:`pitloom.core.no_effect` (the message shape) and
-:mod:`pitloom.core.build_options` (the same idea for the build flags).
+See also: :mod:`pitloom.core.no_effect` (the message shape),
+:mod:`pitloom.core.build_options` (the same idea for the build flags) and
+:mod:`pitloom.core._inert_config_keys` (the ``[tool.pitloom]`` keys a
+surface cannot act on; re-exported here).
 """
 
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Mapping
-from typing import Any
+import logging
+import os
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
+from pitloom.core._inert_config_keys import configured_options, overridden_by_flags
 from pitloom.core.build_options import EXTERNAL_SBOM_REASON, NO_PROJECT_DIR_REASON
-from pitloom.core.no_effect import INERT_LOG_PREFIX, warn_no_effect
+from pitloom.core.internal_error import InternalError
+from pitloom.core.no_effect import warn_no_effect
+from pitloom.core.option_names import PARAM_TO_FLAG, option_name
+
+if TYPE_CHECKING:
+    from pitloom.core.config import PitloomConfig
 
 # Target kinds. One kind per distinct set of options a target can act on.
 PROJECT = "project"
 SDIST = "sdist"
 WHEEL = "wheel"
 ENV = "env"
+GIT = "git"
+#: An AI model file at a Git URL (the file it names, or its folder's one).
+GIT_MODEL = "git_model"
+#: The wheel, or the sdist, of a release named by a PyPI URL.
+PYPI_WHEEL = "pypi_wheel"
+PYPI_SDIST = "pypi_sdist"
 MODEL_FILE = "model_file"
 HF = "hf"
 ENRICH = "enrich"
@@ -46,52 +64,75 @@ ENRICH_STANDALONE = "enrich_standalone"
 EMBED_PROJECT = "embed_project"
 EMBED_STANDALONE = "embed_standalone"
 EMBED_SBOM = "embed_sbom"
-
-#: Library parameter name -> the CLI spelling a warning names. A
-#: ``BooleanOptionalAction`` flag names both spellings, since either one
-#: may be the one given.
-PARAM_TO_FLAG: dict[str, str] = {
-    "pretty": "--pretty/--no-pretty",
-    "describe_relationship": "--describe-relationship/--no-describe-relationship",
-    "enrich": "--enrich/--no-enrich",
-    "extract_file_header": "--extract-file-header/--no-extract-file-header",
-    "content_type": "--content-type/--no-content-type",
-    "content_type_method": "--content-type-method",
-    "max_source_metadata_bytes": "--max-source-metadata-bytes",
-    "offline": "--offline/--no-offline",
-    "use_lockfile": "--use-lockfile/--no-use-lockfile",
-    "registry": "--registry",
-    "update_registry": "--update-registry/--no-update-registry",
-    "creation_metadata": "--creator-*/--creation-*",
-    "pitloom_config": "--config",
-    "project_dir": "--project-dir",
-}
+HOOK = "hook"
 
 _NO_FILE_SCAN = (
-    "for this target (file headers and content types are read from a "
-    "project directory only)"
+    "for this target (file headers are read, and content types detected, in "
+    "a project directory only)"
 )
 _SDIST_FILE_SCAN = (
     "for an sdist archive target (files come from the archive's own listing)"
 )
 _SDIST_NO_MODELS = (
-    "for an sdist archive target (AI models are scanned in a project directory only)"
+    "for an sdist archive target (AI models are scanned in a project directory "
+    "or a wheel only)"
+)
+_SDIST_NO_ENRICH = (
+    "for an sdist archive target (AI models are enriched in a project directory only)"
+)
+_WHEEL_NO_ENRICH = (
+    "for a wheel target (its AI models are not enriched: no README or "
+    "model card is read from an archive)"
+)
+_ENV_NO_MODEL_SCAN = (
+    "for an installed environment (AI model files are not scanned here yet)"
+)
+_MODEL_NO_USAGE = "for a model target (there are no Python files here to reference it)"
+_FRAGMENT_NO_USAGE = (
+    "for an enrichment fragment (scan usage when generating the base SBOM instead)"
 )
 _NO_MODELS = "for this target (it has no AI models to enrich)"
+_NO_KIT = (
+    "for this target (the Model Provenance Kit is run on the AI models of a "
+    "local project or on a local model file only)"
+)
+_HF_NO_SCAN = (
+    "for a Hugging Face model (the Model Provenance Kit is run on a local "
+    "model directory only)"
+)
+_GIT_NO_SCAN = (
+    "for a Git URL target (the Model Provenance Kit would load the weights of "
+    "an untrusted clone; run it on a local copy you trust)"
+)
 _NO_LOCKFILE = (
     "for this target (no lock-file concept applies to env/wheel/"
     "model-file/Hugging-Face targets)"
 )
-_SDIST_NO_LOCKFILE = (
-    "for an sdist archive target (no lock/pin cascade support for archives yet)"
+_SDIST_NO_LOCKFILE = "for an sdist archive target (an archive has no lock/pin cascade)"
+_FRAGMENT_NO_LOCKFILE = (
+    "without {enrich_project_dir} (no base document identity is computed)"
 )
-_FRAGMENT_NO_LOCKFILE = "without --project-dir (no base document identity is computed)"
 _NO_HARVEST = "for this target (it never writes ids back to a registry)"
 _MODEL_NO_DEPENDENCIES = (
     "for a model file (no files or dependencies here for a content-type "
     "method to steer)"
 )
-_MODEL_NO_NETWORK = "for a local model file (nothing here uses the network)"
+_MODEL_NO_CONCLUSION = (
+    "for a model (its licence is recorded as declared, and none is concluded)"
+)
+_MODEL_NO_DEPENDENCY_FILES = "for a model (it has no dependencies)"
+#: Said only when no provenance scan is on: the kit may ask the Hub.
+_MODEL_NO_NETWORK = (
+    "for a local model file without a provenance scan (nothing else here "
+    "uses the network)"
+)
+#: The same for a target whose SBOM has a run record: ``offline`` is kept
+#: there (:mod:`pitloom.assemble._model_generator`), as no network is also
+#: what happened.
+_MODEL_NO_NETWORK_RECORDED = (
+    "for a local model file without a provenance scan, except in the run "
+    "record (nothing else here uses the network)"
+)
 _HF_NO_REGISTRY = "for a Hugging Face model (its ids are not looked up in a registry)"
 _HF_NO_LOCAL_ENRICH = (
     "for a Hugging Face model (its model card is already parsed natively)"
@@ -110,73 +151,168 @@ _EMBED_NO_DESCRIBE = (
     "for a wheel-embedded SBOM (relationship descriptions are not embedded)"
 )
 
+_HOOK_NO_DESCRIBE = (
+    "for the Hatchling build hook (relationship descriptions are not written)"
+)
+_HOOK_NO_HARVEST = (
+    "for the Hatchling build hook (a build never writes ids back to the source tree)"
+)
+
+_NOT_A_WHEEL = "for this target (it reads AI model files from a built wheel only)"
+_NO_READER_GATE = (
+    "for this target (it lifts the reader gate of a built wheel or of a Git "
+    "URL's clone only)"
+)
+_PROJECT_IS_DIR = (
+    "for a project directory target (its files are keyed below that directory)"
+)
+_GIT_PROJECT_DIR = "for a remote repository (its checkout is the project directory)"
+_PYPI_PROJECT_DIR = (
+    "for a PyPI URL target (the file was not built from a directory here)"
+)
+_NOT_A_DOWNLOAD = (
+    "for this target (only a PyPI URL, a Git URL or a Hugging Face target downloads)"
+)
+_NOT_AN_ARCHIVE = (
+    "for this target (it keys the files of an sdist or a wheel below their "
+    "project directory only)"
+)
+_EMBED_PROJECT_MODELS = (
+    "with {project_dir} (AI models are read from the project, not the wheel)"
+)
+
 _FILE_SCAN = ("extract_file_header", "content_type")
+#: The options that steer only the scan of AI model files inside a wheel.
+_WHEEL_MODEL_SCAN = ("trust_model_files", "max_model_extract_bytes")
+_NO_EXTRACT_ROW = {"max_model_extract_bytes": _NOT_A_WHEEL}
+_NO_GATE_ROW = {"trust_model_files": _NO_READER_GATE}
+_NOT_A_WHEEL_ROW = {**_NO_GATE_ROW, **_NO_EXTRACT_ROW}
+#: The licence settings act on a concluded licence and on a dependency; a
+#: model has neither.
+_MODEL_LICENCE_ROW = {
+    "license_variant": _MODEL_NO_CONCLUSION,
+    "read_dependency_license_files": _MODEL_NO_DEPENDENCY_FILES,
+}
 #: Options no wheel-embedded SBOM can use, however it is embedded
 #: (``embed-wheel`` or ``wheel --embed``).
 _EMBED_COMMON: dict[str, str] = {
     "pretty": _EMBED_CANONICAL,
     "describe_relationship": _EMBED_NO_DESCRIBE,
-    "update_registry": _NO_HARVEST,
+    "update_id_registry": _NO_HARVEST,
 }
+#: A model file read on its own, local or in a Git URL's clone (the gate of
+#: the clone's file is lifted by ``trust_model_files``, so it is not here).
 _MODEL_FILE_ROW: dict[str, str] = {
+    **_NO_EXTRACT_ROW,
     **dict.fromkeys(_FILE_SCAN, _NO_FILE_SCAN),
-    "content_type_method": _MODEL_NO_DEPENDENCIES,
-    "update_registry": _NO_HARVEST,
+    "content_type_detector": _MODEL_NO_DEPENDENCIES,
+    **_MODEL_LICENCE_ROW,
+    "scan_model_usage": _MODEL_NO_USAGE,
+    "update_id_registry": _NO_HARVEST,
 }
 
 _ENRICH_ROW: dict[str, str] = {
+    **_NOT_A_WHEEL_ROW,
     **dict.fromkeys(_FILE_SCAN, _NO_FILE_SCAN),
     "describe_relationship": _FRAGMENT_NO_DESCRIBE,
-    "content_type_method": _MODEL_NO_DEPENDENCIES,
+    "content_type_detector": _MODEL_NO_DEPENDENCIES,
+    **_MODEL_LICENCE_ROW,
     "max_source_metadata_bytes": _FRAGMENT_NO_SOURCE_METADATA,
-    "update_registry": _NO_HARVEST,
+    "scan_model_usage": _FRAGMENT_NO_USAGE,
+    "update_id_registry": _NO_HARVEST,
+    "offline": _MODEL_NO_NETWORK,
 }
 
-#: Target kind -> {parameter: reason it has no effect there}.
-INERT: dict[str, dict[str, str]] = {
-    PROJECT: {},
-    SDIST: {
-        **dict.fromkeys(_FILE_SCAN, _SDIST_FILE_SCAN),
-        "enrich": _SDIST_NO_MODELS,
-        "use_lockfile": _SDIST_NO_LOCKFILE,
+_SDIST_ROW: dict[str, str] = {
+    **_NOT_A_WHEEL_ROW,
+    **dict.fromkeys(_FILE_SCAN, _SDIST_FILE_SCAN),
+    "enrich": _SDIST_NO_ENRICH,
+    "provenance_scan": _SDIST_NO_ENRICH,
+    "scan_model_usage": _SDIST_NO_MODELS,
+    "use_lockfile": _SDIST_NO_LOCKFILE,
+}
+_WHEEL_ROW: dict[str, str] = {
+    **dict.fromkeys(_FILE_SCAN, _NO_FILE_SCAN),
+    "enrich": _WHEEL_NO_ENRICH,
+    "provenance_scan": _NO_KIT,
+    "use_lockfile": _NO_LOCKFILE,
+}
+
+#: :data:`INERT` but the download cap's entries.
+_ROWS: dict[str, dict[str, str]] = {
+    PROJECT: {**_NOT_A_WHEEL_ROW, "project_dir": _PROJECT_IS_DIR},
+    GIT: {
+        **_NO_EXTRACT_ROW,
+        "project_dir": _GIT_PROJECT_DIR,
+        "provenance_scan": _GIT_NO_SCAN,
     },
-    WHEEL: {
-        **dict.fromkeys(_FILE_SCAN, _NO_FILE_SCAN),
-        "enrich": _NO_MODELS,
-        "use_lockfile": _NO_LOCKFILE,
-    },
+    SDIST: _SDIST_ROW,
+    WHEEL: _WHEEL_ROW,
+    # A downloaded file is read as the local one; only the cap is its own.
+    PYPI_WHEEL: {**_WHEEL_ROW, "project_dir": _PYPI_PROJECT_DIR},
+    PYPI_SDIST: {**_SDIST_ROW, "project_dir": _PYPI_PROJECT_DIR},
     ENV: {
+        **_NOT_A_WHEEL_ROW,
         **dict.fromkeys(_FILE_SCAN, _NO_FILE_SCAN),
         "enrich": _NO_MODELS,
+        "provenance_scan": _NO_MODELS,
+        "scan_model_usage": _ENV_NO_MODEL_SCAN,
         "use_lockfile": _NO_LOCKFILE,
+        "project_dir": _NOT_AN_ARCHIVE,
     },
     MODEL_FILE: {
         **_MODEL_FILE_ROW,
-        "offline": _MODEL_NO_NETWORK,
+        **_NO_GATE_ROW,
+        "offline": _MODEL_NO_NETWORK_RECORDED,
         "use_lockfile": _NO_LOCKFILE,
+        "project_dir": _NOT_AN_ARCHIVE,
+    },
+    # The fetch consumes offline; the folder is no project of its own.
+    GIT_MODEL: {
+        **_MODEL_FILE_ROW,
+        "provenance_scan": _GIT_NO_SCAN,
+        "use_lockfile": _NO_LOCKFILE,
+        "project_dir": _NOT_AN_ARCHIVE,
     },
     HF: {
         **_MODEL_FILE_ROW,
+        **_NO_GATE_ROW,
         "enrich": _HF_NO_LOCAL_ENRICH,
-        "registry": _HF_NO_REGISTRY,
+        "provenance_scan": _HF_NO_SCAN,
+        "id_registry": _HF_NO_REGISTRY,
         "use_lockfile": _NO_LOCKFILE,
+        "project_dir": _NOT_AN_ARCHIVE,
     },
     ENRICH: _ENRICH_ROW,
     ENRICH_STANDALONE: {**_ENRICH_ROW, "use_lockfile": _FRAGMENT_NO_LOCKFILE},
-    EMBED_PROJECT: dict(_EMBED_COMMON),
+    HOOK: {
+        "describe_relationship": _HOOK_NO_DESCRIBE,
+        "update_id_registry": _HOOK_NO_HARVEST,
+    },
+    EMBED_PROJECT: {
+        **_EMBED_COMMON,
+        "trust_model_files": _EMBED_PROJECT_MODELS,
+        "max_model_extract_bytes": _EMBED_PROJECT_MODELS,
+    },
     EMBED_STANDALONE: {
         **_EMBED_COMMON,
-        **dict.fromkeys((*_FILE_SCAN, "enrich"), NO_PROJECT_DIR_REASON),
+        **dict.fromkeys(
+            (*_FILE_SCAN, "enrich", "provenance_scan"), NO_PROJECT_DIR_REASON
+        ),
     },
     EMBED_SBOM: {
         **dict.fromkeys(
             (
                 *_FILE_SCAN,
                 "enrich",
-                "content_type_method",
+                "provenance_scan",
+                "scan_model_usage",
+                *_WHEEL_MODEL_SCAN,
+                "content_type_detector",
+                *_MODEL_LICENCE_ROW,
                 "max_source_metadata_bytes",
                 "offline",
-                "registry",
+                "id_registry",
                 "creation_metadata",
                 "pitloom_config",
                 "project_dir",
@@ -190,21 +326,54 @@ INERT: dict[str, dict[str, str]] = {
 }
 
 
+#: The target kinds a fetch caps (``max_download_bytes``): a PyPI URL's
+#: download, a Git URL's checkout, a Hugging Face repository's files.
+_DOWNLOADS = (PYPI_WHEEL, PYPI_SDIST, GIT, GIT_MODEL, HF)
+
+#: Target kind -> {parameter: reason it has no effect there}. Only a PyPI
+#: URL, a Git URL or a Hugging Face target downloads: the download cap is
+#: inert for every other but the hook, which has no flag and settles only
+#: :func:`configured_options` (no cap among them).
+INERT: dict[str, dict[str, str]] = {
+    kind: (
+        row
+        if kind in (*_DOWNLOADS, HOOK)
+        else {**row, "max_download_bytes": _NOT_A_DOWNLOAD}
+    )
+    for kind, row in _ROWS.items()
+}
+
 #: The parameters of :data:`_EMBED_COMMON`, for a caller that embeds by
 #: another route than :func:`pitloom.embed.embed_wheel_sbom`.
 EMBEDDED_SBOM_PARAMS = tuple(_EMBED_COMMON)
 
 
+def project_target_kind(target: Path) -> str:
+    """:data:`SDIST` for an archive *target* of the project generator, else
+    :data:`PROJECT` (a directory, or nothing: the caller says it is
+    missing). ``os.path.isfile``, which never raises (a name too long
+    raises from ``Path.is_file`` on Python 3.10-3.13)."""
+    return SDIST if os.path.isfile(target) else PROJECT
+
+
 def settle_inert(
-    kind: str, subject: object, given: Mapping[str, object]
+    kind: str,
+    subject: object,
+    given: Mapping[str, object],
+    *,
+    configured: bool = False,
 ) -> frozenset[str]:
     """Warn once per parameter in *given* that *kind* cannot act on, and
-    return their names so the caller drops them.
+    return their names so the caller drops them, each named as the surface
+    that runs spells it (:func:`~pitloom.core.option_names.option_name`).
+    *configured*: *given* holds ``[tool.pitloom]`` keys
+    (:func:`configured_options`), said at ``INFO`` and named by their TOML key,
+    not options the caller gave (a ``WARNING``).
 
     A value of ``None`` means "not given" and is skipped; ``False`` and
-    ``0`` are explicit choices and count (AGENTS.md's ``None`` vs empty
-    rule). Within one call, warnings follow :data:`PARAM_TO_FLAG` order, so
-    the output does not depend on the caller's mapping order; options
+    ``0`` are explicit choices and count (AGENTS.md's ``None``/absent vs
+    ``[]``/``{}`` rule). Within one call, warnings follow :data:`PARAM_TO_FLAG`
+    order, so the output does not depend on the caller's mapping order; options
     settled by different layers (see :func:`forward_options`) warn in
     layer order.
 
@@ -218,8 +387,25 @@ def settle_inert(
         if param in row and given.get(param) is not None
     ]
     for param in inert:
-        warn_no_effect(INERT_LOG_PREFIX, subject, (PARAM_TO_FLAG[param],), row[param])
+        warn_no_effect(
+            subject,
+            (option_name(param, configured=configured),),
+            row[param],
+            level=logging.INFO if configured else logging.WARNING,
+        )
     return frozenset(inert)
+
+
+def settle_configured(
+    kind: str, subject: object, config: PitloomConfig, given: Iterable[str] = ()
+) -> PitloomConfig:
+    """One ``INFO:`` per :func:`configured_options` key of *config* that
+    *kind* cannot act on, but one whose option is in *given*: that option wins
+    over the key, and has its own ``WARNING:``. Returns *config* without
+    those keys, for a callee that would note them again."""
+    config = overridden_by_flags(config, given)
+    noted = settle_inert(kind, subject, configured_options(config), configured=True)
+    return overridden_by_flags(config, noted)
 
 
 def forward_options(
@@ -235,10 +421,13 @@ def forward_options(
     layer that drops an option is always the one that warns about it, and
     one the callee accepts is left for the callee's own settling: every
     ignored option is reported exactly once however many layers it
-    crosses.
+    crosses. A key of the forwarded ``pitloom_config`` whose option is settled
+    here is taken out of it (:func:`overridden_by_flags`), so the callee does
+    not note the key too.
 
     Raises:
-        ValueError: *callee* does not accept a given option that
+        pitloom.core.internal_error.InternalError: *callee* does not
+            accept a given option that
             :data:`INERT` does not declare inert for *kind* -- it would be
             dropped without a word, so this is a wiring bug, not user
             error. An option left ``None`` was not given and is dropped
@@ -255,11 +444,14 @@ def forward_options(
         if value is not None and name not in INERT[kind]
     )
     if undeclared:
-        raise ValueError(
+        raise InternalError(
             f"{getattr(callee, '__name__', callee)}() does not accept "
             f"{', '.join(undeclared)}, which INERT[{kind!r}] does not declare"
         )
-    settle_inert(kind, subject, dropped)
+    settled = settle_inert(kind, subject, dropped)
+    config = forwarded.get("pitloom_config")
+    if config is not None:
+        forwarded["pitloom_config"] = overridden_by_flags(config, settled)
     return forwarded
 
 
@@ -271,13 +463,22 @@ __all__ = [
     "ENRICH",
     "ENRICH_STANDALONE",
     "ENV",
+    "GIT",
+    "GIT_MODEL",
     "HF",
+    "HOOK",
     "INERT",
     "MODEL_FILE",
     "PARAM_TO_FLAG",
     "PROJECT",
+    "PYPI_SDIST",
+    "PYPI_WHEEL",
     "SDIST",
     "WHEEL",
+    "configured_options",
     "forward_options",
+    "overridden_by_flags",
+    "project_target_kind",
+    "settle_configured",
     "settle_inert",
 ]

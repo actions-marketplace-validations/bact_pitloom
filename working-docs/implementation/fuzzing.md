@@ -1,6 +1,6 @@
 ---
 Created: 2026-08-18
-Last-Modified: 2026-08-18
+Last-Modified: 2026-11-05
 SPDX-FileCopyrightText: 2026-present Arthit Suriyawongkul
 SPDX-FileType: DOCUMENTATION
 SPDX-License-Identifier: CC0-1.0
@@ -13,19 +13,20 @@ least one dynamic analysis tool be applied to any proposed major
 production release ... before its release." See `fuzz/README.md` for
 how to actually run the harnesses this doc explains the *why* behind.
 
-## Scope: two targets, not more
+## Scope: three targets, not more
 
 Pitloom has several untrusted-input parsing boundaries (AI model file
 formats, license expressions, `pyproject.toml`/`setup.cfg` parsing,
 wheel/zip archive contents). Fuzzing all of them would be the most
 thorough option, but harness-writing and triage time scale with target
 count, and this is a SUGGESTED (not MUST) criterion for a
-single-maintainer project. Scoped to the two highest-value, lowest-harness-complexity
-targets:
+single-maintainer project. Scoped to the targets with the highest value and
+the lowest harness complexity:
 
-- **License expression normalization**
-  (`pitloom.extract._license.normalize_license_expression`) -- pure
-  string in, string out, no filesystem/network. By its own contract it
+- **License expression normalisation**
+  (`pitloom.extract._license.classify_license`, which replaced
+  `normalize_license_expression`) -- pure string in, string out, no
+  filesystem/network. By its own contract it
   never raises for any input, so the harness needs no expected-exception
   allowlist at all -- the simplest possible target.
 - **GGUF header parsing** (`pitloom.extract.ai_model.gguf.read_gguf`) --
@@ -36,6 +37,23 @@ targets:
   interesting code (`GGUFReader` takes a bare file path, no wrapping
   container format to construct first, unlike e.g. Safetensors' header
   framing or a wheel's ZIP structure).
+- **CRFsuite header and labels**
+  (`pitloom.extract.ai_model.formats.crfsuite.read_crfsuite`) -- added
+  with CRFsuite support because, unlike GGUF, the parser is Pitloom's own
+  code (stdlib `struct`, no third-party reader), so every offset and
+  length check in it is Pitloom's to get right; CRFsuite itself checks
+  almost none and segfaults on bad offsets. In memory, no temp file;
+  besides the `FormatError` contract it asserts the read budget
+  (`max_crfsuite_labels_chunk_bytes + 108` bytes). CI seeds it with the CRFsuite
+  fixtures. A scratch differential run before it landed (about 223,000
+  mutations of the fixtures and five PyThaiNLP models, labels compared
+  with python-crfsuite in a subprocess) found no escaping exception and
+  no read over budget, but one divergence: CRFsuite sizes the labels
+  backward array from the 256 hash-table counts, not the CQDB header, so
+  a file with a short count read fine in Pitloom while CRFsuite returned
+  heap garbage or crashed. The seeded loop in
+  `tests/extract/ai_model/formats/test_crfsuite_adversarial.py` keeps
+  the error-class invariant in every test run.
 
 Other parsers remain candidates for a future scope expansion but aren't
 in it now -- see `fuzz/README.md`'s "Adding a new target" for the shape
@@ -71,23 +89,25 @@ worth building preemptively now.
 
 ## First run found a real bug
 
-Before any CI wiring existed, a 50-iteration hand-picked probe plus a
-short random-bytes smoke pass (plain Python, not Atheris -- Atheris
-itself doesn't build on this maintainer's macOS dev machine; see
-`fuzz/README.md`'s platform note) against the license-expression
-harness found a genuine crash within seconds: a lone `)` (and several
-related unbalanced-paren shapes) made the third-party `py-spdx-license`
-parser raise `IndexError` from deep in its own parser-stack reduction
-logic, instead of its documented `ParseError`. `normalize_license_expression`
-only caught `ParseError`, so the `IndexError` escaped, breaking the
-function's own "never raises" contract.
+Before any CI wiring existed, a 50-iteration hand-picked probe plus a short
+random-bytes smoke pass (plain Python, not Atheris -- Atheris itself doesn't
+build on this maintainer's macOS dev machine; see `fuzz/README.md`'s platform
+note) against the license-expression harness found a genuine crash within
+seconds: a lone `)` (and several related unbalanced-paren shapes) made the
+third-party `py-spdx-license` parser raise `IndexError` from deep in its own
+parser-stack reduction logic, instead of its documented `ParseError`.
+`normalize_license_expression` (now `classify_license`) only caught
+`ParseError`, so the `IndexError` escaped, breaking the function's own "never
+raises" contract.
 
-Fixed in `pitloom.extract._license.normalize_license_expression` by
+Fixed in `normalize_license_expression` (since folded into `classify_license`) by
 widening the except clause to also catch the generic case (matching the
 same defensive pattern its sibling `canonicalize_license_id` already
 used for its own third-party call), with a regression test in
 `tests/assemble/test_license_normalization.py`
-(`test_normalize_license_expression_unbalanced_close_paren_falls_back`).
+(`test_normalize_license_expression_unbalanced_close_paren_falls_back`;
+now `test_malformed_input_never_raises` in
+`tests/extract/test_license_classify.py`).
 The underlying bug belongs to `py-spdx-license` upstream, not Pitloom --
 this fix is a defensive boundary, not a claim that Pitloom's own logic
 was wrong.

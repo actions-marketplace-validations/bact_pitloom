@@ -6,32 +6,24 @@
 """Extractor for Python project metadata from setup.cfg and setup.py.
 
 Supports setuptools-based projects that declare metadata in ``setup.cfg``
-(configparser format) or ``setup.py`` (AST-parsed).  When both files exist,
-``setup.cfg`` values take precedence, following setuptools conventions.
-
-.. rubric:: Conflict resolution
-
-When multiple sources are present, fields are merged with this priority order
-(highest to lowest):
-
-1. ``pyproject.toml [project]`` -- handled upstream by
-   :func:`~pitloom.extract.project.pyproject.read_pyproject`; merged via
-   :func:`~pitloom.core.project.merge_project_metadata` by the assembler.
-2. ``setup.cfg [metadata]`` / ``[options]``
-3. ``setup.py`` ``setup()`` keyword arguments (AST-extracted literals only)
-
-For each field the highest-priority non-empty value wins; provenance is
-recorded per field so consumers can audit the source.
+(configparser format) or ``setup.py`` (AST-parsed). When both files exist,
+a ``setup()`` keyword overrides the same ``setup.cfg`` option unless empty,
+as setuptools does; :mod:`pitloom.extract.project._setuptools_options` has
+the rule and where Pitloom differs. A ``pyproject.toml [project]`` table is
+read before both, upstream (:func:`~pitloom.extract.project.read_project`).
+Provenance is recorded per field.
 
 .. rubric:: Limitations (static analysis)
 
 - Dynamic values in ``setup.py`` (variables, function calls, conditional
-  expressions) are **not resolvable** -- they are silently skipped.
+  expressions, ``**`` unpacking) are **not resolvable** -- each keyword
+  Pitloom reads is skipped with a ``WARNING:`` and ``setup.cfg``'s value is
+  used.
 - ``version = attr: package.__version__`` in ``setup.cfg`` uses best-effort
   file scanning via AST parsing of the referenced module file.
 - Build-time metadata obtained via PEP 517
   ``prepare_metadata_for_build_wheel`` may differ from statically extracted
-  values.  PEP 517 integration is planned as a future enhancement.
+  values; Pitloom does not call it.
 
 See Also:
     https://setuptools.pypa.io/en/latest/userguide/declarative_config.html
@@ -45,25 +37,46 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from pitloom._toml_io import load_toml_file
 from pitloom.core.config import PitloomConfig
-from pitloom.core.project import ProjectMetadata, merge_project_metadata
-from pitloom.extract._license import (
-    detect_license_for_project,
-    resolve_license_concluded,
-)
-from pitloom.extract._toml_io import TOMLDecodeError, load_toml_file
-from pitloom.extract.project.setuptools_cfg import (
+from pitloom.core.internal_error import reraise_internal
+from pitloom.core.project import ProjectMetadata
+from pitloom.core.quote_source import quote_source
+from pitloom.extract.project._setup_cfg_directives import (
     _DIRECTIVE_RE,
+    _resolve_cfg_version,
+    resolve_attr_directive,
+)
+from pitloom.extract.project._setuptools_build import build_setuptools_project
+from pitloom.extract.project._setuptools_conflicts import (
+    ConflictReport,
+    record_setuptools_conflicts,
+)
+from pitloom.extract.project._setuptools_options import (
+    SetupOptions,
+    option_value,
+    unread_extras,
+)
+from pitloom.extract.project._unresolved_version import setuptools_version_setting
+from pitloom.extract.project.setuptools_cfg import (
     _NoProjectNameError,
     _read_pitloom_config_from_cfg,
-    _resolve_cfg_version,
     _section_dict,
     read_setup_cfg,
+    read_setup_cfg_options,
 )
 from pitloom.extract.project.setuptools_py import (
     _ast_literal,
     _extract_setup_kwargs,
     read_setup_py,
+    read_setup_py_options,
+)
+from pitloom.messages import CodedFileNotFoundError, code_of
+from pitloom.messages.files import FILE_UNREADABLE
+from pitloom.messages.metadata import (
+    PROJECT_NAME_MISSING,
+    SETUPTOOLS_NAME_LINE,
+    relay_coded_warning,
 )
 
 log = logging.getLogger(__name__)
@@ -76,11 +89,14 @@ __all__ = [
     "_read_pitloom_config_from_cfg",
     "_resolve_cfg_version",
     "_section_dict",
+    "backend_identifier",
+    "declared_build_backend",
     "detect_build_backend",
     "read_pyproject_toml",
     "read_setup_cfg",
     "read_setup_py",
     "read_setuptools",
+    "resolve_attr_directive",
 ]
 
 
@@ -93,6 +109,8 @@ _KNOWN_BACKEND_ALIASES = {
     "hatchling": "hatchling",
     "flit_core": "flit",
     "poetry": "poetry",
+    # The plugin's backend is poetry-core's, with the version patched.
+    "poetry_dynamic_versioning": "poetry",
     "pdm": "pdm",
 }
 
@@ -108,17 +126,19 @@ def read_pyproject_toml(project_dir: Path) -> dict[str, object] | None:
     pyproject_path = project_dir / "pyproject.toml"
     try:
         return load_toml_file(pyproject_path)
-    except (OSError, TOMLDecodeError) as exc:
-        log.debug("Failed to parse %s: %s", pyproject_path, exc)
+    # Any ValueError: TOMLDecodeError, bytes that are not UTF-8, an integer over
+    # Python's digit limit; a RecursionError: nesting too deep to parse.
+    except (OSError, ValueError, RecursionError) as exc:
+        reraise_internal(exc)
+        log.debug("Failed to parse %s: %s", quote_source(pyproject_path), exc)
         return None
 
 
 def _detect_setuptools_from_legacy_files(project_dir: Path) -> str | None:
     """``"setuptools"`` when *project_dir* has a ``setup.cfg``/``setup.py``
-    to back it up, else ``None`` -- the shared fallback for every case
-    where no ``build-backend`` value is resolvable from ``pyproject.toml``
-    (absent, unparseable, or present but without a ``build-backend``
-    key)."""
+    to back it up, else ``None`` -- the fallback when ``pyproject.toml``
+    is absent or unparseable, or its ``build-system`` or
+    ``build-backend`` has the wrong shape."""
     if (project_dir / "setup.cfg").exists() or (project_dir / "setup.py").exists():
         return "setuptools"
     return None
@@ -147,12 +167,15 @@ def detect_build_backend(
     lower-case identifier, matched on its top-level module name (the
     part before the first ``.``/``:``) -- not a substring match, so a
     backend like ``"my_setuptools_shim.api"`` is never misdetected as
-    ``"setuptools"``. Falls back to ``"setuptools"`` when ``setup.cfg``
-    or ``setup.py`` exists and no ``build-backend`` value is resolvable
-    -- because ``pyproject.toml`` is entirely absent, because it exists
-    but is unparseable, or because it exists but has no
-    ``build-backend`` key (a legacy PEP 518-only ``[build-system]``
-    declaration, which is still a real setuptools project).
+    ``"setuptools"``.
+
+    A parsed ``pyproject.toml`` with no ``[build-system]`` table, or one
+    without a ``build-backend`` key, is ``"setuptools"``: PEP 517 has
+    build frontends fall back to ``setuptools.build_meta:__legacy__``
+    then. With ``pyproject.toml`` absent or unparseable, a
+    ``build-system`` that is not a table, or a ``build-backend`` that is
+    empty or not a string, a ``setup.cfg``/``setup.py`` makes it
+    ``"setuptools"``, else it is ``None``.
 
     *pyproject_data*, when omitted, is read and parsed here. Pass the
     result of a prior :func:`read_pyproject_toml` call instead when the
@@ -174,92 +197,111 @@ def detect_build_backend(
         if data is None:
             return _detect_setuptools_from_legacy_files(project_dir)
 
-    build_system = data.get("build-system", {})
-    build_backend = ""
-    if isinstance(build_system, dict):
-        raw_backend = build_system.get("build-backend", "")
-        if isinstance(raw_backend, str):
-            build_backend = raw_backend
-    if not build_backend:
-        # PEP 518-only pyproject.toml (no build-backend key) -- still a
-        # real setuptools project if setup.cfg/setup.py back it up, same
-        # fallback as when pyproject.toml is absent entirely.
+    build_system = data.get("build-system")
+    if build_system is None or (
+        isinstance(build_system, dict) and "build-backend" not in build_system
+    ):
+        return "setuptools"
+    build_backend = declared_build_backend(data)
+    if build_backend is None:
         return _detect_setuptools_from_legacy_files(project_dir)
+    return backend_identifier(build_backend)
+
+
+def declared_build_backend(data: dict[str, object]) -> str | None:
+    """*data*'s ``[build-system] build-backend``, or ``None`` when it is
+    absent, empty or not a string."""
+    build_system = data.get("build-system")
+    backend = (
+        build_system.get("build-backend") if isinstance(build_system, dict) else None
+    )
+    return backend if isinstance(backend, str) and backend else None
+
+
+def backend_identifier(build_backend: str) -> str:
+    """The lower-case identifier of *build_backend*, matched on its
+    top-level module name (``poetry.core.masonry.api`` is ``poetry``)."""
     top_level = build_backend.split(":")[0].split(".")[0].lower()
     return _KNOWN_BACKEND_ALIASES.get(top_level, top_level)
+
+
+def _read_cfg_options(
+    project_dir: Path, read_config: bool
+) -> tuple[SetupOptions, PitloomConfig]:
+    try:
+        return read_setup_cfg_options(project_dir, read_config=read_config)
+    except FileNotFoundError:
+        return {}, PitloomConfig()
+
+
+def _read_py_options(project_dir: Path, *, named: bool, quiet: bool) -> SetupOptions:
+    """``setup.py``'s options, or none when it is absent or cannot be read
+    or parsed: a ``WARNING:`` relays why
+    (:func:`~pitloom.messages.metadata.relay_coded_warning`) and the read
+    goes on. Unless ``setup.cfg`` *named* the project, one the system
+    refuses is why nothing does, so its error stands."""
+    try:
+        return read_setup_py_options(project_dir, quiet=quiet)
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        reraise_internal(exc)
+        if not named and code_of(exc) == FILE_UNREADABLE.code:
+            raise
+        relay_coded_warning(log, exc, quiet=quiet)
+        return unread_extras()
 
 
 def read_setuptools(
     project_dir: Path, *, quiet: bool = False, read_config: bool = True
 ) -> tuple[ProjectMetadata, PitloomConfig]:
-    """Read project metadata from ``setup.cfg`` and/or ``setup.py``.
-
-    Merges metadata from both files with ``setup.cfg`` taking precedence
-    over ``setup.py``, following modern setuptools conventions.
+    """Read project metadata from ``setup.cfg`` and/or ``setup.py``, a
+    ``setup()`` keyword overriding the ``setup.cfg`` option as setuptools
+    does (:mod:`pitloom.extract.project._setuptools_options`); a real value
+    overridden is recorded as a conflict.
 
     ``quiet`` suppresses this read's own ``WARNING:`` lines (default
     ``False``) -- for a caller re-reading the same project a second time;
     see :func:`pitloom.extract.project.read_project`'s own ``quiet``.
     Without *read_config*, ``[tool:pitloom]`` is not parsed (see
-    :func:`read_setup_cfg`).
+    :func:`read_setup_cfg`); it is parsed only when ``setup.cfg`` names the
+    project.
+
+    Raises:
+        FileNotFoundError: neither file names the project
+            (``project-name-missing``, a
+            :class:`~pitloom.messages.CodedFileNotFoundError`); a
+            ``setup.py`` that could not be parsed was warned of first.
+        ValueError: ``setup.cfg`` cannot be read or parsed, or cannot name
+            the project where ``setup.py`` cannot be read, or its
+            ``[tool:pitloom]`` settings are invalid: a
+            :class:`~pitloom.messages.CodedValueError`.
     """
-    setup_cfg = project_dir / "setup.cfg"
-    setup_py = project_dir / "setup.py"
-
-    cfg_metadata: ProjectMetadata | None = None
-    cfg_config: PitloomConfig = PitloomConfig()
-    py_metadata: ProjectMetadata | None = None
-
-    if setup_cfg.exists():
-        try:
-            cfg_metadata, cfg_config = read_setup_cfg(
-                project_dir, read_config=read_config
-            )
-        except (FileNotFoundError, _NoProjectNameError):
-            pass
-
-    if setup_py.exists():
-        try:
-            py_metadata, _ = read_setup_py(project_dir, quiet=quiet)
-        except (FileNotFoundError, ValueError):
-            pass
-
-    if cfg_metadata is None and py_metadata is None:
-        raise FileNotFoundError(
-            f"No usable project metadata found in {project_dir}. "
-            "Expected setup.cfg [metadata] name or setup.py setup(name=...)."
+    cfg_options, config = _read_cfg_options(project_dir, read_config)
+    named = bool(option_value(cfg_options, "name"))
+    py_options = _read_py_options(project_dir, named=named, quiet=quiet)
+    metadata, licence_from = build_setuptools_project(
+        cfg_options, py_options, quiet=quiet
+    )
+    if not metadata.name:
+        raise CodedFileNotFoundError(
+            PROJECT_NAME_MISSING, line=SETUPTOOLS_NAME_LINE, dir=project_dir
         )
-
-    if cfg_metadata is not None and py_metadata is not None:
-        metadata = merge_project_metadata(cfg_metadata, py_metadata)
-    elif cfg_metadata is not None:
-        metadata = cfg_metadata
-    else:
-        if py_metadata is None:  # pragma: no cover
-            # Type-narrowing only: the guard above already proved that
-            # when cfg_metadata is None, py_metadata cannot also be None.
-            raise RuntimeError("unreachable: py_metadata must be set here")
-        metadata = py_metadata
-        cfg_config = PitloomConfig()
-
-    metadata = _resolve_setuptools_license(metadata, project_dir)
-    return metadata, cfg_config
-
-
-def _resolve_setuptools_license(
-    metadata: ProjectMetadata, project_dir: Path
-) -> ProjectMetadata:
-    """Apply license resolution to merged setup.cfg/setup.py result."""
-    if metadata.license_name:
-        concluded, concluded_prov = resolve_license_concluded(True, project_dir)
-        if concluded and concluded_prov:
-            metadata.license_concluded = concluded
-            metadata.provenance["license_concluded"] = concluded_prov
-        return metadata
-
-    detected, detected_prov = detect_license_for_project(project_dir)
-    if detected:
-        metadata.license_name = detected
-        if detected_prov:
-            metadata.provenance["license"] = detected_prov
-    return metadata
+    record_setuptools_conflicts(
+        metadata,
+        cfg_options,
+        py_options,
+        ConflictReport(str(project_dir), quiet),
+        licence_from=licence_from,
+    )
+    metadata.version_placeholder_files = tuple(
+        str(project_dir / file) for file in metadata.version_placeholder_files
+    )
+    if not metadata.version:
+        stated = cfg_options.get("version")
+        metadata.unresolved_version = setuptools_version_setting(
+            project_dir,
+            read_pyproject_toml(project_dir),
+            cfg_directive=stated is not None and not stated.placeholder,
+        )
+    return metadata, config

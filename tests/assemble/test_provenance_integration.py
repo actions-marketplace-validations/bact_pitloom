@@ -5,9 +5,9 @@
 
 """End-to-end integration test for native SPDX 3 constructs.
 
-Exercises fragment origin / ExternalMap, declared vs. concluded license,
+Exercises fragment origin / ExternalMap, declared vs. concluded licence,
 ExternalIdentifier & ExternalRef, descendantOf base-model lineage, and dataset
-creator Agent + publishedBy together on a single representative input (N1,
+creator Agent + originatedBy together on a single representative input (N1,
 N2, N4, N5, N6). N3 (a second CreationInfo for an enrichment-created
 element) is exercised separately in
 ``test_enrichment_creation_info_and_annotation_present`` below, since it
@@ -16,7 +16,7 @@ needs its own enrichment-run input rather than fitting the shared
 
 - all native constructs appear correctly on the same document;
 - provenance Annotations are trimmed to residual signal and do not duplicate
-  values now covered natively;
+  values covered natively;
 - output is byte-identical across two generation runs with identical inputs;
 - the combined document can be round-tripped through the repo's SPDX 3 model.
 """
@@ -30,10 +30,10 @@ from typing import Any
 
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom.assemble.spdx3.document import build_model
 from pitloom.core.ai_metadata import AiModelFormat, AiModelFormatInfo, AiModelMetadata
 from pitloom.core.creation import CreationMetadata
 from pitloom.core.dataset_metadata import DatasetMetadata, DatasetReference
+from tests._assembling import build_model
 
 
 def _build_integrated_model() -> AiModelMetadata:
@@ -44,7 +44,7 @@ def _build_integrated_model() -> AiModelMetadata:
         name="ai-training-data",
         creator="Example Research Group",
         dataset_types=["text"],
-        dataset_size=100000,
+        byte_size=100000,
     )
     return AiModelMetadata(
         format_info=AiModelFormatInfo(model_format=AiModelFormat.SAFETENSORS),
@@ -56,11 +56,11 @@ def _build_integrated_model() -> AiModelMetadata:
         arxiv_ids=["2301.12345"],
         url="https://huggingface.co/example/native-spdx-integrated-model",
         # Base-model lineage
-        base_model="openai-community/gpt2",
+        base_models=["openai-community/gpt2"],
         base_model_relation="finetune",
         # Dataset creator attribution
-        datasets=[DatasetReference(role="trainedOn", metadata=ds_meta)],
-        # Make the license concluded by using a non-transparent source/method.
+        datasets=[DatasetReference(relationship_type="trainedOn", metadata=ds_meta)],
+        # The model card's own licence, read by a detection method.
         provenance={
             "license": (
                 "Source: model card scan | Field: cardData.license | "
@@ -87,12 +87,13 @@ def test_all_native_construct_types_present() -> None:
     assert "dataset_DatasetPackage" in types
     assert "Agent" in types
     assert "Relationship" in types
-    assert "simplelicensing_SimpleLicensingText" in types
+    assert "simplelicensing_LicenseExpression" in types
 
 
-def test_declared_vs_concluded_license_present() -> None:
-    """A license produces a hasConcludedLicense relationship because the
-    provenance carries a detection method."""
+def test_a_model_cards_own_license_is_declared_whatever_the_method() -> None:
+    """The model card is the model's own statement: hasDeclaredLicense, even
+    though a detection method read it (only a third-party record is
+    concluded)."""
     graph, _ = _load_graph(_build_integrated_model())
     ai_pkgs = [e for e in graph if e.get("type") == "ai_AIPackage"]
     assert len(ai_pkgs) == 2, "expected derived + base model packages"
@@ -101,23 +102,23 @@ def test_declared_vs_concluded_license_present() -> None:
     )
 
     rels = [e for e in graph if e.get("type") == "Relationship"]
-    concluded = [
+    (declared,) = [
         r
         for r in rels
-        if r.get("relationshipType") == "hasConcludedLicense"
+        if r.get("relationshipType") in ("hasDeclaredLicense", "hasConcludedLicense")
         and r.get("from") == derived_pkg["spdxId"]
     ]
-    assert len(concluded) == 1, "expected one hasConcludedLicense relationship"
+    assert declared["relationshipType"] == "hasDeclaredLicense"
 
-    license_id = concluded[0]["to"][0]
+    license_id = declared["to"][0]
     license_elems = [
         e
         for e in graph
-        if e.get("type") == "simplelicensing_SimpleLicensingText"
+        if e.get("type") == "simplelicensing_LicenseExpression"
         and e.get("spdxId") == license_id
     ]
     assert len(license_elems) == 1
-    assert license_elems[0]["simplelicensing_licenseText"] == "mit"
+    assert license_elems[0]["simplelicensing_licenseExpression"] == "MIT"
 
     spdx_doc = next(e for e in graph if e.get("type") == "SpdxDocument")
     assert "simpleLicensing" in spdx_doc["profileConformance"]
@@ -173,7 +174,7 @@ def test_base_model_lineage_present() -> None:
     derived_pkg = next(
         p for p in ai_pkgs if p["name"] == "native-spdx-integrated-model"
     )
-    base_pkg = next(p for p in ai_pkgs if p["name"] == "gpt2")
+    base_pkg = next(p for p in ai_pkgs if p["name"] == "openai-community/gpt2")
 
     base_refs = [
         r
@@ -190,33 +191,21 @@ def test_base_model_lineage_present() -> None:
         if r.get("relationshipType") == "descendantOf"
         and r.get("from") == derived_pkg["spdxId"]
         and base_pkg["spdxId"] in r.get("to", [])
-        and r.get("comment") == "base_model_relation:finetune"
+        and r.get("comment") == "derivation: finetune"
     ]
     assert len(lineage_rels) == 1, "expected one descendantOf relationship"
 
 
-def test_dataset_creator_agent_and_published_by_present() -> None:
-    """A dataset creator Agent and publishedBy relationship are present."""
+def test_dataset_creator_agent_and_originated_by_present() -> None:
+    """A dataset creator Agent, the dataset's ``originatedBy``."""
     graph, _ = _load_graph(_build_integrated_model())
 
     agents = [e for e in graph if e.get("type") == "Agent"]
     creator_agents = [a for a in agents if a.get("name") == "Example Research Group"]
     assert len(creator_agents) == 1, "expected one creator Agent"
-    agent_id = creator_agents[0]["spdxId"]
 
-    ds_pkgs = [e for e in graph if e.get("type") == "dataset_DatasetPackage"]
-    assert len(ds_pkgs) == 1
-    ds_pkg_id = ds_pkgs[0]["spdxId"]
-
-    rels = [e for e in graph if e.get("type") == "Relationship"]
-    published_by = [
-        r
-        for r in rels
-        if r.get("relationshipType") == "publishedBy"
-        and r.get("from") == ds_pkg_id
-        and agent_id in r.get("to", [])
-    ]
-    assert len(published_by) == 1, "expected one publishedBy relationship"
+    (ds_pkg,) = [e for e in graph if e.get("type") == "dataset_DatasetPackage"]
+    assert ds_pkg["originatedBy"] == [creator_agents[0]["spdxId"]]
 
 
 def test_enrichment_creation_info_and_annotation_present() -> None:
@@ -274,10 +263,9 @@ def test_enrichment_creation_info_and_annotation_present() -> None:
         and json.loads(a["statement"]).get("kind") == "enrichment"
     ]
     assert len(enrichment_anns) == 1
-    changes = json.loads(enrichment_anns[0]["statement"])["changes"]
-    assert {c["field"] for c in changes} == {
+    assert set(json.loads(enrichment_anns[0]["statement"])["field"]) == {
         "license",
-        "datasets:enrichment-integration-dataset",
+        "dataset.enrichment-integration-dataset",
     }
 
 
@@ -318,7 +306,7 @@ def test_fragment_origin_round_trips_when_merged() -> None:
 
 
 def test_provenance_annotations_do_not_duplicate_native_values() -> None:
-    """Residual provenance Annotations must not re-state values now native."""
+    """Residual provenance Annotations must not re-state native values."""
     graph, _ = _load_graph(_build_integrated_model())
     annotations = [e for e in graph if e.get("type") == "Annotation"]
 
@@ -330,11 +318,11 @@ def test_provenance_annotations_do_not_duplicate_native_values() -> None:
         assert "doi" not in fields, "DOI should be native, not in an Annotation"
         assert "arxiv" not in fields, "arXiv should be native"
         assert "url" not in fields, "model URL should be native"
-        assert "creator" not in fields, "dataset creator should be native"
+        assert "originated_by" not in fields, "dataset creator should be native"
 
-    # The license detection *method* is residual signal, but the license value
-    # itself lives in the SimpleLicensingText element.
-    schema_url = "https://pitloom.dev/provenance/fields/1"
+    # The licence detection *method* is residual signal, but the licence value
+    # itself lives in the LicenseExpression element.
+    schema_url = "https://bact.github.io/pitloom/provenance/fields/1"
     license_statements = [
         stmt
         for a in annotations
@@ -343,9 +331,11 @@ def test_provenance_annotations_do_not_duplicate_native_values() -> None:
     ]
     for stmt in license_statements:
         license_field = stmt["fields"]["license"]
-        # Method/source evidence is allowed; the raw SPDX id is not duplicated.
-        assert "mit" not in str(license_field), (
-            "license value 'mit' should not be repeated in Annotation"
+        # Method/source evidence is allowed, and the raw spelling in the
+        # normalisation note; the id is not otherwise duplicated.
+        rest = {k: v for k, v in license_field.items() if k != "normalized-from"}
+        assert "MIT" not in str(rest) and "mit" not in str(rest), (
+            "license value 'MIT' should not be repeated in Annotation"
         )
 
 
@@ -361,7 +351,7 @@ def test_combined_output_is_deterministic() -> None:
 
 
 def test_combined_document_round_trips_through_spdx_model() -> None:
-    """The combined SBOM is accepted by spdx-python-model deserialization."""
+    """The combined SBOM is accepted by spdx-python-model deserialisation."""
     exporter = build_model(_build_integrated_model(), CreationMetadata())
     raw_json = exporter.to_json(pretty=False)
 

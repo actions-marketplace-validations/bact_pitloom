@@ -5,121 +5,141 @@
 
 """Build SPDX 3 Core/Annotation elements recording metadata provenance.
 
+Ids such as A1, E1, G2, N3 and P1 in comments are use cases of
+``working-docs/implementation/provenance/use-case-catalog.md``.
+
 See Also:
     :mod:`pitloom.assemble.spdx3._provenance_encoders` for schema encoders
-    and value parsing.
+    and value parsing; :mod:`pitloom.assemble.spdx3._provenance_comment`
+    for the ``comment`` form;
+    :mod:`pitloom.assemble.spdx3._provenance_artifact_metadata` for the
+    verbatim artifact-metadata Annotation (P1).
 """
 
 from __future__ import annotations
 
-import base64
+import json
 import logging
-import math
-from typing import Any, TypedDict, cast
+from collections.abc import Mapping, Sequence
+from typing import Any
 
-import rfc8785
 from spdx_python_model.bindings import v3_0_1 as spdx3
 
-from pitloom.assemble.spdx3._provenance_encoders import (
-    _KEY_MAP,
-    DEFAULT_SCHEMA_ID,
-    TRANSPARENT_SOURCES,
-    VALID_PROVENANCE_DETAIL,
-    VALID_PROVENANCE_FORMATS,
-    PitloomV1Encoder,
-    ProvenanceEncoder,
-    filter_high_signal,
-    parse_provenance_value,
-    resolve_encoder,
+from pitloom.assemble.spdx3._display_text import StatementEscapes
+from pitloom.assemble.spdx3._provenance_comment import (
+    PROVENANCE_COMMENT_PREFIX,
+    build_provenance_comment,
+    provenance_comment_line,
+    provenance_comment_parts,
 )
-from pitloom.core.models import generate_spdx_id
+from pitloom.assemble.spdx3._provenance_encoders import (
+    DEFAULT_SCHEMA_ID,
+    DEPLOYED_PACKAGE_SOURCE,
+    INSTALLED_DEPENDENCY_SOURCE,
+    PitloomV2Encoder,
+    ProvenanceEncoder,
+    claim_entry_record,
+    display_claims,
+    display_statement,
+    encode_display,
+    resolve_encoder,
+    write_provenance_comment,
+)
+from pitloom.assemble.spdx3._provenance_fields_read import (
+    FieldsAnnotation,
+    fields_annotation,
+)
+from pitloom.assemble.spdx3._provenance_minimal import (
+    TRANSPARENT_SOURCES,
+    filter_high_signal,
+    is_dataset,
+)
+from pitloom.core.agrees_left_out import kept_agrees, say_bad_reason_class
+from pitloom.core.annotation_id import annotation_id
+from pitloom.core.canonical_json import canonical_json
+from pitloom.core.claim import (
+    FIELDS_KIND,
+    SCHEMA_BASE,
+    ClaimText,
+    ConflictRecord,
+    SourceOutcome,
+    outcome_problems,
+    parse_claim_string,
+)
+from pitloom.core.claim.conflict import conflict_statement, record_escaped
+from pitloom.core.claim.entry import ClaimEntry, joined_records
+from pitloom.core.claim.text_edit import classed_claim_text
+from pitloom.core.internal_error import InternalError, reraise_internal
 from pitloom.core.project import ConflictCandidate
 from pitloom.core.provenance import (
+    VALID_PROVENANCE_DETAIL,
+    VALID_PROVENANCE_FORMATS,
     ProvenanceConfig,
-    normalize_max_source_metadata_bytes,
+    parse_provenance_value,
+)
+from pitloom.core.untrusted_text import (
+    escape_display_controls,
+    escape_lone_surrogates,
 )
 from pitloom.export.spdx3_json import Spdx3JsonExporter, require_spdx_id
-
-log = logging.getLogger(__name__)
-
-#: Statement-schema URL for a fragment-unification process Annotation (A1).
-UNIFICATION_SCHEMA_URL = "https://pitloom.dev/provenance/unification/1"
+from pitloom.messages import emit
+from pitloom.messages.claims import (
+    CLAIM_INVALID_SOURCE_OUTCOME,
+)
 
 #: Statement-schema URL for a preserved verbatim artifact-metadata blob (P1).
-ARTIFACT_METADATA_SCHEMA_URL = "https://pitloom.dev/provenance/artifact-metadata/1"
+#: A scalar is its :func:`~pitloom.core.scalar_text.scalar_text`;
+#: ``value_type`` names the type of each non-string scalar.
+ARTIFACT_METADATA_SCHEMA_URL = SCHEMA_BASE + "artifact-metadata/3"
 
-#: Statement-schema URL for a multi-source field-value disagreement (G2).
-CONFLICT_SCHEMA_URL = "https://pitloom.dev/provenance/conflict/1"
+#: Statement-schema URL for a fragment-unification process Annotation (A1).
+UNIFICATION_SCHEMA_URL = SCHEMA_BASE + "unification/2"
 
-#: Statement-schema URL for an enrichment run's field changes (E1/E2).
-ENRICHMENT_SCHEMA_URL = "https://pitloom.dev/provenance/enrichment/1"
+#: Statement-schema URL for a multi-source field-value disagreement (G2) of a
+#: licence, or one whose sources have no typed claim; any other is
+#: :data:`pitloom.core.claim.CONFLICT_SCHEMA`.
+CONFLICT_SCHEMA_URL = SCHEMA_BASE + "conflict/1"
+
+#: Statement-schema URL for what an enrichment run added (E1/E2).
+ENRICHMENT_SCHEMA_URL = SCHEMA_BASE + "enrichment/2"
 
 __all__ = [
     "ARTIFACT_METADATA_SCHEMA_URL",
     "CONFLICT_SCHEMA_URL",
     "DEFAULT_SCHEMA_ID",
+    "DEPLOYED_PACKAGE_SOURCE",
     "ENRICHMENT_SCHEMA_URL",
+    "INSTALLED_DEPENDENCY_SOURCE",
+    "PROVENANCE_COMMENT_PREFIX",
     "TRANSPARENT_SOURCES",
     "UNIFICATION_SCHEMA_URL",
     "VALID_PROVENANCE_DETAIL",
     "VALID_PROVENANCE_FORMATS",
     "ConflictCandidate",
-    "EnrichedFieldEntry",
-    "PitloomV1Encoder",
+    "PitloomV2Encoder",
     "ProvenanceEncoder",
-    "_KEY_MAP",
+    "annotation_fields_statement",
     "build_conflict_annotation",
+    "build_conflict_record_annotation",
     "build_enrichment_annotation",
+    "build_json_annotation",
     "build_provenance_annotation",
     "build_provenance_comment",
-    "build_source_metadata_annotation",
     "build_unification_annotation",
     "emit_provenance",
     "filter_high_signal",
     "parse_provenance_value",
+    "provenance_comment_line",
+    "provenance_comment_parts",
     "resolve_encoder",
 ]
 
-
-# pylint: disable=too-many-return-statements
-def _sanitize_for_json(obj: object) -> object:
-    """Recursively normalize preserved raw metadata into JSON-safe values."""
-    if isinstance(obj, float):
-        if math.isnan(obj):
-            return "NaN"
-        if math.isinf(obj):
-            return "Infinity" if obj > 0 else "-Infinity"
-        return obj
-    if isinstance(obj, (bytes, bytearray)):
-        return base64.b64encode(bytes(obj)).decode("ascii")
-    if isinstance(obj, dict):
-        return {str(k): _sanitize_for_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_for_json(v) for v in obj]
-    if isinstance(obj, (set, frozenset)):
-        sanitized = [_sanitize_for_json(v) for v in obj]
-        return sorted(sanitized, key=_canonical_bytes)
-    if isinstance(obj, (str, int, bool)) or obj is None:
-        return obj
-    # RFC 8785 has no default=str-style hook for unrecognized types (unlike
-    # plain json.dumps) -- stringify anything else here so it never reaches
-    # the serializer, matching the previous default=str fallback.
-    return str(obj)
+log = logging.getLogger(__name__)
 
 
-def _canonical_bytes(obj: object) -> bytes:
-    """Serialize obj via RFC 8785 (JSON Canonicalization Scheme), as bytes."""
-    return rfc8785.dumps(cast(Any, _sanitize_for_json(obj)))
-
-
-def _canonical_json(obj: object) -> str:
-    """Serialize obj via RFC 8785 (JSON Canonicalization Scheme), as a str."""
-    return _canonical_bytes(obj).decode("utf-8")
-
-
-def _build_json_annotation(
+def build_json_annotation(
     subject_spdx_id: str,
-    statement_obj: dict[str, Any],
+    statement: str,
     creation_info: spdx3.CreationInfo,
     annotation_spdx_id: str,
 ) -> spdx3.Annotation:
@@ -130,7 +150,7 @@ def _build_json_annotation(
         annotationType=spdx3.AnnotationType.other,
         contentType="application/json",
         subject=subject_spdx_id,
-        statement=_canonical_json(statement_obj),
+        statement=statement,
     )
 
 
@@ -142,19 +162,23 @@ def build_unification_annotation(
     creation_info: spdx3.CreationInfo,
     annotation_spdx_id: str,
 ) -> spdx3.Annotation:
-    """Return an Annotation recording why fragment elements were unified (A1)."""
+    """Return an Annotation recording why fragment elements were unified (A1).
+
+    The statement's key ``fragment`` holds the sorted list *fragments*: a
+    statement key is singular even when it holds a list.
+    """
     statement = {
         "schema": UNIFICATION_SCHEMA_URL,
         "kind": "unification",
         "criterion": criterion,
         # Canonical: RFC 8785 (JCS) canonicalizes JSON *object* member
         # order but not *array* order, so these sorts are load-bearing
-        # for output determinism, not redundant with _canonical_bytes().
+        # for output determinism, not redundant with canonical_json().
         "unified": sorted(unified_ids),
-        "fragments": sorted(fragments),
+        "fragment": sorted(fragments),
     }
-    return _build_json_annotation(
-        subject_spdx_id, statement, creation_info, annotation_spdx_id
+    return build_json_annotation(
+        subject_spdx_id, canonical_json(statement), creation_info, annotation_spdx_id
     )
 
 
@@ -164,188 +188,100 @@ def build_conflict_annotation(
     candidates: list[ConflictCandidate],
     creation_info: spdx3.CreationInfo,
     annotation_spdx_id: str,
+    *,
+    escapes: StatementEscapes | None = None,
 ) -> spdx3.Annotation:
-    """Return an Annotation recording multi-source disagreement (G2)."""
+    """Return an Annotation recording multi-source disagreement (G2),
+    display-escaped (a candidate's value and source are text read from the
+    project, a distribution or a lock file) and noted in *escapes*."""
     statement = {
         "schema": CONFLICT_SCHEMA_URL,
         "kind": "conflict",
         "field": field,
         "candidates": candidates,
     }
-    return _build_json_annotation(
-        subject_spdx_id, statement, creation_info, annotation_spdx_id
+    return build_json_annotation(
+        subject_spdx_id,
+        display_statement(statement).note_into(escapes, subject_spdx_id),
+        creation_info,
+        annotation_spdx_id,
     )
 
 
-class EnrichedFieldEntry(TypedDict):
-    """One field an enrichment run changed on a single element (E1/E2)."""
-
-    field: str
-    before: Any
-    after: Any
-    role: str
-    source: str
+def build_conflict_record_annotation(
+    subject_spdx_id: str,
+    record: ConflictRecord,
+    creation_info: spdx3.CreationInfo,
+    annotation_spdx_id: str,
+    *,
+    escapes: StatementEscapes | None = None,
+) -> spdx3.Annotation:
+    """Return an Annotation holding *record* as its ``conflict/2`` statement
+    (:func:`~pitloom.core.claim.conflict.conflict_statement`, which
+    display-escapes each string, noted in *escapes*), in the order *record*
+    has."""
+    if escapes is not None and record_escaped(record):
+        escapes.note(subject_spdx_id)
+    return build_json_annotation(
+        subject_spdx_id,
+        canonical_json(conflict_statement(record)),
+        creation_info,
+        annotation_spdx_id,
+    )
 
 
 def build_enrichment_annotation(
     subject_spdx_id: str,
-    changes: list[EnrichedFieldEntry],
+    added: Mapping[str, ClaimEntry],
     creation_info: spdx3.CreationInfo,
     annotation_spdx_id: str,
+    *,
+    escapes: StatementEscapes | None = None,
 ) -> spdx3.Annotation:
-    """Return an Annotation recording what an enrichment run changed."""
+    """Return an Annotation recording what an enrichment run added (E1/E2),
+    the claims of each field *added*, each with its value, as a ``fields``
+    statement writes them (a list for several); display-escaped (text from
+    a model card) and noted in *escapes*. Two fields shown alike once
+    escaped are one, a list of the claims of both."""
+    first: dict[str, str] = {}
+    records: list[tuple[str, Any]] = []
+    for field, entry in added.items():
+        shown = escape_display_controls(escape_lone_surrogates(field))
+        key = first.setdefault(shown, field)
+        records.append((key, claim_entry_record(field, entry)))
     statement = {
         "schema": ENRICHMENT_SCHEMA_URL,
         "kind": "enrichment",
-        "changes": changes,
+        "field": joined_records(records),
     }
-    return _build_json_annotation(
-        subject_spdx_id, statement, creation_info, annotation_spdx_id
+    return build_json_annotation(
+        subject_spdx_id,
+        display_claims(statement, dict(added)).note_into(escapes, subject_spdx_id),
+        creation_info,
+        annotation_spdx_id,
     )
 
 
-def _artifact_metadata_envelope(
-    source_format: str,
-    kept_metadata: dict[str, Any],
-    dropped_keys: list[str],
-    max_metadata_bytes: int,
-) -> dict[str, Any]:
-    """Build the artifact-metadata ``statement`` envelope (P1)."""
-    statement: dict[str, Any] = {
-        "schema": ARTIFACT_METADATA_SCHEMA_URL,
-        "kind": "artifact-metadata",
-        "format": source_format,
-        "metadata": kept_metadata,
-    }
-    if dropped_keys:
-        statement["truncated"] = True
-        # Canonical: RFC 8785 doesn't reorder JSON arrays (see
-        # build_unification_annotation above) -- this sort is load-bearing.
-        statement["truncatedKeys"] = sorted(dropped_keys)
-        statement["truncatedKeyCount"] = len(dropped_keys)
-        statement["maxMetadataBytes"] = max_metadata_bytes
-    return statement
-
-
-def _truncate_metadata_for_budget(
-    metadata: dict[str, Any],
-    source_format: str,
-    max_metadata_bytes: int,
-) -> tuple[dict[str, Any], list[str]] | None:
-    """Drop the largest metadata entries first until the artifact-metadata
-    envelope's serialized size fits ``max_metadata_bytes``.
-
-    Returns ``(kept_metadata, dropped_keys)`` -- ``dropped_keys`` is empty
-    when nothing needed dropping. Returns ``None`` if even an empty
-    ``metadata: {}`` (plus the marker fields) wouldn't fit the budget.
-
-    Re-checks the real serialized size of the candidate envelope at every
-    step rather than approximating it -- the realistic key count here (a
-    single AI model's metadata table) is small enough (dozens of keys, not
-    thousands) that this stays cheap even though it isn't asymptotically
-    optimal.
-    """
-    sanitized = cast(dict[str, Any], _sanitize_for_json(metadata))
-
-    def envelope_bytes(kept: dict[str, Any], dropped: list[str]) -> int:
-        envelope = _artifact_metadata_envelope(
-            source_format, kept, dropped, max_metadata_bytes
-        )
-        return len(_canonical_bytes(envelope))
-
-    if envelope_bytes(sanitized, []) <= max_metadata_bytes:
-        return sanitized, []
-
-    entry_bytes = {
-        key: len(_canonical_bytes(key)) + 1 + len(_canonical_bytes(value))
-        for key, value in sanitized.items()
-    }
-    # Canonical: this order (largest entry first, key as tiebreak) decides
-    # *which* keys get dropped when the budget is tight, not just their
-    # order -- content-affecting, not cosmetic. Final truncatedKeys order
-    # is re-sorted alphabetically above regardless.
-    drop_order = sorted(sanitized, key=lambda key: (-entry_bytes[key], key))
-
-    kept = dict(sanitized)
-    dropped: list[str] = []
-    for key in drop_order:
-        del kept[key]
-        dropped.append(key)
-        if envelope_bytes(kept, dropped) <= max_metadata_bytes:
-            return kept, dropped
-
-    return None
-
-
-# pylint: disable-next=too-many-arguments,too-many-positional-arguments
-def build_source_metadata_annotation(
-    subject_spdx_id: str,
-    source_format: str,
-    metadata: dict[str, Any],
-    creation_info: spdx3.CreationInfo,
-    doc_name: str,
-    doc_uuid: str,
-    max_metadata_bytes: int = 0,
-) -> spdx3.Annotation | None:
-    """Return an Annotation embedding verbatim original metadata (P1).
-
-    ``max_metadata_bytes`` (0 = unlimited, the default) caps the serialized
-    Annotation's size: when exceeded, the largest metadata entries are
-    dropped first and the result is marked with
-    ``truncated``/``truncatedKeys``/``truncatedKeyCount``/
-    ``maxMetadataBytes`` so the reduction is visible rather than silent.
-    If even an empty ``metadata: {}`` plus the marker fields wouldn't fit
-    the budget, no Annotation is emitted at all.
-    """
-    if not metadata:
-        return None
-
-    max_metadata_bytes = normalize_max_source_metadata_bytes(max_metadata_bytes)
-    dropped_keys: list[str] = []
-    kept_metadata = metadata
-    if max_metadata_bytes:
-        result = _truncate_metadata_for_budget(
-            metadata, source_format, max_metadata_bytes
-        )
-        if result is None:
-            log.warning(
-                "Artifact-metadata Annotation for %r dropped entirely: "
-                "max-source-metadata-bytes=%d is too small to hold even an "
-                "empty metadata envelope.",
-                subject_spdx_id,
-                max_metadata_bytes,
-            )
-            return None
-        kept_metadata, dropped_keys = result
-        if dropped_keys and not kept_metadata:
-            log.warning(
-                "Artifact-metadata Annotation for %r had all %d metadata "
-                "keys dropped to fit max-source-metadata-bytes=%d.",
-                subject_spdx_id,
-                len(dropped_keys),
-                max_metadata_bytes,
+def _say_bad_outcomes(source_outcome: Sequence[SourceOutcome]) -> None:
+    """One ``WARNING:`` for each source outcome that breaks a rule, said
+    once: a library caller can put one in the public field, and it is
+    written as given. The tests hold Pitloom's own writers to the rules."""
+    for outcome in source_outcome:
+        problems = outcome_problems(outcome)
+        if problems:
+            named = outcome.source.label or "-"
+            rules = ", ".join(sorted({p.code for p in problems}))
+            emit(
+                log,
+                CLAIM_INVALID_SOURCE_OUTCOME,
+                logging.WARNING,
+                once=f"source-outcome|{named}|{rules}",
+                file=named,
+                broken_rules=rules,
             )
 
-    statement = _artifact_metadata_envelope(
-        source_format, kept_metadata, dropped_keys, max_metadata_bytes
-    )
-    annotation_spdx_id = generate_spdx_id(
-        "Annotation", doc_name=doc_name, doc_uuid=doc_uuid
-    )
-    return _build_json_annotation(
-        subject_spdx_id, statement, creation_info, annotation_spdx_id
-    )
 
-
-def build_provenance_comment(provenance: dict[str, str]) -> str | None:
-    """Return the human-readable ``"Metadata provenance: ..."`` comment form."""
-    if not provenance:
-        return None
-    return "Metadata provenance: " + "; ".join(
-        f"{field}: {source}" for field, source in provenance.items()
-    )
-
-
+# pylint: disable-next=too-many-arguments
 def build_provenance_annotation(
     subject_spdx_id: str,
     provenance: dict[str, str],
@@ -353,30 +289,58 @@ def build_provenance_annotation(
     doc_name: str,
     doc_uuid: str,
     encoder: ProvenanceEncoder | None = None,
+    *,
+    annotation_spdx_id: str | None = None,
+    escapes: StatementEscapes | None = None,
+    source_outcome: Sequence[SourceOutcome] = (),
 ) -> spdx3.Annotation | None:
-    """Return an Annotation recording where each metadata field came from."""
-    if not provenance:
+    """Return an Annotation recording where each metadata field came from,
+    and what happened at each source in *source_outcome*, with
+    *annotation_spdx_id* (default: minted now); a display escape is noted
+    in *escapes*, the collector of *subject_spdx_id*'s model. ``None`` with
+    neither."""
+    if not provenance and not source_outcome:
         return None
 
+    _say_bad_outcomes(source_outcome)
     enc = encoder or resolve_encoder()
 
     try:
         return spdx3.Annotation(
-            spdxId=generate_spdx_id("Annotation", doc_name=doc_name, doc_uuid=doc_uuid),
+            spdxId=annotation_spdx_id or annotation_id(FIELDS_KIND, doc_name, doc_uuid),
             creationInfo=creation_info,
             annotationType=spdx3.AnnotationType.other,
             contentType=enc.content_type,
             subject=subject_spdx_id,
-            statement=enc.encode(provenance),
+            statement=encode_display(enc, provenance, source_outcome).note_into(
+                escapes, subject_spdx_id
+            ),
         )
     except ValueError as exc:
-        raise ValueError(
+        # Every encoder, its content type and statement are Pitloom's own.
+        raise InternalError(
             f"Invalid Annotation for provenance schema {enc.schema_id!r} "
             f"(content_type={enc.content_type!r}): {exc}"
         ) from exc
 
 
-# pylint: disable=too-many-arguments,too-many-positional-arguments
+def _sound_entry(entry: str) -> str:
+    """*entry* with each bad entry of ``agrees`` left out of its claims
+    (:func:`~pitloom.core.agrees_left_out.kept_agrees`); a claim string with
+    the class of its reason, said once when it had another or none
+    (:func:`~pitloom.core.claim.text_edit.classed_claim_text`); any other
+    entry as it is."""
+    if isinstance(entry, ClaimText) and not isinstance(entry, ClaimEntry):
+        classed, rules = classed_claim_text(entry)
+        if rules:
+            say_bad_reason_class(parse_claim_string(classed, field="").claim, rules)
+        return classed
+    if not isinstance(entry, ClaimEntry):
+        return entry
+    return ClaimEntry.of(tuple(kept_agrees(claim) for claim in entry.claims))
+
+
+# pylint: disable-next=too-many-arguments
 def emit_provenance(
     subject: spdx3.Element,
     provenance: dict[str, str],
@@ -387,34 +351,36 @@ def emit_provenance(
     *,
     provenance_config: ProvenanceConfig | None = None,
     encoder: ProvenanceEncoder | None = None,
-) -> None:
-    """Write provenance for *subject* as an Annotation, a ``.comment``, or both."""
+    annotation_spdx_id: str | None = None,
+    escapes: StatementEscapes | None = None,
+    source_outcome: Sequence[SourceOutcome] = (),
+) -> spdx3.Annotation | None:
+    """Write provenance for *subject* as an Annotation, a ``.comment``, or
+    both; return the Annotation added, if any. *annotation_spdx_id* is an
+    id minted earlier for it (default: minted now). *escapes* collects a
+    statement's or comment's display escape for *subject*'s model (``None``:
+    none). *source_outcome*: the outcomes of *subject*'s sources, written
+    in either form at every detail level (``minimal`` drops none)."""
     config = provenance_config or ProvenanceConfig()
     provenance_format = config.format
     provenance_detail = config.detail
+    # ProvenanceConfig refuses both when built (option-invalid).
     if provenance_format not in VALID_PROVENANCE_FORMATS:
-        valid = ", ".join(sorted(VALID_PROVENANCE_FORMATS))
-        raise ValueError(
-            f"Unknown provenance_format {provenance_format!r}; expected one of {valid}"
-        )
+        raise InternalError(f"unknown provenance format {provenance_format!r}")
     if provenance_detail not in VALID_PROVENANCE_DETAIL:
-        valid = ", ".join(sorted(VALID_PROVENANCE_DETAIL))
-        raise ValueError(
-            f"Unknown provenance_detail {provenance_detail!r}; expected one of {valid}"
-        )
+        raise InternalError(f"unknown provenance detail {provenance_detail!r}")
 
+    # A library caller's entry may reach here as given.
+    provenance = {field: _sound_entry(src) for field, src in provenance.items()}
     if provenance_detail == "minimal":
-        provenance = filter_high_signal(provenance)
+        provenance = filter_high_signal(provenance, of_dataset=is_dataset(subject))
 
-    if not provenance:
-        return
+    if not provenance and not source_outcome:
+        return None
 
+    _say_bad_outcomes(source_outcome)
     if provenance_format in ("comment", "both"):
-        comment = build_provenance_comment(provenance)
-        if comment:
-            subject.comment = (
-                f"{subject.comment}\n{comment}" if subject.comment else comment
-            )
+        write_provenance_comment(subject, provenance, escapes, source_outcome)
 
     if provenance_format in ("annotation", "both"):
         annotation = build_provenance_annotation(
@@ -424,6 +390,26 @@ def emit_provenance(
             doc_name=doc_name,
             doc_uuid=doc_uuid,
             encoder=encoder,
+            annotation_spdx_id=annotation_spdx_id,
+            escapes=escapes,
+            source_outcome=source_outcome,
         )
         if annotation is not None:
             exporter.add_annotation(annotation)
+        return annotation
+    return None
+
+
+def annotation_fields_statement(
+    annotation: spdx3.Annotation,
+) -> FieldsAnnotation | None:
+    """The ``fields`` provenance statement of *annotation*, of either
+    version (``fields/1`` of an earlier run, ``fields/2``), else ``None``:
+    text that is no JSON, nests too deeply to read (a base may hold
+    anything), or is another statement is no provenance of fields."""
+    try:
+        statement = json.loads(annotation.statement or "")
+    except (ValueError, RecursionError) as exc:
+        reraise_internal(exc)
+        return None
+    return fields_annotation(statement)

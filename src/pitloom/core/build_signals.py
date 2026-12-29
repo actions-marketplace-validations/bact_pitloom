@@ -3,8 +3,8 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Clean up after a build-and-read before SIGTERM/SIGHUP/SIGBREAK ends
-the process.
+"""Clean up after a build-and-read, or another activity holding
+temporary directories, before SIGTERM/SIGHUP/SIGBREAK ends the process.
 
 The build runs as a child process tree in its own POSIX session, and its
 result lives in a temporary directory until the SBOM no longer needs it.
@@ -18,9 +18,15 @@ Contract of :class:`TerminationGuard`:
   holds a build-and-read result enters one, so the outermost sets the
   protected lifetime.
 - Nothing is installed until :meth:`~TerminationGuard.hold` is first
-  entered (a build starts); the handlers then stay until the owner exits.
-- Inside a hold (creating the temp directories, running the build) the
-  handler only records the signal; the build's wait loop polls
+  entered (e.g. a build starts); the handlers then stay until the owner
+  exits.
+- Each hold names its :class:`GuardedActivity`; the ``WARNING:`` a
+  signal logs (``interrupted``, after the activity's frame) names the
+  innermost hold running, else the latest one left ("during" and "after"
+  it), since the owner is an entry point that does not know what runs
+  inside it.
+- Inside a hold (e.g. creating the temp directories, running the build)
+  the handler only records the signal; the build's wait loop polls
   :meth:`~TerminationGuard.raise_if_pending`, kills and reaps the tree,
   and the process ends when the hold is left.
 - Outside a hold (extraction, hashing, scanning) the handler itself runs
@@ -34,7 +40,7 @@ Contract of :class:`TerminationGuard`:
 - Callbacks also run when the owner's block ends by an exception, and are
   dropped on a normal exit (the owner released or handed on the resource).
 - The owner's exit resets the guard; entering it while entered raises
-  :class:`RuntimeError`.
+  :class:`~pitloom.core.internal_error.InternalError`.
 
 See also: :mod:`pitloom.core._models_wheel_build_subprocess` (the wait
 loop) and :mod:`pitloom.core._models_wheel_build_and_read` (registers the
@@ -48,19 +54,95 @@ import logging
 import signal
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from types import FrameType, TracebackType
+from typing import Final
 
-from pitloom.core._models_wheel_types import BUILD_LOG_PREFIX
+from pitloom.core.internal_error import InternalError
+from pitloom.messages import BUILD_FRAME, PDM_FRAME, SCAN_FRAME, Frame, emit
+from pitloom.messages.build import (
+    ACTIVITIES,
+    INTERRUPTED,
+    TEMP_DIR_UNWRITABLE,
+    TERMINATION_SIGNALS,
+    interrupted_line,
+    require_codes,
+)
 
 log = logging.getLogger(__name__)
 
 # Looked up with getattr: SIGHUP is POSIX-only, SIGBREAK (Ctrl-Break)
 # Windows-only.
-_TERMINATION_SIGNAL_NAMES = ("SIGTERM", "SIGHUP", "SIGBREAK")
+_TERMINATION_SIGNAL_NAMES: Final = TERMINATION_SIGNALS
 
 # Per thread: signal handlers run in the main thread only, and a library
 # call from another thread must never join the main thread's guard.
 _thread_state = threading.local()
+
+
+@dataclass(frozen=True)
+class GuardedActivity:
+    """What a :meth:`TerminationGuard.hold` protects, as its log messages
+    name it.
+
+    Raises:
+        pitloom.core.internal_error.InternalError: *name* is not one of
+            :data:`~pitloom.messages.build.ACTIVITIES`, or *frame* does not
+            allow the ``interrupted`` and ``temp-dir-unwritable`` lines:
+            checked here, since the handler that says them would lose the
+            error.
+    """
+
+    #: What comes before each of its messages (``Build: ``); ``None``:
+    #: nothing.
+    frame: Frame | None
+    #: Noun phrase after "during"/"after", e.g. ``"the build"``.
+    name: str
+
+    def __post_init__(self) -> None:
+        """Check the activity against the lines that name it."""
+        if self.name not in ACTIVITIES:
+            raise InternalError(f"not an activity the lines name: {self.name!r}")
+        require_codes(self.frame, INTERRUPTED.code, TEMP_DIR_UNWRITABLE.code)
+
+    @property
+    def prefix(self) -> str:
+        """Its frame's text, for a ``DEBUG`` line."""
+        return "" if self.frame is None else self.frame.render({})
+
+
+BUILD_ACTIVITY: Final = GuardedActivity(BUILD_FRAME, "the build")
+"""The ``--allow-build`` build-and-read."""
+
+MODEL_SCAN_ACTIVITY: Final = GuardedActivity(SCAN_FRAME, "the AI model file copy")
+"""Copying one AI model file out of a wheel. A signal waits for the copy to
+end. While a reader parses the copy no hold is active, so a signal acts as
+usual, which for a native parser (libhdf5, protobuf, fastText) means not
+until it returns to Python; see ``working-docs/design/model-metadata-readers.md``."""
+
+PDM_DISCOVERY_ACTIVITY: Final = GuardedActivity(PDM_FRAME, "a guarded activity")
+"""Making the PDM file discovery's temporary build directory."""
+
+# Before the first hold. Handlers install only in a hold, so no
+# termination message names it; generic rather than claiming a build.
+_NO_ACTIVITY: Final = GuardedActivity(None, "a guarded activity")
+
+
+def say_termination(
+    signum: signal.Signals, activity: GuardedActivity, in_hold: bool
+) -> None:
+    """Say the ``interrupted`` line for ending the process by *signum*,
+    received inside a hold of *activity* (*in_hold*) or after it, after
+    the activity's frame (checked when the activity was made)."""
+    emit(
+        log,
+        INTERRUPTED,
+        logging.WARNING,
+        line=interrupted_line(in_hold=in_hold),
+        frame=activity.frame,
+        signal=signum.name,
+        activity=activity.name,
+    )
 
 
 class TerminationSignal(BaseException):
@@ -79,8 +161,8 @@ class TerminationSignal(BaseException):
 
 class TerminationGuard:
     """Context manager owning SIGTERM/SIGHUP/SIGBREAK handling while a
-    build-and-read is running or its result is in use (see the module
-    docstring for the full contract).
+    held activity (a build-and-read) is running or its result is in use
+    (see the module docstring for the full contract).
 
     Handles a signal only on the main thread and only while its handler
     is ``SIG_DFL`` -- the process would die from it anyway, without
@@ -107,6 +189,8 @@ class TerminationGuard:
         # Handlers installed and not yet restored: only then does _handle act.
         self._armed = False
         self._pending_in_hold = False
+        # The latest hold's activity, named by the messages.
+        self._activity = _NO_ACTIVITY
         self._terminated = False
         self._holds = 0
         self._cleanups: list[Callable[[], None]] = []
@@ -128,28 +212,37 @@ class TerminationGuard:
         self._cleanups.append(callback)
 
     @contextlib.contextmanager
-    def hold(self) -> Iterator[TerminationGuard]:
+    def hold(self, activity: GuardedActivity) -> Iterator[TerminationGuard]:
         """Hold a signal until the block is left, then end the process.
 
         For code that must not be cut short (creating the temporary
         directories and registering their removal, starting and killing
         the build tree); it may poll :meth:`raise_if_pending` to stop
         early. The first hold on an owning guard installs the handlers.
+        *activity* names what runs, in the messages of this hold and of a
+        signal after it.
         """
+        outer = self._activity
         self._holds += 1
         try:
+            # After the count: a signal in between is recorded in this
+            # hold and logged at its exit, with this name set by then.
+            self._activity = activity
             self._arm()
             yield self
         finally:
             # Decrement first: a signal after it sees no hold and acts in
             # the handler; one before it is pending for the check below.
             self._holds -= 1
+            if self._holds:
+                # Nested: the enclosing hold is what runs again.
+                self._activity = outer
             if self.pending is not None and not self._holds:
                 self._terminate(self.pending)
 
     def __enter__(self) -> TerminationGuard:
         if self._owner is not None:
-            raise RuntimeError("TerminationGuard is already entered")
+            raise InternalError("TerminationGuard is already entered")
         owner: TerminationGuard | None = getattr(_thread_state, "owner", None)
         if owner is None:
             _thread_state.owner = owner = self
@@ -177,6 +270,7 @@ class TerminationGuard:
             self._restore()
             self.pending = None
             self._pending_in_hold = False
+            self._activity = _NO_ACTIVITY
             self._terminated = False
             self._cleanups.clear()
             _thread_state.owner = None
@@ -212,12 +306,7 @@ class TerminationGuard:
         # Best effort: running in the handler, this may interrupt a write
         # to the same stream, which then raises instead of writing.
         with contextlib.suppress(Exception):
-            log.warning(
-                "%sreceived %s %s the build -- exiting after cleanup",
-                BUILD_LOG_PREFIX,
-                signum.name,
-                "during" if self._pending_in_hold else "after",
-            )
+            say_termination(signum, self._activity, self._pending_in_hold)
         signal.raise_signal(signum)
         raise SystemExit(128 + signum)
 
@@ -237,7 +326,7 @@ class TerminationGuard:
             # ValueError: not the main thread (of the main interpreter).
             except (OSError, ValueError) as exc:
                 self._installed.pop()
-                log.debug("%scannot handle %s: %s", BUILD_LOG_PREFIX, name, exc)
+                log.debug("%scannot handle %s: %s", self._activity.prefix, name, exc)
 
     def _restore(self) -> None:
         while self._installed:
@@ -248,7 +337,12 @@ class TerminationGuard:
                 if signal.getsignal(signum) is self._handler:
                     signal.signal(signum, signal.SIG_DFL)
             except (OSError, ValueError) as exc:
-                log.debug("%scannot restore %s: %s", BUILD_LOG_PREFIX, signum.name, exc)
+                log.debug(
+                    "%scannot restore %s: %s",
+                    self._activity.prefix,
+                    signum.name,
+                    exc,
+                )
         # Last: a signal while restoring is still handled, not swallowed.
         self._armed = False
 

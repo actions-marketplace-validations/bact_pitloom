@@ -2,8 +2,8 @@
 # SPDX-FileType: SOURCE
 # SPDX-License-Identifier: Apache-2.0
 
-"""Checks 1-11 of manual-cli-checks.md that can run unattended (12 is in
-``_checks_config.py``).
+"""Checks 1-11 and 14 of manual-cli-checks.md that can run unattended
+(12, 13 and 15 are in ``_checks_config.py``).
 
 Check 6 (skills/plugin drift) needs judgement and stays manual.
 
@@ -21,7 +21,7 @@ import subprocess  # nosec B404
 import sys
 from pathlib import Path
 
-from _fixtures import build_wheel, write_project
+from _fixtures import build_wheel, get, write_project
 from _harness import (
     DATETIME,
     DEBUG_TAGS,
@@ -31,6 +31,8 @@ from _harness import (
     CheckFailed,
     CheckSkipped,
     Context,
+    Result,
+    ai_packages_by_name,
     check,
     child_env,
     embedded_sboms,
@@ -43,6 +45,7 @@ from _harness import (
     run_ok,
     without_creation_info,
 )
+from _model_routes import expect_model_routes_agree
 
 _HF_MODEL = "mistralai/Mistral-7B-v0.1"
 
@@ -143,6 +146,17 @@ def check_embed_parity(ctx: Context) -> None:
         file_names(embedded) == file_names(standalone),
         f"file lists differ: {file_names(embedded)} vs {file_names(standalone)}",
     )
+    # A flat layout: the model in the project and the one in the wheel are one
+    # AIPackage but for the source named (_model_routes.py); no hasDataFile.
+    found = len(ai_packages_by_name(embedded))
+    expect(found == 1, f"expected one AIPackage, got {found}")
+    expect_model_routes_agree(embedded, standalone, copy.name)
+    expect(
+        not any(
+            e.get("relationshipType") == "hasDataFile" for e in (*embedded, *standalone)
+        ),
+        "hasDataFile without --scan-model-usage",
+    )
 
 
 @check("4a", "round trip: embed-wheel --verify, then verify-wheel")
@@ -218,19 +232,33 @@ def check_debug(ctx: Context) -> None:
     ctx.note(f"{len(subcommands)} subcommands, {len(debug)} DEBUG: lines")
 
 
-@check("7", "fragment merge: deterministic, output validates")
+@check("7", "fragment merge: one document, deterministic, output validates")
 def check_fragment_merge(ctx: Context) -> None:
-    fragments = ctx.work / "fragments"
-    fragments.mkdir()
-    for src in sorted(
-        (REPO_ROOT / "tests" / "fixtures" / "fragments").glob("*.spdx3.json")
-    ):
-        shutil.copy2(src, fragments / src.name)
+    # A second directory of another name: the output must not depend on it.
+    for name in ("fragments", "fragments-copy"):
+        (ctx.work / name).mkdir()
+        for src in sorted(
+            (REPO_ROOT / "tests" / "fixtures" / "fragments").glob("*.spdx3.json")
+        ):
+            shutil.copy2(src, ctx.work / name / src.name)
     # Outputs go outside the fragments dir: merge reads every *.spdx3.json.
-    outputs = [ctx.work / "m1.json", ctx.work / "m2.json"]
-    for out in outputs:
-        run_ok("merge", str(fragments), "-o", str(out))
-    expect(outputs[0].read_bytes() == outputs[1].read_bytes(), "merges differ")
+    outputs = [ctx.work / "m1.json", ctx.work / "m2.json", ctx.work / "m3.json"]
+    for out, source in zip(
+        outputs, ("fragments", "fragments", "fragments-copy"), strict=True
+    ):
+        run_ok("merge", str(ctx.work / source), "-o", str(out))
+    expect(
+        len({out.read_bytes() for out in outputs}) == 1,
+        "merges differ (same run twice, or another directory)",
+    )
+    graph = json.loads(outputs[0].read_bytes())["@graph"]
+    documents = [e for e in graph if e.get("type") == "SpdxDocument"]
+    expect(len(documents) == 1, f"{len(documents)} SpdxDocument(s), expected 1")
+    conformance = set(documents[0].get("profileConformance", []))
+    expect(
+        {"core", "software"} <= conformance,
+        f"profileConformance {sorted(conformance)} lacks core/software",
+    )
     if ctx.network:  # validation fetches the SPDX context from spdx.org
         run_ok("fragment", "validate", str(outputs[0]), network=True)
     else:
@@ -264,7 +292,7 @@ def check_registry(ctx: Context) -> None:
     project = write_project(ctx.work / "proj")
     registry = ctx.work / "registry.json"
     run_ok(
-        "ids",
+        "id",
         "generate",
         str(project),
         "--project-dir",
@@ -280,7 +308,7 @@ def check_registry(ctx: Context) -> None:
             str(project),
             "-o",
             str(out),
-            "--registry",
+            "--id-registry",
             str(registry),
             "--creation-datetime",
             DATETIME,
@@ -318,8 +346,8 @@ def check_allow_build_parity(ctx: Context) -> None:
     ctx.note(output.strip().splitlines()[-1] if output.strip() else "no output")
 
 
-@check("11", "--content-type-method extension skips the authors-file fetch")
-def check_content_type_method_fetch(ctx: Context) -> None:
+@check("11", "--content-type-detector extension skips the authors-file fetch")
+def check_content_type_detector_fetch(ctx: Context) -> None:
     """A dependency authored by "and others (see AUTHORS.txt)" has its authors
     file fetched from the repository host, except under ``extension``. The
     socket guard blocks that attempt, so ``auto`` shows one more blocked
@@ -355,7 +383,7 @@ def check_content_type_method_fetch(ctx: Context) -> None:
     def run_project(method: str) -> int:
         out = ctx.work / f"project-{method}.json"
         return blocked(
-            "project", str(project), "-o", str(out), "--content-type-method", method
+            "project", str(project), "-o", str(out), "--content-type-detector", method
         )
 
     def run_embed(method: str) -> int:
@@ -367,7 +395,7 @@ def check_content_type_method_fetch(ctx: Context) -> None:
             str(copy),
             "--project-dir",
             str(project),
-            "--content-type-method",
+            "--content-type-detector",
             method,
         )
 
@@ -379,3 +407,109 @@ def check_content_type_method_fetch(ctx: Context) -> None:
             "(extension must skip the authors-file fetch)",
         )
         ctx.note(f"{surface}: auto {auto} blocked attempts, extension {extension}")
+
+
+#: What check 14's one ``ERROR:`` line says, by registry label.
+_REGISTRY_NEEDLES = {
+    "missing": "ID registry file not found: ",
+    "invalid": "not valid JSON for the ID registry; ",
+    "v3": "ID registry: FILE=",
+}
+
+
+def _declared_registries(ctx: Context) -> dict[str, Path]:
+    """Check 14's ``--id-registry`` files by label: ``missing`` (never
+    created), ``invalid`` (not JSON) and ``v3`` (a version 3 file)."""
+    invalid = ctx.work / "invalid.json"
+    invalid.write_text("{", encoding="utf-8")
+    v3 = ctx.work / "v3.json"
+    v3.write_text(
+        json.dumps(
+            {
+                "elements": {"software_Package": {"demo": {"spdxId": "x#Package-1"}}},
+                "id_counters": {},
+                "namespace": "https://x.org/n",
+                "project_root": ".",
+                "version": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return {"missing": ctx.work / "missing.json", "invalid": invalid, "v3": v3}
+
+
+def _run_declared_registry(
+    ctx: Context, wheel: Path, name: str, argv: list[str], label: str, registry: Path
+) -> tuple[Result, Path]:
+    """Run subcommand *name* (*argv*) of check 14 with the declared
+    *registry* (*label*) in its own directory; returns the result and the
+    output path. ``embed-wheel`` gets a copy of *wheel*."""
+    case_dir = ctx.work / "cases" / f"{name}-{label}"
+    case_dir.mkdir(parents=True)
+    out = case_dir / "out.json"
+    full_argv = list(argv)
+    if name == "embed-wheel":
+        copy = case_dir / wheel.name
+        shutil.copy2(wheel, copy)
+        full_argv.insert(1, str(copy))
+    full_argv += ["-o", str(out), "--id-registry", str(registry)]
+    return run_loom(*full_argv, bootstrap=NETGUARD), out
+
+
+@check(
+    "14",
+    "declared registry missing/invalid/v3: one ERROR:, exit 1, no output, each surface",
+)
+def check_registry_missing_invalid(ctx: Context) -> None:
+    """A declared ``--id-registry`` that is missing, unparseable or of an
+    unsupported version (a version 3 file, whose package keys have no
+    version) is a hard failure on every surface that accepts the flag --
+    never silent auto-discovery, never a partial SBOM, never a rewrite."""
+    project = write_project(ctx.work / "proj")
+    wheel = _build_wheel(ctx, project, ctx.work / "dist")
+    model = ctx.work / "model.safetensors"
+    shutil.copy2(get().get("model"), model)
+
+    registries = _declared_registries(ctx)
+    v3_bytes = registries["v3"].read_bytes()
+
+    commands: dict[str, list[str]] = {
+        "project": ["project", str(project), "--offline"],
+        "wheel": ["wheel", str(wheel), "--offline"],
+        "env": ["env", "--offline"],
+        "model": ["model", str(model), "--offline"],
+        "embed-wheel": ["embed-wheel", "--project-dir", str(project), "--offline"],
+    }
+    for name, argv in commands.items():
+        for label, registry in registries.items():
+            result, out = _run_declared_registry(
+                ctx, wheel, name, argv, label, registry
+            )
+            expect(
+                result.returncode == 1,
+                f"{name}/{label}: exit {result.returncode}, want 1\n"
+                f"{result.describe()}",
+            )
+            error_lines = [ln for ln in result.stderr_lines if ln.startswith("ERROR: ")]
+            expect(
+                len(error_lines) == 1,
+                f"{name}/{label}: want one ERROR: line, got {error_lines}",
+            )
+            needle = _REGISTRY_NEEDLES[label]
+            expect(
+                bool(error_lines) and needle in error_lines[0],
+                f"{name}/{label}: {error_lines} does not say {needle!r}",
+            )
+            if label == "v3":
+                expect(
+                    "version 3, expected 4" in error_lines[0],
+                    f"{name}/v3: {error_lines} does not say 'version 3, expected 4'",
+                )
+                expect(
+                    registry.read_bytes() == v3_bytes,
+                    f"{name}/v3: registry rewritten",
+                )
+            expect(not out.exists(), f"{name}/{label}: output written despite failure")
+    ctx.note(
+        f"{len(commands)} surfaces x missing/invalid/v3 registry: one ERROR:, exit 1"
+    )

@@ -8,8 +8,8 @@ Agent/Tool typing on CreationInfo, @graph element ordering and
 determinism, blank-node/named-element deduplication, and provenance
 Annotation compliance.
 
-See also: test_spdx3_compliance_structure.py -- this module's sibling,
-split from the original test_spdx3_compliance.py.
+See also: test_spdx3_compliance_structure.py -- the sibling covering JSON-LD
+structure, profiles and relationships.
 """
 
 import dataclasses
@@ -21,10 +21,10 @@ from typing import Any
 
 from pitloom.assemble import generate_project_sbom
 from pitloom.core.creation import CreationMetadata
-from pitloom.export.spdx3_json import (
-    _deduplicate_creation_infos,
-    _deduplicate_named_elements,
-    _graph_sort_key,
+from pitloom.export._spdx3_graph import (
+    deduplicate_creation_infos,
+    deduplicate_named_elements,
+    graph_sort_key,
 )
 from pitloom.extract.project import read_project
 
@@ -233,7 +233,7 @@ def test_creation_info_deduplication() -> None:
     }
     graph: list[dict[str, Any]] = [ci_shared, ci_duplicate, pkg]
 
-    result = _deduplicate_creation_infos(graph)
+    result = deduplicate_creation_infos(graph)
 
     ci_nodes = [e for e in result if e["type"] == "CreationInfo"]
     assert len(ci_nodes) == 1, "Duplicate CreationInfo must be removed"
@@ -265,7 +265,7 @@ def test_creation_info_deduplication_distinct_kept() -> None:
     }
     graph = [ci_a, ci_b]
 
-    result = _deduplicate_creation_infos(graph)
+    result = deduplicate_creation_infos(graph)
     assert len(result) == 2, "Distinct CreationInfo nodes must not be merged"
 
 
@@ -279,7 +279,7 @@ def test_named_element_deduplication_identical() -> None:
     }
     graph: list[dict[str, Any]] = [dict(pkg), dict(pkg)]
 
-    result = _deduplicate_named_elements(graph)
+    result = deduplicate_named_elements(graph)
     assert len(result) == 1, "Identical named elements must be deduplicated"
     assert result[0]["spdxId"] == pkg["spdxId"]
 
@@ -295,7 +295,7 @@ def test_named_element_deduplication_conflict_retained() -> None:
     pkg_b = {**pkg_a, "software_packageVersion": "1.0.1"}  # version differs
     graph: list[dict[str, Any]] = [pkg_a, pkg_b]
 
-    result = _deduplicate_named_elements(graph)
+    result = deduplicate_named_elements(graph)
     assert len(result) == 2, "Conflicting named elements must all be retained"
 
 
@@ -309,12 +309,12 @@ def test_named_element_deduplication_no_spdx_id_passthrough() -> None:
     }
     graph: list[dict[str, Any]] = [ci]
 
-    result = _deduplicate_named_elements(graph)
+    result = deduplicate_named_elements(graph)
     assert result == graph
 
 
 def test_graph_sort_key_priority_order() -> None:
-    """_graph_sort_key must assign lower values to higher-priority types."""
+    """graph_sort_key must assign lower values to higher-priority types."""
     elements = [
         {"type": "software_Sbom", "spdxId": "https://example.org/Sbom-1"},
         {"type": "Bom", "spdxId": "https://example.org/Bom-1"},
@@ -322,7 +322,7 @@ def test_graph_sort_key_priority_order() -> None:
         {"type": "CreationInfo", "@id": "_:CreationInfo0"},
         {"type": "software_Package", "spdxId": "https://example.org/Package-1"},
     ]
-    sorted_elements = sorted(elements, key=_graph_sort_key)
+    sorted_elements = sorted(elements, key=graph_sort_key)
     sorted_types = [e["type"] for e in sorted_elements]
 
     assert sorted_types[0] == "CreationInfo"
@@ -359,6 +359,7 @@ dependencies = ["requests>=2.28.0"]
         annotations = [e for e in graph if e.get("type") == "Annotation"]
         assert len(annotations) > 0, "expected at least one provenance Annotation"
 
+        kinds: set[str] = set()
         for ann in annotations:
             assert ann.get("spdxId")
             assert ann.get("annotationType") == "other"
@@ -366,15 +367,21 @@ dependencies = ["requests>=2.28.0"]
             content_type = ann.get("contentType")
             assert content_type is not None
             assert _CONTENT_TYPE_RE.match(content_type)
-            # statement must be valid JSON carrying the pitloom/1 schema marker.
+            # statement must be valid JSON carrying a Pitloom schema marker:
+            # the fields (version 2) of an element, or the run record.
             statement = json.loads(ann["statement"])
-            assert statement["schema"] == "https://pitloom.dev/provenance/fields/1"
+            assert statement["schema"] in (
+                "https://bact.github.io/pitloom/provenance/fields/2",
+                "https://bact.github.io/pitloom/provenance/run/1",
+            )
+            kinds.add(statement["kind"])
+        assert kinds == {"fields", "run"}
 
 
 def test_spdx3_provenance_format_annotation_omits_comment() -> None:
     """With provenance_format='annotation', provenance moves entirely into
     Annotations -- the main package's comment is not set from provenance.
-    Uses an ``authors`` entry so a high-signal (inferred copyright) field
+    Uses a ``LICENSE`` notice so a high-signal (copyright found) field
     exists under the default minimal detail."""
     pyproject_content = """
 [project]
@@ -387,6 +394,7 @@ authors = [{name = "Jane Doe"}]
         tmppath = Path(tmpdir)
         pyproject_path = tmppath / "pyproject.toml"
         pyproject_path.write_text(pyproject_content)
+        (tmppath / "LICENSE").write_text("Copyright (c) 2024 Jane Doe\n")
 
         project_metadata, pitloom_config, _ = read_project(tmppath)
         pitloom_config = dataclasses.replace(

@@ -6,9 +6,12 @@
 """Tests for creator and tool handling in the Hatchling build hook.
 
 See also:
-- :mod:`tests.extract.test_hatch_hook_hook_basic` for hook lifecycle and staging.
-- :mod:`tests.extract.test_hatch_hook_hook_integration` for integration tests.
+- :mod:`tests.extract.project.test_hatch_hook_hook_basic`
+  for hook lifecycle and staging.
+- :mod:`tests.extract.project.test_hatch_hook_hook_integration` for integration tests.
 """
+
+# pylint: disable=protected-access
 
 from __future__ import annotations
 
@@ -20,14 +23,15 @@ from typing import Any
 import pytest
 
 from pitloom.__about__ import __version__
+from pitloom.core.config import PitloomConfig
+from pitloom.plugins._hatch_document import build_creation_metadata
 
 from ..conftest import (
     make_hook,
+    staged_sbom,
     write_pyproject,
     write_pyproject_with_pitloom_config,
 )
-
-pytest.importorskip("hatchling", reason="hatchling is required for hook tests")
 
 
 def test_hook_creator_name_propagated() -> None:
@@ -43,8 +47,10 @@ def test_hook_creator_name_propagated() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        data = json.loads(staged.read_text(encoding="utf-8"))
         graph = data["@graph"]
         names = [e.get("name") for e in graph if e.get("type") == "Person"]
         assert "Test Creator" in names
@@ -65,10 +71,10 @@ def test_hook_organization_creator_from_config() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        graph = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))[
-            "@graph"
-        ]
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        graph = json.loads(staged.read_text(encoding="utf-8"))["@graph"]
         orgs = [e.get("name") for e in graph if e.get("type") == "Organization"]
         assert orgs == ["Acme Corp"]
         assert not [e for e in graph if e.get("type") == "Person"]
@@ -95,10 +101,10 @@ def test_hook_multiple_creators_appear_in_graph() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        graph = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))[
-            "@graph"
-        ]
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        graph = json.loads(staged.read_text(encoding="utf-8"))["@graph"]
         orgs = [e.get("name") for e in graph if e.get("type") == "Organization"]
         persons = [e.get("name") for e in graph if e.get("type") == "Person"]
         assert orgs == ["Acme Corp"]
@@ -133,10 +139,10 @@ def test_hook_software_agent_and_generic_agent_creator_from_config(
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        graph = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))[
-            "@graph"
-        ]
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        graph = json.loads(staged.read_text(encoding="utf-8"))["@graph"]
         matches = [
             e.get("name") for e in graph if e.get("type") == expected_element_type
         ]
@@ -155,10 +161,10 @@ def test_hook_default_creator_is_software_agent() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        graph = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))[
-            "@graph"
-        ]
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        graph = json.loads(staged.read_text(encoding="utf-8"))["@graph"]
         agents = [e for e in graph if e.get("type") == "SoftwareAgent"]
         assert [a["name"] for a in agents] == ["Pitloom"]
         assert not [e for e in graph if e.get("type") == "Person"]
@@ -176,8 +182,10 @@ def test_hook_creation_comment_and_tool_summary() -> None:
         build_data: dict[str, Any] = {}
         hook.initialize("standard", build_data)
 
-        assert hook._sbom_staging_path is not None
-        data = json.loads(hook._sbom_staging_path.read_text(encoding="utf-8"))
+        staged = staged_sbom(build_data)
+
+        assert staged is not None
+        data = json.loads(staged.read_text(encoding="utf-8"))
         graph = data["@graph"]
 
         creation_infos = [e for e in graph if e["type"] == "CreationInfo"]
@@ -191,3 +199,22 @@ def test_hook_creation_comment_and_tool_summary() -> None:
         assert tool_elements[0]["summary"] == f"Pitloom {__version__}"
 
         hook.finalize("standard", build_data, "")
+
+
+@pytest.mark.parametrize(
+    ("comment", "kept"),
+    [
+        pytest.param("", "", id="present-but-empty"),
+        pytest.param("mine", "mine", id="set"),
+        pytest.param(
+            None, "Generated via Pitloom Hatchling build hook (PEP 770)", id="absent"
+        ),
+    ],
+)
+def test_the_creation_comment_is_kept_as_configured(
+    comment: str | None, kept: str
+) -> None:
+    config = PitloomConfig(
+        creation_datetime="2026-01-01T00:00:00+00:00", creation_comment=comment
+    )
+    assert build_creation_metadata(config).creation_comment == kept
